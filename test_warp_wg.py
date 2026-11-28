@@ -1484,3 +1484,54 @@ def test_apply_state_snapshot_does_not_create_hardlink(
         assert warp_wg._read_state()["lines"]["WARP-WG-1"]["node"] == "before"
     finally:
         warp_wg._discard_file_snapshots(snapshots)
+
+
+def test_state_snapshot_copy_failure_removes_partial_backup(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    state = tmp_path / ".warp" / "state.json"
+    state.parent.mkdir()
+    original = json.dumps({"lines": {"WARP-WG-1": {"node": "before"}}})
+    state.write_text(original)
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+
+    def partial_copy(src, dst, follow_symlinks=True):
+        Path(dst).write_text("partial snapshot")
+        raise OSError("injected copy2 failure")
+
+    monkeypatch.setattr(warp_wg.shutil, "copy2", partial_copy)
+    with pytest.raises(OSError, match="injected copy2 failure"):
+        warp_wg._snapshot_files([state])
+
+    assert state.read_text() == original
+    assert state.stat().st_nlink == 1
+    assert not list(state.parent.glob(".state.json.rollback-*"))
+    assert warp_wg._read_state()["lines"]["WARP-WG-1"]["node"] == "before"
+
+
+def test_state_snapshot_restore_failure_preserves_recovery_copy(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    state = tmp_path / ".warp" / "state.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"lines": {"WARP-WG-1": {"node": "before"}}}))
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+    snapshots = warp_wg._snapshot_files([state])
+    backup = snapshots[state]
+    assert backup is not None
+    original_replace = warp_wg.os.replace
+
+    def fail_state_replace(src, dst):
+        if Path(dst) == state:
+            raise OSError("injected state restore failure")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(warp_wg.os, "replace", fail_state_replace)
+    try:
+        with pytest.raises(RuntimeError, match="apply 回滚需要核验"):
+            warp_wg._restore_file_snapshots(snapshots)
+        assert backup.is_file()
+        assert json.loads(backup.read_text())["lines"]["WARP-WG-1"]["node"] == "before"
+    finally:
+        monkeypatch.setattr(warp_wg.os, "replace", original_replace)
+        warp_wg._discard_file_snapshots(snapshots)
