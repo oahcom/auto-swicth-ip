@@ -684,3 +684,31 @@ def test_register_line_rejects_symlink_metadata(tmp_path, monkeypatch, filename,
 
     assert external.read_text() == "external"
     assert external.stat().st_mode & 0o777 == 0o644
+
+
+def test_apply_rejects_symlink_profile_instead_of_skipping_registration(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 1})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a", "a.example.com")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+
+    line_dir = warp_wg.line_dir(1)
+    line_dir.mkdir(parents=True)
+    external = tmp_path / "external-profile"
+    external.write_text("not a WG profile")
+    (line_dir / "profile.conf").symlink_to(external)
+    monkeypatch.setattr(
+        warp_wg, "register_line",
+        lambda *a, **k: pytest.fail("must reject symlink before registration"),
+    )
+
+    with pytest.raises(RuntimeError, match="WARP profile"):
+        warp_wg.apply(count=1)
+
+    assert external.read_text() == "not a WG profile"
