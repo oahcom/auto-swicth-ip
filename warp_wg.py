@@ -864,6 +864,7 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
                 rank=lambda k: 0 if k in known else 1)
     # 先完成所有候选与数量校验，再注册设备。渠道不足时必须在任何 Cloudflare
     # 设备注册/凭据落盘之前失败，避免留下本次 apply 不会使用的孤儿 lineN。
+    registered_now: list[int] = []
     for i in range(1, total + 1):
         if not (line_dir(i) / "profile.conf").exists():
             if dry_run:
@@ -872,6 +873,7 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             print(f"注册 {line_tag(i)} …", file=sys.stderr)
             try:
                 register_line(i)
+                registered_now.append(i)
             except (RuntimeError, SystemExit) as e:
                 shutil.rmtree(line_dir(i), ignore_errors=True)
                 done = sum(1 for j in range(1, total + 1)
@@ -888,9 +890,11 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
         if publish and not dry_run:
             paths.append(PROJECT / ".warp" / "warp-outbound.json")
         paths.append(state_path())
-        snapshots = {} if dry_run else _snapshot_files(paths)
+        snapshots: dict[Path, Path | None] = {}
         committed = False
         try:
+            if not dry_run:
+                snapshots = _snapshot_files(paths)
             state = {"lines": {}, "updated": int(time.time())}
             for i in range(1, total + 1):
                 group = (i - 1) // per
@@ -936,12 +940,19 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             committed = True
             return state
         except BaseException as exc:
+            if registered_now:
+                tags = ", ".join(line_tag(i) for i in registered_now)
+                print(
+                    "⚠ 本次 apply 已成功注册但未完成拓扑发布的 Cloudflare 设备仍保留；"
+                    f"未尝试删除外部设备或凭据，请核对后重试: {tags}",
+                    file=sys.stderr,
+                )
             if snapshots:
                 try:
                     _restore_file_snapshots(snapshots)
                 except Exception as rollback_error:
                     raise RuntimeError(
-                        f"apply 失败；回滚需要核验: {rollback_error}") from exc
+                        f"apply 失败；文件回滚需要核验: {rollback_error}") from exc
             raise
         finally:
             if committed:
