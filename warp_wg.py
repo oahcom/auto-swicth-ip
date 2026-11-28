@@ -74,31 +74,45 @@ def state_path() -> Path:
 
 
 @contextmanager
-def _state_lock():
-    """Serialize WG state read-modify-write operations across processes."""
-    path = state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_name(path.name + ".lock")
-    with lock_path.open("a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+def _file_lock(name: str):
+    """Open a lock relative to a verified .warp dirfd; never follow lock symlinks."""
+    dir_fd = _open_project_directory(PROJECT / ".warp", create=True, secure=True)
+    if dir_fd is None:
+        raise RuntimeError("无法创建或打开安全的 .warp 目录")
+    lock_fd = None
+    try:
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            lock_fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+        except OSError as exc:
+            raise RuntimeError(f"拒绝打开不安全的锁文件 .warp/{name}: {exc}") from exc
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError(f"拒绝使用非普通文件或多硬链接锁: .warp/{name}")
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        os.close(dir_fd)
+
+
+@contextmanager
+def _state_lock():
+    """Serialize WG state read-modify-write operations across processes."""
+    with _file_lock("warp_wg_state.json.lock"):
+        yield
 
 
 @contextmanager
 def _apply_lock():
     """Serialize full apply planning/registration so devices are not double-registered."""
-    path = state_path().with_name("warp_wg_apply.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as lock:
-        os.chmod(path, 0o600)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    with _file_lock("warp_wg_apply.lock"):
+        yield
 
 
 def _snapshot_files(paths: list[Path]) -> dict[Path, Path | None]:
@@ -179,30 +193,33 @@ def _regular_file_exists(path: Path, label: str) -> bool:
     return True
 
 
-def _line_directory_exists(
+def _open_project_directory(
     path: Path, create: bool = False, secure: bool = False
-) -> bool:
-    """Walk directories via dirfd/O_NOFOLLOW and bind mode changes to opened inodes."""
+) -> int | None:
+    """Return a verified directory fd; caller owns and must close the returned fd."""
     try:
         relative = path.relative_to(PROJECT)
     except ValueError as exc:
         raise RuntimeError(f"线路目录不在项目目录内: {path}") from exc
 
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         root_fd = os.open(PROJECT, flags)
     except OSError as exc:
         raise RuntimeError(f"拒绝使用非普通项目目录: {PROJECT}: {exc}") from exc
 
-    fds = [root_fd]
+    current_fd = root_fd
     try:
         for index, part in enumerate(relative.parts):
-            parent_fd = fds[-1]
+            parent_fd = current_fd
             try:
                 child_fd = os.open(part, flags, dir_fd=parent_fd)
             except FileNotFoundError:
                 if not create:
-                    return False
+                    if current_fd != root_fd:
+                        os.close(current_fd)
+                    os.close(root_fd)
+                    return None
                 try:
                     os.mkdir(part, mode=0o700, dir_fd=parent_fd)
                 except FileExistsError:
@@ -218,21 +235,44 @@ def _line_directory_exists(
                 raise RuntimeError(
                     f"拒绝使用包含 symlink/非目录的线路路径: {path}/{part}: {exc}"
                 ) from exc
-            fds.append(child_fd)
+
+            current_fd = child_fd
+            if parent_fd != root_fd:
+                os.close(parent_fd)
             if create or secure:
-                mode = os.fstat(child_fd).st_mode
+                mode = os.fstat(current_fd).st_mode
                 is_leaf = index == len(relative.parts) - 1
                 # The leaf must be private. Parent directories only need to be
                 # non-writable by group/others so they cannot replace child entries.
                 if is_leaf or mode & 0o022:
-                    os.fchmod(child_fd, 0o700)
-        return True
-    finally:
-        for fd in reversed(fds):
+                    os.fchmod(current_fd, 0o700)
+
+        if current_fd == root_fd:
+            return root_fd
+        os.close(root_fd)
+        return current_fd
+    except BaseException:
+        if current_fd != root_fd:
             try:
-                os.close(fd)
+                os.close(current_fd)
             except OSError:
                 pass
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _line_directory_exists(
+    path: Path, create: bool = False, secure: bool = False
+) -> bool:
+    """Validate a line directory path; bind checks and mode changes to dirfds."""
+    fd = _open_project_directory(path, create=create, secure=secure)
+    if fd is None:
+        return False
+    os.close(fd)
+    return True
 
 
 def register_line(
