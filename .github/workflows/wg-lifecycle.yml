@@ -39,7 +39,7 @@ jobs:
       - name: Prepare isolated test secret
         run: |
           secret_file="$RUNNER_TEMP/singbox_secret"
-          printf 'ci-test-secret\\n' > "$secret_file"
+          printf '%s\n' 'ci-test-secret' > "$secret_file"
           chmod 600 "$secret_file"
           echo "SINGBOX_SECRET_FILE_PATH=$secret_file" >> "$GITHUB_ENV"
 
