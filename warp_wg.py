@@ -901,16 +901,19 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             print(f"注册 {line_tag(i)} …", file=sys.stderr)
             try:
                 register_line(i, on_registered=_record_registered)
-            except (Exception, SystemExit) as e:
-                # A failed wgcf command may still have left an account file after the
-                # remote registration side effect. Treat that as possibly registered.
-                if (line_dir(i) / "account.toml").is_file():
+            except BaseException as e:
+                # A failed/interrupted wgcf command may still have left an account
+                # file or completed the remote side effect before returning.
+                interrupted = isinstance(e, KeyboardInterrupt)
+                if (line_dir(i) / "account.toml").is_file() or interrupted:
                     _record_registered(i)
                 # Only discard a directory when no account may have been registered.
-                # Once account.toml exists, preserve it for recovery and operator inspection.
+                # Once account.toml exists (or execution was interrupted), preserve it.
                 if i not in registered_now:
                     shutil.rmtree(line_dir(i), ignore_errors=True)
                 _warn_registered_devices()
+                if interrupted:
+                    raise
                 done = sum(1 for j in range(1, total + 1)
                            if (line_dir(j) / "profile.conf").exists())
                 raise SystemExit(
