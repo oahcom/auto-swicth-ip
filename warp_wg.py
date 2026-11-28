@@ -140,8 +140,11 @@ def _snapshot_files(paths: list[Path]) -> dict[Path, Path | None]:
                 # Keep the state snapshot on an independent inode.
                 try:
                     shutil.copy2(path, backup, follow_symlinks=False)
+                    backup_mode = stat.S_IMODE(info.st_mode)
+                    os.chmod(backup, backup_mode | stat.S_IWUSR)
                     snapshot_fd = os.open(backup, os.O_RDWR | os.O_CLOEXEC)
                     try:
+                        os.fchmod(snapshot_fd, backup_mode)
                         os.fsync(snapshot_fd)
                     finally:
                         os.close(snapshot_fd)
