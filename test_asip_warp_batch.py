@@ -288,3 +288,65 @@ for u in $UNITS; do
 done
 """)
     assert result.returncode == 0, result.stderr
+
+
+
+def test_warp_restore_rejects_symlink_backup(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_warp_mask_units || exit 110
+f="$ASIP_UNIT_DIR/warp-wg-1.service"
+external="$ASIP_DIR/external-unit"
+printf 'untrusted-target\n' > "$external"
+rm -f "$f.asip-bak"
+ln -s "$external" "$f.asip-bak"
+_warp_restore_units && exit 111
+[ -L "$f" ] && [ "$(readlink "$f")" = /dev/null ] || exit 112
+[ -L "$f.asip-bak" ] && [ "$(readlink "$f.asip-bak")" = "$external" ] || exit 113
+grep -qx 'untrusted-target' "$external" || exit 114
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_cmd_warp_lifecycle_lock_serializes_processes(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+worker='
+set -- -h
+source "$ASIP_SCRIPT" >/dev/null
+_cmd_warp_unlocked() {
+  printf "start:%s\n" "$CASE_ID" >> "$ASIP_DIR/order.log"
+  sleep 0.15
+  printf "end:%s\n" "$CASE_ID" >> "$ASIP_DIR/order.log"
+}
+cmd_warp stop
+'
+CASE_ID=one bash -c "$worker" &
+CASE_ID=two bash -c "$worker" &
+wait
+mapfile -t lines < "$ASIP_DIR/order.log"
+[ "${#lines[@]}" -eq 4 ] || exit 120
+case "${lines[0]}:${lines[1]}:${lines[2]}:${lines[3]}" in
+  start:one:end:one:start:two:end:two|start:two:end:two:start:one:end:one) exit 0 ;;
+  *) exit 121 ;;
+esac
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_cmd_warp_start_does_not_mask_when_stop_rollback_fails(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_warp_mask_units || exit 130
+_singbox() { return 0; }
+_sctl() {
+  case "$1" in
+    start|stop) return 99 ;;
+    daemon-reload) return 0 ;;
+    *) return 0 ;;
+  esac
+}
+cmd_warp start && exit 131
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "$f.asip-bak" ] || exit 132
+done
+""")
+    assert result.returncode == 0, result.stderr
