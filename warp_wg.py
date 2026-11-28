@@ -184,15 +184,26 @@ def _restore_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
 
 # ---------------------------------------------------------------- WARP 注册
 
-def _regular_file_exists(path: Path, label: str) -> bool:
-    """Return False for a missing path; reject symlinks and non-regular files."""
+def _regular_file_exists(
+    path: Path, label: str, secure: bool = False
+) -> bool:
+    """Open without following links; optionally tighten the verified inode to 0600."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     try:
-        info = path.lstat()
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return False
-    if not stat.S_ISREG(info.st_mode):
-        raise RuntimeError(f"拒绝使用非普通{label}文件: {path}")
-    return True
+    except OSError as exc:
+        raise RuntimeError(f"拒绝打开不安全的{label}文件: {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError(f"拒绝使用非普通文件或多硬链接{label}: {path}")
+        if secure:
+            os.fchmod(fd, 0o600)
+        return True
+    finally:
+        os.close(fd)
 
 
 def _open_project_directory(
@@ -293,8 +304,8 @@ def _register_line_unlocked(
     # The leaf is private before any credential-producing subprocess starts.
     _line_directory_exists(d, create=True)
     acc, prof = d / "account.toml", d / "profile.conf"
-    account_exists = _regular_file_exists(acc, "WARP account")
-    profile_exists = _regular_file_exists(prof, "WARP profile")
+    account_exists = _regular_file_exists(acc, "WARP account", secure=True)
+    profile_exists = _regular_file_exists(prof, "WARP profile", secure=True)
     if profile_exists and not force:
         return
     wgcf = _wg()["wgcf_bin"]
@@ -313,10 +324,10 @@ def _register_line_unlocked(
             on_registration_started(i)
         _register_with_backoff(wgcf, acc, line_tag(i))
         if acc.exists():
-            os.chmod(acc, 0o600)
+            _regular_file_exists(acc, "WARP account", secure=True)
     _run([wgcf, "generate", "--config", str(acc), "-p", str(prof)])
-    for p in (acc, prof):
-        os.chmod(p, 0o600)
+    _regular_file_exists(acc, "WARP account", secure=True)
+    _regular_file_exists(prof, "WARP profile", secure=True)
 
 
 
