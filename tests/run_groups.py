@@ -14,8 +14,7 @@ pytest 单进程跑全量时这些污染源互相叠加（实证：test_rotate.p
 独立 python 进程（组间零共享），同一组可重复运行得到稳定红绿信号。
 
 分组规则与 conftest.py 的 _GROUP_PREFIXES 一致（文件名前缀 test_<组名>_*，
-标记由 conftest 自动打点），这里通过收集结果的模块名机械推导，无手工清单
-漂移问题。默认开写入护栏（ASIP_TEST_WRITE_GUARD=block）：跑测试不许写
+标记由 conftest 自动打点），这里仅枚举文件路径并机械推导，不导入其他分组模块，也无手工清单漂移问题。默认开写入护栏（ASIP_TEST_WRITE_GUARD=block）：跑测试不许写
 生产状态目录 —— 与 conftest 的写入审计钩子配套。
 """
 import argparse
