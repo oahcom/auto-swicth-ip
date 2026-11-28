@@ -660,6 +660,9 @@ def test_register_line_protects_credentials_before_generate(tmp_path, monkeypatc
     warp_wg.register_line(1, on_registration_started=lambda i: events.append("callback"))
 
     assert events == ["callback", "register", "generate"]
+    assert (tmp_path / ".warp").stat().st_mode & 0o777 == 0o700
+    assert (tmp_path / ".warp" / "wglines").stat().st_mode & 0o777 == 0o700
+    assert warp_wg.line_dir(1).stat().st_mode & 0o777 == 0o700
     assert (warp_wg.line_dir(1) / "account.toml").stat().st_mode & 0o777 == 0o600
 
 
@@ -749,3 +752,5 @@ def test_apply_rejects_symlinked_line_directory_components(
 
     assert (outside / "profile.conf").read_text() == PROFILE
     assert (outside / "account.toml").read_text() == "external account"
+    assert (outside / "profile.conf").stat().st_mode & 0o777 == 0o644
+    assert (outside / "account.toml").stat().st_mode & 0o777 == 0o644
