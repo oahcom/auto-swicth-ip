@@ -709,24 +709,6 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
     if total <= 0:
         raise SystemExit("线路数为 0：设置 WARP_WG_FAMILIES / WARP_WG_COUNT")
 
-    for i in range(1, total + 1):
-        if not (line_dir(i) / "profile.conf").exists():
-            if dry_run:
-                print(f"[dry-run] 将注册 {line_tag(i)}", file=sys.stderr)
-                continue
-            print(f"注册 {line_tag(i)} …", file=sys.stderr)
-            try:
-                register_line(i)
-            except (RuntimeError, SystemExit) as e:
-                # 半成品目录会让下次 apply 误以为已注册，清掉才能重来。
-                shutil.rmtree(line_dir(i), ignore_errors=True)
-                done = sum(1 for j in range(1, total + 1)
-                           if (line_dir(j) / "profile.conf").exists())
-                raise SystemExit(
-                    f"✗ {line_tag(i)} 注册失败: {e}\n"
-                    f"  已就绪 {done} 条线，可先按 --count {done} 生成配置；"
-                    f" 新设备的注册窗口过去后再补齐。") from e
-
     pool = udp_capable(load_nodes(), probe=probe)
     by_tag = {n["tag"]: n for n in pool}
     # 实测判定不可用的节点不参与落地选择：拿死节点当 home，这条线就永远
@@ -803,6 +785,25 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
             home_nodes = assign_nodes(
                 usable, homes, start, key=region_key,
                 rank=lambda k: 0 if k in known else 1)
+    # 先完成所有候选与数量校验，再注册设备。渠道不足时必须在任何 Cloudflare
+    # 设备注册/凭据落盘之前失败，避免留下本次 apply 不会使用的孤儿 lineN。
+    for i in range(1, total + 1):
+        if not (line_dir(i) / "profile.conf").exists():
+            if dry_run:
+                print(f"[dry-run] 将注册 {line_tag(i)}", file=sys.stderr)
+                continue
+            print(f"注册 {line_tag(i)} …", file=sys.stderr)
+            try:
+                register_line(i)
+            except (RuntimeError, SystemExit) as e:
+                shutil.rmtree(line_dir(i), ignore_errors=True)
+                done = sum(1 for j in range(1, total + 1)
+                           if (line_dir(j) / "profile.conf").exists())
+                raise SystemExit(
+                    f"✗ {line_tag(i)} 注册失败: {e}\n"
+                    f"  已就绪 {done} 条线，可先按 --count {done} 生成配置；"
+                    f" 新设备的注册窗口过去后再补齐。") from e
+
     state = {"lines": {}, "updated": int(time.time())}
     for i in range(1, total + 1):
         group = (i - 1) // per
