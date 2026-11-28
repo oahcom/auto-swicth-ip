@@ -914,6 +914,7 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
             if publish:
                 refresh_main_outbounds()
             write_json(str(state_path()), state, mode=0o600, indent=2)
+            committed = True
             return state
         except BaseException as exc:
             if snapshots:
@@ -923,9 +924,6 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
                     raise RuntimeError(
                         f"apply 失败且回滚不完整: {rollback_error}") from exc
             raise
-        else:
-            committed = not dry_run
-            return state
         finally:
             if committed:
                 _discard_file_snapshots(snapshots)
