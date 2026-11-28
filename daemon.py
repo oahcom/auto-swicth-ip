@@ -5380,20 +5380,42 @@ def _rehome_one(tag: str, node: str | None) -> str:
         # apply's final generation check uses this lock; an unlocked daemon writer
         # could otherwise land between that check and publication.
         with warp_wg._state_lock():
-            st = warp_wg._read_state()
-            line = (st.get("lines") or {}).get(tag)
+            raw_state = warp_wg._state_generation()
+            if raw_state is None:
+                raise RuntimeError("WG state 文件缺失，拒绝重定位")
+            try:
+                st = json.loads(raw_state)
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise RuntimeError("WG state 文件损坏，拒绝重定位") from exc
+            lines = st.get("lines") if isinstance(st, dict) else None
+            if not isinstance(lines, dict):
+                raise RuntimeError("WG state 缺少有效 lines 映射，拒绝重定位")
+            line = lines.get(tag)
+            if line is None and m.get("backfill_for"):
+                # Backfill lines are freshly registered and intentionally have no
+                # state row yet. Seed a complete generation record before publishing.
+                index = int(m["index"])
+                family = m.get("family") or warp_wg.line_family(index)
+                rotation = [node] + [candidate for candidate in nodes if candidate != node]
+                line = {
+                    "unit": warp_wg.unit_name(index),
+                    "port": warp_wg._wg()["base_port"] + index - 1,
+                    "node": node,
+                    "family": family,
+                    "home": node,
+                    "rotation": rotation,
+                    "rebind_ts": int(time.time()),
+                }
+                lines[tag] = line
             if not isinstance(line, dict):
                 # A config-only rehome would leave the state generation unchanged;
                 # apply could then publish a stale topology over this daemon write.
-                print(
-                    f"⚠ {tag} 缺少有效 WG state 记录，拒绝只写线路配置",
-                    file=sys.stderr,
-                )
-                return "err"
+                raise RuntimeError(f"{tag} 缺少有效 WG state 记录，拒绝只写线路配置")
             warp_wg.write_line(int(m["index"]), nodes[node],
                                family=m.get("family"))
             line["node"] = node
             line["rebind_ts"] = int(time.time())
+            st["updated"] = int(time.time())
             warp_wg.write_json(
                 str(warp_wg.state_path()), st, mode=0o600, indent=2)
         return "ok"
