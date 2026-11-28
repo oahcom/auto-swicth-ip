@@ -234,10 +234,17 @@ cmd_warp() {
         echo "✗ WARP 状态目录在创建期间变为非普通目录" >&2
         return 1
       }
-      chmod 700 "$warp_dir" || {
-        echo "✗ 无法保护 WARP 状态目录" >&2
+      local warp_mode
+      warp_mode=$(stat -c %a -- "$warp_dir" 2>/dev/null) || {
+        echo "✗ 无法检查 WARP 状态目录权限" >&2
         return 1
       }
+      if (( (8#$warp_mode & 0022) != 0 )); then
+        chmod 700 "$warp_dir" || {
+          echo "✗ 无法保护 WARP 状态目录" >&2
+          return 1
+        }
+      fi
       if [ -L "$lock_path" ] || { [ -e "$lock_path" ] && [ ! -f "$lock_path" ]; }; then
         echo "✗ WARP 生命周期锁不是普通文件" >&2
         return 1
