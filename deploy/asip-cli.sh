@@ -946,6 +946,9 @@ _warp_mask_units() {
     [ -L "$f" ] && continue
     if [ ! -f "$f.asip-bak" ]; then
       _as_root cp -p "$f" "$f.asip-bak" || {
+        if ! _as_root rm -f "$f.asip-bak"; then
+          echo "✗ 备份 $u 失败且无法清理部分备份: $f.asip-bak" >&2
+        fi
         echo "✗ 备份 $u 失败" >&2
         return 1
       }
