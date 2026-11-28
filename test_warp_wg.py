@@ -10,6 +10,7 @@ import json
 import multiprocessing
 import os
 import subprocess
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -477,7 +478,6 @@ def test_apply_calls_are_serialized_without_locking_dry_run(tmp_path, monkeypatc
     assert max_active == 1
     assert (tmp_path / ".warp" / "warp_wg_apply.lock").exists()
 
-    shutil = __import__("shutil")
     shutil.rmtree(tmp_path / ".warp")
     assert warp_wg.apply(count=1, dry_run=True) == {"ok": True}
     assert not (tmp_path / ".warp").exists()
