@@ -179,6 +179,39 @@ def _regular_file_exists(path: Path, label: str) -> bool:
     return True
 
 
+def _line_directory_exists(path: Path, create: bool = False) -> bool:
+    """Check every in-project directory component without following symlinks."""
+    try:
+        relative = path.relative_to(PROJECT)
+    except ValueError as exc:
+        raise RuntimeError(f"线路目录不在项目目录内: {path}") from exc
+    try:
+        root_info = PROJECT.lstat()
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"项目目录不存在: {PROJECT}") from exc
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise RuntimeError(f"拒绝使用非普通项目目录: {PROJECT}")
+
+    current = PROJECT
+    for part in relative.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if not create:
+                return False
+            try:
+                current.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            info = current.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise RuntimeError(f"拒绝使用包含 symlink/非目录的线路路径: {current}")
+    if create:
+        os.chmod(path, 0o700)
+    return True
+
+
 def register_line(
     i: int, force: bool = False,
     on_registration_started: Callable[[int], None] | None = None,
@@ -191,11 +224,9 @@ def register_line(
     让 apply 保守追踪可能产生的 Cloudflare 外部副作用。
     """
     d = line_dir(i)
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if d.is_symlink() or not d.is_dir():
-        raise RuntimeError(f"拒绝使用非普通线路目录: {d}")
-    # Protect credentials from the instant wgcf creates them, before post-command chmod.
-    os.chmod(d, 0o700)
+    # Create each component only after lstat confirms it is not a symlink.
+    # The leaf is private before any credential-producing subprocess starts.
+    _line_directory_exists(d, create=True)
     acc, prof = d / "account.toml", d / "profile.conf"
     account_exists = _regular_file_exists(acc, "WARP account")
     profile_exists = _regular_file_exists(prof, "WARP profile")
@@ -916,9 +947,14 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             )
 
     for i in range(1, total + 1):
-        profile_exists = _regular_file_exists(
-            line_dir(i) / "profile.conf", "WARP profile")
-        _regular_file_exists(line_dir(i) / "account.toml", "WARP account")
+        line_path = line_dir(i)
+        line_exists = _line_directory_exists(line_path)
+        profile_exists = (
+            _regular_file_exists(line_path / "profile.conf", "WARP profile")
+            if line_exists else False
+        )
+        if line_exists:
+            _regular_file_exists(line_path / "account.toml", "WARP account")
         if not profile_exists:
             if dry_run:
                 print(f"[dry-run] 将注册 {line_tag(i)}", file=sys.stderr)
