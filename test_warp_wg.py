@@ -1200,3 +1200,30 @@ def test_register_line_rejects_fifo_credential_without_blocking(
         warp_wg.register_line(1)
 
     assert (d / filename).is_fifo()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo"])
+def test_read_state_rejects_unsafe_state_file_without_blocking(
+    tmp_path, monkeypatch, kind
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    state = tmp_path / ".warp" / "state.json"
+    state.parent.mkdir()
+    external = tmp_path / "external-state.json"
+    external.write_text(json.dumps({"lines": {"WARP-WG-1": {"node": "external"}}}))
+    if kind == "symlink":
+        state.symlink_to(external)
+    elif kind == "hardlink":
+        os.link(external, state)
+    else:
+        os.mkfifo(state)
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+
+    with pytest.raises(RuntimeError, match="WG state"):
+        warp_wg._read_state()
+
+    if kind != "fifo":
+        assert json.loads(external.read_text())["lines"]["WARP-WG-1"]["node"] == "external"
+        assert external.stat().st_mode & 0o777 == 0o644
+    else:
+        assert state.is_fifo()
