@@ -355,3 +355,30 @@ for u in $UNITS; do
 done
 """)
     assert result.returncode == 0, result.stderr
+
+
+def test_cmd_warp_stop_cleans_partial_backup_after_cp_failure(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_singbox() { return 0; }
+_sctl() {
+  case "$1" in
+    stop|start|daemon-reload) printf '%s\n' "$1" >> "$ASIP_DIR/sctl.log"; return 0 ;;
+    *) return 0 ;;
+  esac
+}
+_as_root() {
+  if [ "$1" = cp ] && [[ "$4" == *warp-wg-2.service.asip-bak ]]; then
+    printf 'partial backup\n' > "$4"
+    return 99
+  fi
+  "$@"
+}
+cmd_warp stop && exit 140
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "$f.asip-bak" ] || exit 141
+  grep -qx "original:$u" "$f" || exit 142
+done
+grep -qx start "$ASIP_DIR/sctl.log" || exit 143
+""")
+    assert result.returncode == 0, result.stderr
