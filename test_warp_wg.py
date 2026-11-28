@@ -1284,3 +1284,18 @@ def test_read_state_rejects_unsafe_state_file_without_blocking(
             warp_wg._read_state()
         assert json.loads(external.read_text())["lines"]["WARP-WG-1"]["node"] == "external"
         assert external.stat().st_mode & 0o777 == external_mode
+
+
+def test_read_state_rejects_symlinked_warp_parent(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    state = outside / "state.json"
+    state.write_text(json.dumps({"lines": {"WARP-WG-1": {"node": "external"}}}))
+    (tmp_path / ".warp").symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(warp_wg, "state_path", lambda: tmp_path / ".warp" / "state.json")
+
+    with pytest.raises(RuntimeError, match="symlink/非目录"):
+        warp_wg._read_state()
+
+    assert json.loads(state.read_text())["lines"]["WARP-WG-1"]["node"] == "external"
