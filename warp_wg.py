@@ -277,7 +277,7 @@ def _line_directory_exists(
     return True
 
 
-def register_line(
+def _register_line_unlocked(
     i: int, force: bool = False,
     on_registration_started: Callable[[int], None] | None = None,
 ) -> None:
@@ -317,6 +317,22 @@ def register_line(
     _run([wgcf, "generate", "--config", str(acc), "-p", str(prof)])
     for p in (acc, prof):
         os.chmod(p, 0o600)
+
+
+
+def register_line(
+    i: int, force: bool = False,
+    on_registration_started: Callable[[int], None] | None = None,
+) -> None:
+    """跨进程串行注册单条线路，apply、CLI 和 daemon 共用同一把 line lock."""
+    line_no = int(i)
+    if line_no < 1:
+        raise ValueError(f"线路编号必须为正整数: {i}")
+    with _file_lock(f"warp_wg_register_line_{line_no}.lock"):
+        return _register_line_unlocked(
+            line_no, force=force,
+            on_registration_started=on_registration_started,
+        )
 
 
 def _register_with_backoff(wgcf: str, acc: Path, tag: str,
