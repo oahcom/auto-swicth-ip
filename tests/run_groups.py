@@ -67,29 +67,32 @@ def _group_of(mod_path: str) -> str:
 
 
 def _collect_groups():
-    """跑一次 --collect-only，从收集结果推导 组名 -> 文件集合。"""
-    r = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q",
-         "-p", "no:cacheprovider"],
-        capture_output=True, text=True, cwd=REPO_ROOT, timeout=300)
+    """按 pytest 的 test_*.py 命名规则枚举文件，不导入其他组的测试模块。"""
     groups = {}
-    for line in r.stdout.splitlines():
-        line = line.strip()
-        if "::" not in line:
-            continue
-        mod = line.split("::", 1)[0]
-        if not mod.endswith(".py"):
-            continue
-        mod = mod[:-3]
-        groups.setdefault(_group_of(mod), set()).add(mod)
+    ignored_dirs = {
+        ".git", ".pytest_cache", "__pycache__", ".venv", "venv",
+        "node_modules", "build", "dist", ".tox",
+    }
+    for root, dirs, files in os.walk(REPO_ROOT):
+        dirs[:] = sorted(
+            name for name in dirs
+            if name not in ignored_dirs and not name.startswith(".")
+        )
+        for filename in files:
+            if not filename.startswith("test_") or not filename.endswith(".py"):
+                continue
+            full_path = os.path.join(root, filename)
+            relative = os.path.relpath(full_path, REPO_ROOT).replace(os.sep, "/")
+            module_path = relative[:-3]
+            groups.setdefault(_group_of(module_path), set()).add(relative)
     if not groups:
-        sys.exit("收集失败或无用例：\n" + r.stdout[-2000:] + r.stderr[-2000:])
+        sys.exit("未找到 test_*.py 测试文件")
     return groups
 
 
-def _run_group(group, env, extra):
+def _run_group(group, files, env, extra):
     cmd = [sys.executable, "-m", "pytest", "-m", group,
-           "-p", "no:cacheprovider", "-q"] + extra
+           "-p", "no:cacheprovider", "-q"] + sorted(files) + extra
     t0 = time.time()
     r = subprocess.run(cmd, capture_output=True, text=True,
                        cwd=REPO_ROOT, env=env, timeout=1800)
@@ -101,7 +104,6 @@ def _run_group(group, env, extra):
     counts = {k: int(n) for n, k in SUMMARY_RE.findall(tail)}
     failed_ids = set(FAILED_RE.findall(out))
     return r.returncode, counts, dt, tail, failed_ids
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -138,7 +140,8 @@ def main():
         if args.repeat > 1:
             print("════ 第 %d/%d 遍 ════" % (rep, args.repeat))
         for g in order:
-            rc, counts, dt, tail, failed_ids = _run_group(g, env, args.extra)
+            rc, counts, dt, tail, failed_ids = _run_group(
+                g, groups[g], env, args.extra)
             stat = " ".join("%s %s" % (n, k) for k, n in
                             sorted(counts.items())) or "无结果"
             unexpected = sorted(failed_ids - EXPECTED_RED)
