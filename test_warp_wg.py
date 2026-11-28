@@ -263,6 +263,8 @@ def test_apply_rolls_back_all_published_files_on_failure(tmp_path, monkeypatch, 
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
+        if on_registered:
+            on_registered(i)
         original_write_json(str(d / "singbox.json"), {"old_line": i},
                             mode=0o600, indent=2)
     original_write_json(str(main_outbounds), {"generation": "old"},
@@ -317,10 +319,12 @@ def test_apply_writes_line_configs_and_state(tmp_path, monkeypatch):
     monkeypatch.setattr(warp_wg, "load_nodes", lambda: pool)
     monkeypatch.setattr(warp_wg, "refresh_main_outbounds", lambda: None)
 
-    def fake_register(i, force=False):
+    def fake_register(i, force=False, on_registered=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
+        if on_registered:
+            on_registered(i)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
 
@@ -346,10 +350,12 @@ def test_apply_rejects_short_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
     monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a", "a.example.com")])
 
-    def fake_register(i, force=False):
+    def fake_register(i, force=False, on_registered=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
+        if on_registered:
+            on_registered(i)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     with pytest.raises(SystemExit):
@@ -378,11 +384,13 @@ def test_apply_rejects_short_block_plan_before_publishing(tmp_path, monkeypatch)
 
     registered = []
 
-    def fake_register(i, force=False):
+    def fake_register(i, force=False, on_registered=None):
         registered.append(i)
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
+        if on_registered:
+            on_registered(i)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     with pytest.raises(SystemExit, match="拒绝部分 apply"):
@@ -510,10 +518,12 @@ def test_apply_reports_registered_devices_after_publication_failure(
     monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
     monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
 
-    def fake_register(i, force=False):
+    def fake_register(i, force=False, on_registered=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
+        if on_registered:
+            on_registered(i)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     def fail_write_line(*args, **kwargs):
