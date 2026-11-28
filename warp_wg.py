@@ -187,7 +187,21 @@ def _restore_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
             if backup is None:
                 path.unlink(missing_ok=True)
             else:
-                os.replace(backup, path)
+                try:
+                    backup_info = backup.lstat()
+                    path_info = path.lstat()
+                except FileNotFoundError:
+                    os.replace(backup, path)
+                else:
+                    if (backup_info.st_dev, backup_info.st_ino) == (
+                        path_info.st_dev, path_info.st_ino
+                    ):
+                        # Unchanged hard-link snapshots share the original inode.
+                        # rename/replace of two names for the same inode is a no-op
+                        # on Linux, so explicitly unlink the redundant snapshot.
+                        backup.unlink()
+                    else:
+                        os.replace(backup, path)
         except OSError as exc:
             errors.append(f"{path}: 文件恢复失败（快照可能仍保留）: {exc}")
             continue
