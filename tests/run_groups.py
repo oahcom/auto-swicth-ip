@@ -94,8 +94,10 @@ def _run_group(group, env, extra):
     r = subprocess.run(cmd, capture_output=True, text=True,
                        cwd=REPO_ROOT, env=env, timeout=1800)
     dt = time.time() - t0
-    out = r.stdout or ""
-    tail = out[-800:]
+    # Pytest may write collection/import errors to stderr. Keep both streams
+    # so an error-only run cannot be reduced to an empty "无结果" summary.
+    out = "\\n".join(part for part in (r.stdout, r.stderr) if part)
+    tail = out[-2000:]
     counts = {k: int(n) for n, k in SUMMARY_RE.findall(tail)}
     failed_ids = set(FAILED_RE.findall(out))
     return r.returncode, counts, dt, tail, failed_ids
@@ -141,20 +143,32 @@ def main():
                             sorted(counts.items())) or "无结果"
             unexpected = sorted(failed_ids - EXPECTED_RED)
             expected = sorted(failed_ids & EXPECTED_RED)
-            if unexpected or (rc != 0 and not failed_ids):
-                flag = "FAIL"      # 意外红，或无 FAILED 明细的异常（收集错等）
+            errors = counts.get("error", 0)
+            extra_failed = max(0, counts.get("failed", 0) - len(expected))
+            unattributed_nonzero = rc != 0 and not failed_ids
+            has_failure = bool(unexpected) or errors > 0 or extra_failed > 0 or unattributed_nonzero
+            if has_failure:
+                flag = "FAIL"
+                details = unexpected or []
+                if errors:
+                    details.append("<pytest error: %d>" % errors)
+                if extra_failed:
+                    details.append("<unmatched failed count: %d>" % extra_failed)
+                if unattributed_nonzero:
+                    details.append("<pytest exited %d without FAILED details>" % rc)
+                failed.append((rep, g, details))
             elif expected:
                 flag = "EXP-RED"   # 预期红：③组修前红，漂移修复后转绿
             elif rc != 0:
                 flag = "FAIL"
+                failed.append((rep, g, ["<pytest exited %d>" % rc]))
             else:
                 flag = "OK"
             print("[%s] %-14s %-38s %6.1fs" % (flag, g, stat, dt))
             for tid in expected:
                 expected_seen.append((rep, tid))
                 print("       预期红（③组修前红）: %s" % tid)
-            if unexpected:
-                failed.append((rep, g, unexpected))
+            if has_failure or rc != 0:
                 print(tail)
     if expected_seen:
         print("\n预期红 %d 例次（③组漂移验收，有意设计，非故障）：%s"
