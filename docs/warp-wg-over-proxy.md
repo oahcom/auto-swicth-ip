@@ -113,7 +113,7 @@ WARP_WG_FAMILIES=v4,v6,v6,v6 WARP_WG_NODES=4 \
 
 Cloudflare 对设备注册限流：实测同一窗口到第 10 台返回 `429 Too Many Requests`。
 `register_line` 按 30/90/240s 退避重试。若注册成功后 profile 生成/权限设置失败，或注册过程被中断，
-apply 会把 Cloudflare 设备视为「可能已注册」，注册前逐级验证 `.warp/wglines/lineN` 都不是符号链接，并将目录链收紧到 `0700`；随后尽力将
+apply 会把 Cloudflare 设备视为「可能已注册」，注册前通过 dirfd/O_NOFOLLOW 逐级验证 `.warp/wglines/lineN` 都不是符号链接；线路目录收紧到 `0700`，可被其他用户写入的父目录也会收紧；随后尽力将
 `account.toml` 权限收紧到 `0600`；不会自动删除外部设备或凭据，以免丢失恢复所需的账号信息。已有 `account.toml` 但缺少
 profile 时会复用账号文件，不重复注册。只有注册命令尚未开始、且没有账号文件的半成品目录才会清理；一旦 apply 记录注册尝试（在调用注册子进程前），即使命令失败且未落下账号文件，也会按可能存在外部副作用处理。
 错误信息会提示已就绪的线路数，可先按 `--count N` 生成配置。线路数超过 8 条时分批注册。
