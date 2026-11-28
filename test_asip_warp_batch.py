@@ -307,34 +307,31 @@ grep -qx 'untrusted-target' "$external" || exit 114
     assert result.returncode == 0, result.stderr
 
 
-def test_cmd_warp_lifecycle_lock_serializes_processes(tmp_path):
+def test_cmd_warp_lifecycle_lock_is_held_across_operation(tmp_path):
     result = _run_batch_case(tmp_path, r"""
 worker='
 set -- -h
 source "$ASIP_SCRIPT" >/dev/null
-: > "$ASIP_DIR/attempt-$CASE_ID"
-other=one
-[ "$CASE_ID" = one ] && other=two
-while [ ! -e "$ASIP_DIR/attempt-$other" ]; do sleep 0.01; done
 _cmd_warp_unlocked() {
-  : > "$ASIP_DIR/active-$CASE_ID"
-  other=one
-  [ "$CASE_ID" = one ] && other=two
-  for i in $(seq 1 100); do
-    [ -e "$ASIP_DIR/active-$other" ] && {
-      echo overlap >> "$ASIP_DIR/overlap.log"
-      break
-    }
-    sleep 0.01
-  done
-  rm -f "$ASIP_DIR/active-$CASE_ID"
+  : > "$ASIP_DIR/inside-operation"
+  while [ ! -e "$ASIP_DIR/release-operation" ]; do sleep 0.01; done
 }
 cmd_warp stop
 '
-CASE_ID=one bash -c "$worker" &
-CASE_ID=two bash -c "$worker" &
-wait || exit 122
-[ ! -e "$ASIP_DIR/overlap.log" ] || exit 121
+bash -c "$worker" &
+pid=$!
+for i in $(seq 1 200); do
+  [ -e "$ASIP_DIR/inside-operation" ] && break
+  sleep 0.01
+done
+[ -e "$ASIP_DIR/inside-operation" ] || { kill "$pid" 2>/dev/null; exit 120; }
+flock -n "$ASIP_DIR/.warp/warp-lifecycle.lock" -c true && {
+  touch "$ASIP_DIR/release-operation"
+  wait "$pid"
+  exit 121
+}
+touch "$ASIP_DIR/release-operation"
+wait "$pid" || exit 122
 """)
     assert result.returncode == 0, result.stderr
 
