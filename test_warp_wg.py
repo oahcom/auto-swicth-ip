@@ -1413,8 +1413,10 @@ def test_daemon_wg_rehome_holds_state_lock_for_config_and_state(
     monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
 
     original_state_lock = warp_wg._state_lock
+    original_write_json = warp_wg.write_json
     lock_depth = {"value": 0}
-    write_seen = {"value": False}
+    config_write_seen = {"value": False}
+    state_write_seen = {"value": False}
 
     @contextmanager
     def observed_state_lock():
@@ -1427,13 +1429,21 @@ def test_daemon_wg_rehome_holds_state_lock_for_config_and_state(
 
     def fake_write_line(index, node, family=None):
         assert lock_depth["value"] == 1
-        write_seen["value"] = True
+        config_write_seen["value"] = True
+
+    def checked_write_json(path, *args, **kwargs):
+        if Path(path) == state:
+            assert lock_depth["value"] == 1
+            state_write_seen["value"] = True
+        return original_write_json(path, *args, **kwargs)
 
     monkeypatch.setattr(warp_wg, "_state_lock", observed_state_lock)
     monkeypatch.setattr(warp_wg, "write_line", fake_write_line)
+    monkeypatch.setattr(warp_wg, "write_json", checked_write_json)
 
     assert daemon._rehome_one("WARP-WG-1", "target") == "ok"
-    assert write_seen["value"]
+    assert config_write_seen["value"]
+    assert state_write_seen["value"]
     assert lock_depth["value"] == 0
     assert json.loads(state.read_text())["lines"]["WARP-WG-1"]["node"] == "target"
 
@@ -1535,3 +1545,38 @@ def test_state_snapshot_restore_failure_preserves_recovery_copy(
     finally:
         monkeypatch.setattr(warp_wg.os, "replace", original_replace)
         warp_wg._discard_file_snapshots(snapshots)
+
+
+@pytest.mark.parametrize("state_kind", ["missing_file", "missing_tag", "invalid_record", "malformed_json"])
+def test_daemon_wg_rehome_refuses_to_write_config_without_state_record(
+    tmp_path, monkeypatch, state_kind
+):
+    import daemon
+
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    state = tmp_path / ".warp" / "state.json"
+    state.parent.mkdir()
+    if state_kind == "missing_tag":
+        state.write_text(json.dumps({"lines": {"OTHER": {"node": "before"}}}))
+    elif state_kind == "invalid_record":
+        state.write_text(json.dumps({"lines": {"WARP-WG-1": "invalid"}}))
+    elif state_kind == "malformed_json":
+        state.write_text("{not-json")
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+    monkeypatch.setattr(daemon, "_warp_member", lambda tag: {
+        "tag": tag, "kind": "wg", "index": 1, "family": "v6",
+    })
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("target")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(
+        warp_wg, "write_line",
+        lambda *a, **k: pytest.fail("missing state must fail before line config write"),
+    )
+
+    assert daemon._rehome_one("WARP-WG-1", "target") == "err"
+    if state_kind == "missing_file":
+        assert not state.exists()
+    elif state_kind == "missing_tag":
+        assert "WARP-WG-1" not in json.loads(state.read_text())["lines"]
+    elif state_kind == "invalid_record":
+        assert json.loads(state.read_text())["lines"]["WARP-WG-1"] == "invalid"
