@@ -138,12 +138,16 @@ def _snapshot_files(paths: list[Path]) -> dict[Path, Path | None]:
                 # State readers require st_nlink == 1. A hard-link rollback snapshot
                 # would make our own valid state look unsafe until publication.
                 # Keep the state snapshot on an independent inode.
-                shutil.copy2(path, backup, follow_symlinks=False)
-                snapshot_fd = os.open(backup, os.O_RDONLY | os.O_CLOEXEC)
                 try:
-                    os.fsync(snapshot_fd)
-                finally:
-                    os.close(snapshot_fd)
+                    shutil.copy2(path, backup, follow_symlinks=False)
+                    snapshot_fd = os.open(backup, os.O_RDONLY | os.O_CLOEXEC)
+                    try:
+                        os.fsync(snapshot_fd)
+                    finally:
+                        os.close(snapshot_fd)
+                except BaseException:
+                    backup.unlink(missing_ok=True)
+                    raise
             else:
                 os.unlink(backup_name)
                 os.link(path, backup, follow_symlinks=False)
