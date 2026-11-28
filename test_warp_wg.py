@@ -823,6 +823,8 @@ def test_apply_secures_existing_wg_directory_chain(tmp_path, monkeypatch):
     assert warp_root.stat().st_mode & 0o777 == 0o700
     assert lines_root.stat().st_mode & 0o777 == 0o700
     assert line.stat().st_mode & 0o777 == 0o700
+    assert (line / "account.toml").stat().st_mode & 0o777 == 0o600
+    assert (line / "profile.conf").stat().st_mode & 0o777 == 0o600
 
 
 def test_dry_run_does_not_tighten_existing_wg_directories(tmp_path, monkeypatch):
@@ -840,6 +842,8 @@ def test_dry_run_does_not_tighten_existing_wg_directories(tmp_path, monkeypatch)
 
     for directory in (warp_root, lines_root, line):
         assert directory.stat().st_mode & 0o777 == 0o777
+    assert (line / "account.toml").stat().st_mode & 0o777 == 0o644
+    assert (line / "profile.conf").stat().st_mode & 0o777 == 0o644
     assert not (warp_root / "warp_wg_apply.lock").exists()
 
 
