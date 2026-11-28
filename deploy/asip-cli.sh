@@ -881,11 +881,11 @@ cmd_warp() {
   case "${1:-status}" in
     stop)
       echo "→ 切 opencode 出口到轮换池 proxy"
-      _singbox PUT /proxies/$ASIP_WARP_SELECTOR '{"name":"proxy"}' >/dev/null
+      _singbox PUT /proxies/$ASIP_WARP_SELECTOR '{"name":"proxy"}' >/dev/null || { echo "✗ selector 切换到 proxy 失败，拒绝停止 WARP" >&2; return 1; }
       # Restart=always 会让 stop 后 5s 重生；systemctl mask 会因单元文件已存在而失败，
       # 直接把单元文件覆盖成 /dev/null 软链才是有效屏蔽（原文件内容见下方 start 的还原）。
       echo "→ 停止并屏蔽 WARP 隧道"
-      _sctl stop $UNITS 2>/dev/null
+      _sctl stop $UNITS 2>/dev/null || { echo "✗ 停止 WARP 单元失败，拒绝屏蔽" >&2; return 1; }
       for u in $UNITS; do
         f="$ASIP_UNIT_DIR/$u"
         # 备份失败必须中止：原本行之后无条件 ln -sf /dev/null，cp 失败时
@@ -896,7 +896,7 @@ cmd_warp() {
         fi
         _as_root ln -sf /dev/null "$f" || return 1
       done
-      _sctl daemon-reload
+      _sctl daemon-reload || { echo "✗ systemd daemon-reload 失败" >&2; return 1; }
       sleep 1
       echo "WARP:   $(_sctl is-active $UNITS 2>/dev/null | tr '\n' ' ')"
       echo "出口:   $(_exit_now)"
@@ -910,8 +910,8 @@ cmd_warp() {
           _as_root mv "$f.asip-bak" "$f" || return 1
         fi
       done
-      _sctl daemon-reload
-      _sctl start $UNITS
+      _sctl daemon-reload || { echo "✗ systemd daemon-reload 失败" >&2; return 1; }
+      _sctl start $UNITS || { echo "✗ 启动 WARP 单元失败" >&2; return 1; }
       sleep 3
       for i in $(seq 1 10); do
         up=$(printf '%s\n' $PORTS | xargs -P10 -I{} sh -c \
@@ -931,7 +931,7 @@ cmd_warp() {
           if curl -s --max-time 3 --socks5-hostname "$ASIP_SOCKS_HOST:$p" \
                https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q "warp=on"; then
             tag=$(awk -v p="$p" '$2==p {print $1}' <<<"$ASIP_WARP_MEMBERS")
-            _singbox PUT /proxies/$ASIP_WARP_SELECTOR "{\"name\":\"$tag\"}" >/dev/null
+            _singbox PUT /proxies/$ASIP_WARP_SELECTOR "{\"name\":\"$tag\"}" >/dev/null || { echo "✗ selector 切换到 $tag 失败，出口保持原状" >&2; return 1; }
             echo "→ 出口已切到 $tag"
             break
           fi
@@ -942,8 +942,8 @@ cmd_warp() {
       echo "出口:   $(_exit_now)"
       ;;
     restart)
-      cmd_warp stop
-      cmd_warp start
+      cmd_warp stop || return 1
+      cmd_warp start || return 1
       ;;
     status|'')
       # 逐条带单元名：`is-active` 一次收 44 个参数只回一排字母，配不上号。
