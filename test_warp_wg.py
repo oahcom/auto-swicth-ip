@@ -1391,3 +1391,48 @@ def test_apply_refuses_cross_process_state_change_during_registration(
     assert len(rejected) == 1
     assert "state changed during apply" in rejected[0]
     assert json.loads(state.read_text())["lines"]["WARP-WG-1"]["node"] == "rebound"
+
+
+def test_daemon_wg_rehome_holds_state_lock_for_config_and_state(
+    tmp_path, monkeypatch
+):
+    import daemon
+
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    state = tmp_path / ".warp" / "state.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({
+        "lines": {"WARP-WG-1": {"node": "before", "rotation": ["before", "target"]}},
+        "updated": 1,
+    }))
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+    monkeypatch.setattr(daemon, "_warp_member", lambda tag: {
+        "tag": tag, "kind": "wg", "index": 1, "family": "v6",
+    })
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("target")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+
+    original_state_lock = warp_wg._state_lock
+    lock_depth = {"value": 0}
+    write_seen = {"value": False}
+
+    @contextmanager
+    def observed_state_lock():
+        with original_state_lock():
+            lock_depth["value"] += 1
+            try:
+                yield
+            finally:
+                lock_depth["value"] -= 1
+
+    def fake_write_line(index, node, family=None):
+        assert lock_depth["value"] == 1
+        write_seen["value"] = True
+
+    monkeypatch.setattr(warp_wg, "_state_lock", observed_state_lock)
+    monkeypatch.setattr(warp_wg, "write_line", fake_write_line)
+
+    assert daemon._rehome_one("WARP-WG-1", "target") == "ok"
+    assert write_seen["value"]
+    assert lock_depth["value"] == 0
+    assert json.loads(state.read_text())["lines"]["WARP-WG-1"]["node"] == "target"
