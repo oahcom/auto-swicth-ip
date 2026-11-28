@@ -456,3 +456,15 @@ cmd_warp stop || exit 180
 """
     result = _run_batch_case(tmp_path, body)
     assert result.returncode == 0, result.stderr
+
+
+def test_cmd_warp_rejects_fifo_lifecycle_lock_without_blocking(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+mkdir -p "$ASIP_DIR/.warp"
+mkfifo "$ASIP_DIR/.warp/warp-lifecycle.lock"
+_cmd_warp_unlocked() { echo called > "$ASIP_DIR/unlocked-called"; }
+cmd_warp stop && exit 190
+[ -p "$ASIP_DIR/.warp/warp-lifecycle.lock" ] || exit 191
+[ ! -e "$ASIP_DIR/unlocked-called" ] || exit 192
+""")
+    assert result.returncode == 0, result.stderr
