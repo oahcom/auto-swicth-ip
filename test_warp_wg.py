@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import multiprocessing
 import os
 import subprocess
 import time
@@ -352,3 +353,58 @@ def test_rebind_serializes_concurrent_state_updates(tmp_path, monkeypatch):
     assert results == ["c", "d"] or results == ["d", "c"]
     assert saved["WARP-WG-1"]["node"] == "c"
     assert saved["WARP-WG-2"]["node"] == "d"
+
+
+def test_rebind_serializes_cross_process_state_updates(tmp_path, monkeypatch):
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("requires POSIX fork semantics")
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"lines": {
+        "WARP-WG-1": {"unit": "warp-wg-1.service", "port": 1110,
+                      "family": "v6", "node": "a", "rotation": ["a", "c"]},
+        "WARP-WG-2": {"unit": "warp-wg-2.service", "port": 1111,
+                      "family": "v6", "node": "b", "rotation": ["b", "d"]},
+    }}))
+    pool = [_node("a"), _node("b"), _node("c"), _node("d")]
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: pool)
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg, "write_line", lambda *a, **k: time.sleep(0.05))
+
+    ctx = multiprocessing.get_context("fork")
+    results = ctx.Queue()
+
+    def run_rebind(i):
+        try:
+            results.put(warp_wg.rebind(i))
+        except BaseException as exc:
+            results.put(("error", repr(exc)))
+            raise
+
+    workers = [ctx.Process(target=run_rebind, args=(i,)) for i in (1, 2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(10)
+        assert not worker.is_alive(), "rebind child timed out (possible lock deadlock)"
+        assert worker.exitcode == 0
+
+    returned = [results.get(timeout=2) for _ in workers]
+    saved = json.loads(state.read_text())["lines"]
+    assert sorted(returned) == ["c", "d"]
+    assert saved["WARP-WG-1"]["node"] == "c"
+    assert saved["WARP-WG-2"]["node"] == "d"
+
+
+def test_apply_dry_run_does_not_create_state_lock_or_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a"), _node("b")])
+    monkeypatch.setattr(warp_wg, "register_line", lambda *a, **k: pytest.fail("dry-run registered"))
+    monkeypatch.setattr(warp_wg, "write_line", lambda *a, **k: pytest.fail("dry-run wrote config"))
+    monkeypatch.setattr(warp_wg, "refresh_main_outbounds", lambda: pytest.fail("dry-run published"))
+
+    result = warp_wg.apply(count=2, dry_run=True)
+
+    assert len(result["lines"]) == 2
+    assert not (tmp_path / ".warp").exists()
