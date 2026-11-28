@@ -900,14 +900,19 @@ def _read_state() -> dict:
 def _state_generation() -> bytes | None:
     """Read a complete state generation without following links or blocking on special files."""
     path = state_path()
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-    try:
-        fd = os.open(path, flags)
-    except FileNotFoundError:
+    dir_fd = _open_project_directory(path.parent, create=False, secure=False)
+    if dir_fd is None:
         return None
-    except OSError as exc:
-        raise RuntimeError(f"拒绝读取不安全的 WG state 文件: {path}: {exc}") from exc
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = None
     try:
+        try:
+            fd = os.open(path.name, flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise RuntimeError(
+                f"拒绝读取不安全的 WG state 文件: {path}: {exc}") from exc
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise RuntimeError(f"拒绝读取非普通文件或多硬链接 WG state: {path}")
@@ -919,7 +924,9 @@ def _state_generation() -> bytes | None:
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        os.close(dir_fd)
 
 
 def line_nodes() -> dict[str, str]:
