@@ -320,9 +320,9 @@ def test_apply_writes_line_configs_and_state(tmp_path, monkeypatch):
     def fake_register(i, force=False, on_registration_started=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
-        (d / "profile.conf").write_text(PROFILE)
         if on_registration_started:
             on_registration_started(i)
+        (d / "profile.conf").write_text(PROFILE)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
 
@@ -351,9 +351,9 @@ def test_apply_rejects_short_pool(tmp_path, monkeypatch):
     def fake_register(i, force=False, on_registration_started=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
-        (d / "profile.conf").write_text(PROFILE)
         if on_registration_started:
             on_registration_started(i)
+        (d / "profile.conf").write_text(PROFILE)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     with pytest.raises(SystemExit):
@@ -386,9 +386,9 @@ def test_apply_rejects_short_block_plan_before_publishing(tmp_path, monkeypatch)
         registered.append(i)
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
-        (d / "profile.conf").write_text(PROFILE)
         if on_registration_started:
             on_registration_started(i)
+        (d / "profile.conf").write_text(PROFILE)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     with pytest.raises(SystemExit, match="拒绝部分 apply"):
@@ -519,9 +519,9 @@ def test_apply_reports_registered_devices_after_publication_failure(
     def fake_register(i, force=False, on_registration_started=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
-        (d / "profile.conf").write_text(PROFILE)
         if on_registration_started:
             on_registration_started(i)
+        (d / "profile.conf").write_text(PROFILE)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     def fail_write_line(*args, **kwargs):
@@ -617,17 +617,18 @@ def test_apply_reports_registration_attempt_when_wgcf_fails_without_account_file
     monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
     monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
 
-    def uncertain_register(*args, **kwargs):
-        raise RuntimeError("injected uncertain register failure")
+    def fail_register_command(argv):
+        assert argv[1] == "register"
+        raise RuntimeError("injected wgcf register command failure")
 
-    monkeypatch.setattr(warp_wg, "_register_with_backoff", uncertain_register)
+    monkeypatch.setattr(warp_wg, "_run", fail_register_command)
 
     with pytest.raises(SystemExit, match="注册/profile 生成失败"):
         warp_wg.apply(count=1)
 
     captured = capsys.readouterr()
     assert "WARP-WG-1" in captured.err
-    assert "可能已注册" in captured.err
+    assert "注册结果可能已在 Cloudflare 侧生效" in captured.err
     assert warp_wg.line_dir(1).is_dir()
     assert not (warp_wg.line_dir(1) / "account.toml").exists()
 
