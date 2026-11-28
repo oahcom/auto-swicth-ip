@@ -623,12 +623,12 @@ def test_apply_reports_registration_attempt_when_wgcf_fails_without_account_file
 
     monkeypatch.setattr(warp_wg, "_run", fail_register_command)
 
-    with pytest.raises(SystemExit, match="注册/profile 生成失败"):
+    with pytest.raises(SystemExit, match="注册结果可能已在 Cloudflare 侧生效"):
         warp_wg.apply(count=1)
 
     captured = capsys.readouterr()
     assert "WARP-WG-1" in captured.err
-    assert "注册结果可能已在 Cloudflare 侧生效" in captured.err
+    assert "可能已注册" in captured.err
     assert warp_wg.line_dir(1).is_dir()
     assert not (warp_wg.line_dir(1) / "account.toml").exists()
 
