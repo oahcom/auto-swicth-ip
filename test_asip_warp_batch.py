@@ -396,3 +396,45 @@ grep -qx "original:warp-wg-1.service" "$f" || exit 153
 [ ! -e "$ASIP_UNIT_DIR/warp-wg-2.service.asip-bak" ] || exit 155
 """)
     assert result.returncode == 0, result.stderr
+
+
+def test_cmd_warp_rejects_symlinked_state_directory_before_selector(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+outside="$ASIP_DIR/outside"
+mkdir -p "$outside"
+ln -s "$outside" "$ASIP_DIR/.warp"
+_singbox() { echo called > "$ASIP_DIR/selector-called"; return 0; }
+_sctl() { echo called > "$ASIP_DIR/systemctl-called"; return 0; }
+cmd_warp stop && exit 160
+[ ! -e "$outside/warp-lifecycle.lock" ] || exit 161
+[ ! -e "$ASIP_DIR/selector-called" ] || exit 162
+[ ! -e "$ASIP_DIR/systemctl-called" ] || exit 163
+""")
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("link_type", ["symlink", "hardlink"])
+def test_cmd_warp_rejects_linked_lifecycle_lock_without_touching_target(
+    tmp_path, link_type
+):
+    link_command = (
+        'ln -s "$external" "$ASIP_DIR/.warp/warp-lifecycle.lock"'
+        if link_type == "symlink"
+        else 'ln "$external" "$ASIP_DIR/.warp/warp-lifecycle.lock"'
+    )
+    body = rf"""
+mkdir -p "$ASIP_DIR/.warp"
+external="$ASIP_DIR/external-lock-target"
+printf 'external lock target\n' > "$external"
+chmod 644 "$external"
+{link_command}
+_singbox() {{ echo called > "$ASIP_DIR/selector-called"; return 0; }}
+_sctl() {{ echo called > "$ASIP_DIR/systemctl-called"; return 0; }}
+cmd_warp stop && exit 170
+grep -qx 'external lock target' "$external" || exit 171
+[ "$(stat -c %a "$external")" = 644 ] || exit 172
+[ ! -e "$ASIP_DIR/selector-called" ] || exit 173
+[ ! -e "$ASIP_DIR/systemctl-called" ] || exit 174
+"""
+    result = _run_batch_case(tmp_path, body)
+    assert result.returncode == 0, result.stderr
