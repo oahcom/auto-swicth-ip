@@ -1,0 +1,40 @@
+name: WG lifecycle regression
+
+on:
+  pull_request:
+    paths:
+      - "warp_wg.py"
+      - "daemon.py"
+      - "deploy/asip-cli.sh"
+      - "test_warp_wg.py"
+      - "test_asip_warp_batch.py"
+      - "tests/run_groups.py"
+      - "requirements.txt"
+      - ".github/workflows/wg-lifecycle.yml"
+  push:
+    branches:
+      - fix/wg-lifecycle-convergence
+
+permissions:
+  contents: read
+
+jobs:
+  wg-lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install runtime and test dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run isolated WARP and ASIP regression groups
+        run: python tests/run_groups.py --group warp --group asip
