@@ -901,6 +901,7 @@ _warp_mask_units() {
       return 1
     fi
   done
+  [ "${1:-}" = "--check" ] && return 0
 
   for u in $UNITS; do
     f="$ASIP_UNIT_DIR/$u"
@@ -979,6 +980,7 @@ _warp_restore_units() {
 cmd_warp() {
   case "${1:-status}" in
     stop)
+      _warp_mask_units --check || { echo "✗ WARP unit 备份状态预检失败，未停止线路" >&2; return 1; }
       echo "→ 切 opencode 出口到轮换池 proxy"
       _singbox PUT /proxies/$ASIP_WARP_SELECTOR '{"name":"proxy"}' >/dev/null || { echo "✗ selector 切换到 proxy 失败，拒绝停止 WARP" >&2; return 1; }
       # Restart=always 会让 stop 后 5s 重生；备份与屏蔽作为一个批次处理。
