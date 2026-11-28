@@ -59,6 +59,16 @@ _as_root() {{ "$@"; }}
     )
 
 
+def test_warp_unit_preflight_rejects_unknown_mask_before_changes(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+ln -s /dev/null "$ASIP_UNIT_DIR/warp-wg-1.service"
+_warp_mask_units --check && exit 40
+[ -f "$ASIP_UNIT_DIR/warp-wg-2.service" ] || exit 41
+[ ! -e "$ASIP_UNIT_DIR/warp-wg-2.service.asip-bak" ] || exit 42
+""")
+    assert result.returncode == 0, result.stderr
+
+
 def test_warp_unit_batch_mask_restore_roundtrip(tmp_path):
     result = _run_batch_case(tmp_path, r"""
 _warp_mask_units || exit 10
