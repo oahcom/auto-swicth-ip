@@ -911,8 +911,9 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             try:
                 register_line(i, on_registration_started=_record_registered)
             except BaseException as e:
-                # A failed/interrupted wgcf command may still have left an account
-                # file or completed the remote side effect before returning.
+                # The pre-command callback already marks uncertain external effects.
+                # Account-file presence and interruption are fallback evidence if failure
+                # occurs before that callback can run.
                 interrupted = isinstance(e, KeyboardInterrupt)
                 account_file = line_dir(i) / "account.toml"
                 if account_file.is_file() or interrupted:
@@ -934,10 +935,16 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
                     raise
                 done = sum(1 for j in range(1, total + 1)
                            if (line_dir(j) / "profile.conf").exists())
+                recovery_hint = (
+                    "请核对保留的 account.toml 后再重试。"
+                    if account_file.is_file()
+                    else "注册结果可能已在 Cloudflare 侧生效但本地没有 account.toml；"
+                         "重试前请先核实设备清单。"
+                )
                 raise SystemExit(
                     f"✗ {line_tag(i)} 注册/profile 生成失败: {e}\n"
                     f"  已就绪 {done} 条线，可先按 --count {done} 生成配置；"
-                    f" 请核对保留的 account.toml 后再重试。") from e
+                    f" {recovery_hint}") from e
 
     # Registration and planning above may be slow; serialize only the topology
     # publication so rebind is not blocked by Cloudflare registration backoff.
