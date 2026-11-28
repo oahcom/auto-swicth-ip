@@ -1013,7 +1013,8 @@ cmd_warp() {
       echo "出口:   $(_exit_now)"
       ;;
     start)
-      echo "→ 解除屏蔽并启动 WARP 隧道"
+      echo "→ 先将出口切到 proxy，再恢复并启动 WARP 隧道"
+      _singbox PUT /proxies/$ASIP_WARP_SELECTOR '{"name":"proxy"}' >/dev/null || { echo "✗ selector 切换到 proxy 失败，拒绝恢复 WARP" >&2; return 1; }
       if ! _warp_restore_units; then
         echo "✗ 批量恢复失败，尝试重新屏蔽已恢复单元" >&2
         _sctl stop $UNITS >/dev/null 2>&1 || echo "⚠ 部分单元可能仍在运行；出口保持 proxy" >&2
