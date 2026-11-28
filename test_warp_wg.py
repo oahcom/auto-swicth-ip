@@ -157,6 +157,7 @@ def test_assign_nodes_rejects_short_pool():
 
 
 def test_rotate_switches_node_then_restarts(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
     state = tmp_path / "state.json"
     state.write_text(json.dumps({"lines": {
         "WARP-WG-1": {"unit": "warp-wg-1.service", "port": 1110,
@@ -402,6 +403,7 @@ def test_apply_rejects_short_block_plan_before_publishing(tmp_path, monkeypatch)
 
 
 def test_rebind_serializes_concurrent_state_updates(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
     state = tmp_path / "state.json"
     state.write_text(json.dumps({"lines": {
         "WARP-WG-1": {"unit": "warp-wg-1.service", "port": 1110,
@@ -427,6 +429,7 @@ def test_rebind_serializes_concurrent_state_updates(tmp_path, monkeypatch):
 def test_rebind_serializes_cross_process_state_updates(tmp_path, monkeypatch):
     if "fork" not in multiprocessing.get_all_start_methods():
         pytest.skip("requires POSIX fork semantics")
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
     state = tmp_path / "state.json"
     state.write_text(json.dumps({"lines": {
         "WARP-WG-1": {"unit": "warp-wg-1.service", "port": 1110,
