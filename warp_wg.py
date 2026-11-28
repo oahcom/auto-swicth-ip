@@ -1039,16 +1039,20 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             )
 
     for i in range(1, total + 1):
-        line_path = line_dir(i)
-        line_exists = _line_directory_exists(line_path, secure=not dry_run)
-        profile_exists = (
-            _regular_file_exists(
-                line_path / "profile.conf", "WARP profile", secure=not dry_run)
-            if line_exists else False
-        )
-        if line_exists:
-            _regular_file_exists(
-                line_path / "account.toml", "WARP account", secure=not dry_run)
+        try:
+            line_path = line_dir(i)
+            line_exists = _line_directory_exists(line_path, secure=not dry_run)
+            profile_exists = (
+                _regular_file_exists(
+                    line_path / "profile.conf", "WARP profile", secure=not dry_run)
+                if line_exists else False
+            )
+            if line_exists:
+                _regular_file_exists(
+                    line_path / "account.toml", "WARP account", secure=not dry_run)
+        except BaseException:
+            _warn_registered_devices()
+            raise
         if not profile_exists:
             if dry_run:
                 print(f"[dry-run] 将注册 {line_tag(i)}", file=sys.stderr)
@@ -1062,16 +1066,15 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
                 # occurs before that callback can run.
                 interrupted = isinstance(e, KeyboardInterrupt)
                 account_file = line_dir(i) / "account.toml"
-                if account_file.is_file() or interrupted:
+                try:
+                    account_exists = _regular_file_exists(
+                        account_file, "WARP account", secure=True)
+                except RuntimeError as file_error:
+                    account_exists = False
+                    print(f"✗ 注册失败后发现不安全的账号路径: {file_error}",
+                          file=sys.stderr)
+                if account_exists or interrupted:
                     _record_registered(i)
-                if account_file.is_file():
-                    try:
-                        os.chmod(account_file, 0o600)
-                    except OSError as chmod_error:
-                        print(
-                            f"✗ 无法将 {account_file} 权限收紧到 0600: {chmod_error}",
-                            file=sys.stderr,
-                        )
                 # Only discard a directory when no account may have been registered.
                 # Once account.toml exists (or execution was interrupted), preserve it.
                 if i not in registered_now:
@@ -1083,7 +1086,7 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
                            if (line_dir(j) / "profile.conf").exists())
                 recovery_hint = (
                     "请核对保留的 account.toml 后再重试。"
-                    if account_file.is_file()
+                    if account_exists
                     else "注册结果可能已在 Cloudflare 侧生效但本地没有 account.toml；"
                          "重试前请先核实设备清单。"
                 )
