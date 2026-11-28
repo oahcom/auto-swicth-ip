@@ -219,22 +219,44 @@ _exit_now() {
 cmd_warp() {
   case "${1:-status}" in
     stop|start|restart)
-      local lock_fd rc lock_path
-      lock_path="$ASIP_DIR/.warp/warp-lifecycle.lock"
-      mkdir -p "$ASIP_DIR/.warp" || {
+      local lock_fd rc lock_path warp_dir link_count
+      warp_dir="$ASIP_DIR/.warp"
+      lock_path="$warp_dir/warp-lifecycle.lock"
+      if [ -L "$warp_dir" ] || { [ -e "$warp_dir" ] && [ ! -d "$warp_dir" ]; }; then
+        echo "✗ WARP 状态目录不是可信普通目录" >&2
+        return 1
+      fi
+      mkdir -p "$warp_dir" || {
         echo "✗ 无法创建 WARP 状态目录" >&2
         return 1
       }
+      [ ! -L "$warp_dir" ] && [ -d "$warp_dir" ] || {
+        echo "✗ WARP 状态目录在创建期间变为非普通目录" >&2
+        return 1
+      }
+      chmod 700 "$warp_dir" || {
+        echo "✗ 无法保护 WARP 状态目录" >&2
+        return 1
+      }
+      if [ -L "$lock_path" ] || { [ -e "$lock_path" ] && [ ! -f "$lock_path" ]; }; then
+        echo "✗ WARP 生命周期锁不是普通文件" >&2
+        return 1
+      fi
+      if [ -e "$lock_path" ]; then
+        link_count=$(stat -c %h -- "$lock_path" 2>/dev/null) || {
+          echo "✗ 无法检查 WARP 生命周期锁硬链接数" >&2
+          return 1
+        }
+        [ "$link_count" = 1 ] || {
+          echo "✗ WARP 生命周期锁存在多个硬链接，拒绝使用" >&2
+          return 1
+        }
+      fi
       ( umask 077; : >> "$lock_path" ) || {
         echo "✗ 无法创建 WARP 生命周期锁" >&2
         return 1
       }
-      exec {lock_fd}>"$lock_path" || return 1
-      chmod 600 "$lock_path" 2>/dev/null || {
-        exec {lock_fd}>&-
-        echo "✗ 无法保护 WARP 生命周期锁文件" >&2
-        return 1
-      }
+      exec {lock_fd}>>"$lock_path" || return 1
       flock -x "$lock_fd" || {
         exec {lock_fd}>&-
         echo "✗ 无法获取 WARP 生命周期锁" >&2
