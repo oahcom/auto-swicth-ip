@@ -44,4 +44,6 @@ jobs:
           echo "SINGBOX_SECRET_FILE_PATH=$secret_file" >> "$GITHUB_ENV"
 
       - name: Run isolated WARP and ASIP regression groups
-        run: python tests/run_groups.py --group warp --group asip
+        run: |
+          python tests/run_groups.py --group warp
+          ASIP_TEST_WRITE_GUARD=block python -m pytest -q test_asip_warp_batch.py
