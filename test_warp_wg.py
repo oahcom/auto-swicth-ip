@@ -1456,11 +1456,15 @@ def test_read_state_rejects_group_or_other_writable_warp_directory(
     assert state_dir.stat().st_mode & 0o777 == int(directory_mode, 8)
 
 
-def test_apply_state_snapshot_does_not_create_hardlink(tmp_path, monkeypatch):
+@pytest.mark.parametrize("state_mode", [0o600, 0o444])
+def test_apply_state_snapshot_does_not_create_hardlink(
+    tmp_path, monkeypatch, state_mode
+):
     monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
     state = tmp_path / ".warp" / "state.json"
     state.parent.mkdir()
     state.write_text(json.dumps({"lines": {"WARP-WG-1": {"node": "before"}}}))
+    state.chmod(state_mode)
     monkeypatch.setattr(warp_wg, "state_path", lambda: state)
     original_inode = state.stat().st_ino
 
@@ -1472,6 +1476,7 @@ def test_apply_state_snapshot_does_not_create_hardlink(tmp_path, monkeypatch):
         backup = snapshots[state]
         assert backup is not None
         assert backup.stat().st_ino != original_inode
+        assert backup.stat().st_mode & 0o777 == state_mode
         assert json.loads(backup.read_text())["lines"]["WARP-WG-1"]["node"] == "before"
     finally:
         warp_wg._discard_file_snapshots(snapshots)
