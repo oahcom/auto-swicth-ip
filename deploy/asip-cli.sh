@@ -275,9 +275,17 @@ cmd_warp() {
         echo "✗ 无法验证 WARP 生命周期锁硬链接数" >&2
         return 1
       }
-      if [ "$lock_type" != "regular file" ] || [ "$link_count" != 1 ]; then
+      case "$lock_type" in
+        "regular file"|"regular empty file") ;;
+        *)
+          exec {lock_fd}>&-
+          echo "✗ 已打开的 WARP 生命周期锁不是普通文件" >&2
+          return 1
+          ;;
+      esac
+      if [ "$link_count" != 1 ]; then
         exec {lock_fd}>&-
-        echo "✗ 已打开的 WARP 生命周期锁不是独立普通文件" >&2
+        echo "✗ 已打开的 WARP 生命周期锁不是独立文件" >&2
         return 1
       fi
       chmod 600 "$lock_fd_path" || {
