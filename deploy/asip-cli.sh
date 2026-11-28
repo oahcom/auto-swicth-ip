@@ -219,13 +219,18 @@ _exit_now() {
 cmd_warp() {
   case "${1:-status}" in
     stop|start|restart)
-      local lock_fd rc
-      ( umask 077; : >> "$ASIP_DIR/.warp-lifecycle.lock" ) || {
+      local lock_fd rc lock_path
+      lock_path="$ASIP_DIR/.warp/warp-lifecycle.lock"
+      mkdir -p "$ASIP_DIR/.warp" || {
+        echo "✗ 无法创建 WARP 状态目录" >&2
+        return 1
+      }
+      ( umask 077; : >> "$lock_path" ) || {
         echo "✗ 无法创建 WARP 生命周期锁" >&2
         return 1
       }
-      exec {lock_fd}>"$ASIP_DIR/.warp-lifecycle.lock" || return 1
-      chmod 600 "$ASIP_DIR/.warp-lifecycle.lock" 2>/dev/null || {
+      exec {lock_fd}>"$lock_path" || return 1
+      chmod 600 "$lock_path" 2>/dev/null || {
         exec {lock_fd}>&-
         echo "✗ 无法保护 WARP 生命周期锁文件" >&2
         return 1
