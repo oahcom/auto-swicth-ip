@@ -122,6 +122,47 @@ grep -qx start "$ASIP_DIR/sctl.log" || exit 62
     assert result.returncode == 0, result.stderr
 
 
+def test_cmd_warp_start_remasks_when_systemd_start_fails(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_warp_mask_units || exit 90
+_singbox() { return 0; }
+_sctl() {
+  case "$1" in
+    start) return 99 ;;
+    stop|daemon-reload) return 0 ;;
+    *) return 0 ;;
+  esac
+}
+_exit_now() { echo proxy; }
+cmd_warp start && exit 91
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -L "$f" ] && [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] || exit 92
+done
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_cmd_warp_stop_restarts_units_when_systemd_stop_fails(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_singbox() { return 0; }
+_sctl() {
+  case "$1" in
+    stop) return 99 ;;
+    start) echo started > "$ASIP_DIR/rollback-started"; return 0 ;;
+    *) return 0 ;;
+  esac
+}
+cmd_warp stop && exit 93
+[ -f "$ASIP_DIR/rollback-started" ] || exit 94
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "$f.asip-bak" ] || exit 95
+done
+""")
+    assert result.returncode == 0, result.stderr
+
+
 def test_cmd_warp_start_remasks_after_partial_restore_failure(tmp_path):
     result = _run_batch_case(tmp_path, r"""
 _warp_mask_units || exit 70
