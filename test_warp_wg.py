@@ -9,6 +9,8 @@ import importlib
 import json
 import os
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -289,3 +291,59 @@ def test_apply_rejects_short_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     with pytest.raises(SystemExit):
         warp_wg.apply(count=2)
+
+
+def test_apply_rejects_short_block_plan_before_publishing(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    pool = [_node("a"), _node("b")]
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: pool)
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: True)
+    monkeypatch.setattr(warp_wg.blocks, "load_map", lambda: {
+        "a": {"carrier": "warp-proxy"}, "b": {"carrier": "warp-proxy"},
+    })
+    monkeypatch.setattr(warp_wg.blocks, "channels", lambda *a, **k: [
+        {"node": "a", "family": "v6"}, {"node": "b", "family": "v6"},
+    ])
+    monkeypatch.setattr(warp_wg.blocks, "plan_lines", lambda *a, **k: [
+        {"node": "a", "family": "v6", "rotation": ["a"]},
+    ])
+    writes = []
+    monkeypatch.setattr(warp_wg, "write_line", lambda *a, **k: writes.append(a))
+    monkeypatch.setattr(warp_wg, "refresh_main_outbounds", lambda: pytest.fail("must not publish"))
+
+    def fake_register(i, force=False):
+        d = warp_wg.line_dir(i)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "profile.conf").write_text(PROFILE)
+
+    monkeypatch.setattr(warp_wg, "register_line", fake_register)
+    with pytest.raises(SystemExit, match="拒绝部分 apply"):
+        warp_wg.apply(count=2)
+
+    assert writes == []
+    assert not warp_wg.state_path().exists()
+
+
+def test_rebind_serializes_concurrent_state_updates(tmp_path, monkeypatch):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"lines": {
+        "WARP-WG-1": {"unit": "warp-wg-1.service", "port": 1110,
+                      "family": "v6", "node": "a", "rotation": ["a", "c"]},
+        "WARP-WG-2": {"unit": "warp-wg-2.service", "port": 1111,
+                      "family": "v6", "node": "b", "rotation": ["b", "d"]},
+    }}))
+    pool = [_node("a"), _node("b"), _node("c"), _node("d")]
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: pool)
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg, "write_line", lambda *a, **k: time.sleep(0.03))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(warp_wg.rebind, (1, 2)))
+
+    saved = json.loads(state.read_text())["lines"]
+    assert results == ["c", "d"] or results == ["d", "c"]
+    assert saved["WARP-WG-1"]["node"] == "c"
+    assert saved["WARP-WG-2"]["node"] == "d"
