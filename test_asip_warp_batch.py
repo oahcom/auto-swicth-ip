@@ -122,6 +122,21 @@ grep -qx start "$ASIP_DIR/sctl.log" || exit 62
     assert result.returncode == 0, result.stderr
 
 
+def test_cmd_warp_start_selector_failure_leaves_masked_units_untouched(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_warp_mask_units || exit 100
+_singbox() { return 99; }
+_sctl() { echo "$1" >> "$ASIP_DIR/systemctl-called"; return 0; }
+cmd_warp start && exit 101
+[ ! -e "$ASIP_DIR/systemctl-called" ] || exit 102
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -L "$f" ] && [ -f "$f.asip-bak" ] || exit 103
+done
+""")
+    assert result.returncode == 0, result.stderr
+
+
 def test_cmd_warp_start_remasks_when_systemd_start_fails(tmp_path):
     result = _run_batch_case(tmp_path, r"""
 _warp_mask_units || exit 90
