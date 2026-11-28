@@ -179,7 +179,9 @@ def _regular_file_exists(path: Path, label: str) -> bool:
     return True
 
 
-def _line_directory_exists(path: Path, create: bool = False) -> bool:
+def _line_directory_exists(
+    path: Path, create: bool = False, secure: bool = False
+) -> bool:
     """Walk in-project directories with dirfd/O_NOFOLLOW to avoid path-swap races."""
     try:
         relative = path.relative_to(PROJECT)
@@ -217,7 +219,7 @@ def _line_directory_exists(path: Path, create: bool = False) -> bool:
                     f"拒绝使用包含 symlink/非目录的线路路径: {path}/{part}: {exc}"
                 ) from exc
             fds.append(child_fd)
-            if create:
+            if create or secure:
                 mode = os.fstat(child_fd).st_mode
                 is_leaf = index == len(relative.parts) - 1
                 # The leaf must be private. Parent directories only need to be
@@ -969,7 +971,7 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
 
     for i in range(1, total + 1):
         line_path = line_dir(i)
-        line_exists = _line_directory_exists(line_path)
+        line_exists = _line_directory_exists(line_path, secure=not dry_run)
         profile_exists = (
             _regular_file_exists(line_path / "profile.conf", "WARP profile")
             if line_exists else False
