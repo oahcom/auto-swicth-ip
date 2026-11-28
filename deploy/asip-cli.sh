@@ -265,7 +265,7 @@ cmd_warp() {
       }
       exec {lock_fd}>>"$lock_path" || return 1
       lock_fd_path="/proc/$BASHPID/fd/$lock_fd"
-      lock_type=$(stat -Lc %F -- "$lock_fd_path" 2>/dev/null) || {
+      lock_type=$(LC_ALL=C stat -Lc %F -- "$lock_fd_path" 2>/dev/null) || {
         exec {lock_fd}>&-
         echo "✗ 无法验证已打开的 WARP 生命周期锁" >&2
         return 1
