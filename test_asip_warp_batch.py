@@ -235,6 +235,7 @@ cmd_warp stop && exit 43
 
 def test_warp_unit_preflight_rejects_unknown_mask_before_changes(tmp_path):
     result = _run_batch_case(tmp_path, r"""
+rm -f "$ASIP_UNIT_DIR/warp-wg-1.service"
 ln -s /dev/null "$ASIP_UNIT_DIR/warp-wg-1.service"
 _warp_mask_units --check && exit 40
 [ -f "$ASIP_UNIT_DIR/warp-wg-2.service" ] || exit 41
