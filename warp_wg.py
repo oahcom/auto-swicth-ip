@@ -211,11 +211,11 @@ def _line_directory_exists(path: Path, create: bool = False) -> bool:
                 raise RuntimeError(
                     f"拒绝使用包含 symlink/非目录的线路路径: {path}/{part}: {exc}"
                 ) from exc
+            fds.append(child_fd)
             if create:
                 # Tighten .warp, wglines and lineN so other users cannot replace
                 # a checked child entry between validation and later file access.
                 os.fchmod(child_fd, 0o700)
-            fds.append(child_fd)
         return True
     finally:
         for fd in reversed(fds):
