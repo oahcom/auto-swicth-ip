@@ -912,3 +912,4 @@ def test_wg_lock_rejects_hardlinked_lock_file(
             pass
 
     assert external.read_text() == "do not chmod"
+    assert external.stat().st_mode & 0o777 == 0o644
