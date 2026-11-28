@@ -9,6 +9,7 @@ import importlib
 import json
 import multiprocessing
 import os
+import fcntl
 import subprocess
 import shutil
 import time
@@ -968,12 +969,17 @@ def test_register_line_serializes_same_line_across_processes(tmp_path, monkeypat
     ctx = multiprocessing.get_context("fork")
     register_calls = ctx.Value("i", 0)
     start = ctx.Event()
+    register_entered = ctx.Event()
+    release_register = ctx.Event()
+    attempting = [ctx.Event(), ctx.Event()]
     results = ctx.Queue()
 
     def fake_register(wgcf, account, tag):
         with register_calls.get_lock():
             register_calls.value += 1
-        time.sleep(0.1)
+        register_entered.set()
+        if not release_register.wait(5):
+            raise RuntimeError("test registration release timed out")
         account.write_text("account")
 
     def fake_run(argv):
@@ -983,23 +989,41 @@ def test_register_line_serializes_same_line_across_processes(tmp_path, monkeypat
     monkeypatch.setattr(warp_wg, "_register_with_backoff", fake_register)
     monkeypatch.setattr(warp_wg, "_run", fake_run)
 
-    def worker():
+    def worker(index):
         try:
             start.wait(5)
+            attempting[index].set()
             warp_wg.register_line(1)
             results.put("ok")
         except BaseException as exc:
             results.put(("error", repr(exc)))
             raise
 
-    workers = [ctx.Process(target=worker) for _ in range(2)]
-    for worker_process in workers:
-        worker_process.start()
-    start.set()
-    for worker_process in workers:
-        worker_process.join(10)
-        assert not worker_process.is_alive(), "register_line child timed out"
-        assert worker_process.exitcode == 0
+    workers = [
+        ctx.Process(target=worker, args=(index,))
+        for index in range(2)
+    ]
+    try:
+        for worker_process in workers:
+            worker_process.start()
+        start.set()
+        assert register_entered.wait(5), "first registration did not enter"
+        assert all(event.wait(5) for event in attempting), "second process did not attempt"
+        lock_path = tmp_path / ".warp" / "warp_wg_register_line_1.lock"
+        probe_fd = os.open(lock_path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+    finally:
+        release_register.set()
+        for worker_process in workers:
+            worker_process.join(10)
+            if worker_process.is_alive():
+                worker_process.terminate()
+                worker_process.join(2)
+            assert worker_process.exitcode == 0
 
     assert [results.get(timeout=2) for _ in workers] == ["ok", "ok"]
     assert register_calls.value == 1
