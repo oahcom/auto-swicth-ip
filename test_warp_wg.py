@@ -635,6 +635,11 @@ def test_apply_reports_registration_attempt_when_wgcf_fails_without_account_file
 
 def test_register_line_protects_credentials_before_generate(tmp_path, monkeypatch):
     monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    warp_root = tmp_path / ".warp"
+    line_root = warp_root / "wglines"
+    line_root.mkdir(parents=True)
+    warp_root.chmod(0o777)
+    line_root.chmod(0o777)
     wg = dict(warp_wg._wg())
     wg["wgcf_bin"] = "/bin/true"
     monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
