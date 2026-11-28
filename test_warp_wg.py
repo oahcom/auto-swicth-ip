@@ -712,3 +712,40 @@ def test_apply_rejects_symlink_profile_instead_of_skipping_registration(
         warp_wg.apply(count=1)
 
     assert external.read_text() == "not a WG profile"
+
+
+@pytest.mark.parametrize("symlink_component", ["wglines", "line1"])
+def test_apply_rejects_symlinked_line_directory_components(
+    tmp_path, monkeypatch, symlink_component
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 1})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a", "a.example.com")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+
+    outside = tmp_path / "outside" / "line1"
+    outside.mkdir(parents=True)
+    (outside / "profile.conf").write_text(PROFILE)
+    (outside / "account.toml").write_text("external account")
+    warp_root = tmp_path / ".warp"
+    warp_root.mkdir()
+    if symlink_component == "wglines":
+        (warp_root / "wglines").symlink_to(outside.parent, target_is_directory=True)
+    else:
+        line_parent = warp_root / "wglines"
+        line_parent.mkdir()
+        (line_parent / "line1").symlink_to(outside, target_is_directory=True)
+
+    monkeypatch.setattr(
+        warp_wg, "register_line",
+        lambda *a, **k: pytest.fail("must reject directory symlink before registration"),
+    )
+    with pytest.raises(RuntimeError, match="symlink/非目录"):
+        warp_wg.apply(count=1)
+
+    assert (outside / "profile.conf").read_text() == PROFILE
+    assert (outside / "account.toml").read_text() == "external account"
