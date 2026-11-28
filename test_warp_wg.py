@@ -790,3 +790,53 @@ def test_line_directory_open_revalidates_file_exists_race(
         with pytest.raises(RuntimeError, match="symlink/非目录"):
             warp_wg._line_directory_exists(path, create=True)
         assert (tmp_path / ".warp" / "wglines").is_symlink()
+
+
+def _prepare_existing_wg_line_with_open_directories(tmp_path):
+    warp_root = tmp_path / ".warp"
+    lines_root = warp_root / "wglines"
+    line = lines_root / "line1"
+    line.mkdir(parents=True)
+    (line / "profile.conf").write_text(PROFILE)
+    (line / "account.toml").write_text("account")
+    for directory in (warp_root, lines_root, line):
+        directory.chmod(0o777)
+    return warp_root, lines_root, line
+
+
+def test_apply_secures_existing_wg_directory_chain(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 1})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a", "a.example.com")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+    monkeypatch.setattr(warp_wg, "write_line", lambda *a, **k: None)
+    monkeypatch.setattr(warp_wg, "refresh_main_outbounds", lambda: None)
+
+    warp_root, lines_root, line = _prepare_existing_wg_line_with_open_directories(tmp_path)
+    warp_wg.apply(count=1)
+
+    assert warp_root.stat().st_mode & 0o777 == 0o700
+    assert lines_root.stat().st_mode & 0o777 == 0o700
+    assert line.stat().st_mode & 0o777 == 0o700
+
+
+def test_dry_run_does_not_tighten_existing_wg_directories(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 1})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a", "a.example.com")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+
+    warp_root, lines_root, line = _prepare_existing_wg_line_with_open_directories(tmp_path)
+    warp_wg.apply(count=1, dry_run=True)
+
+    for directory in (warp_root, lines_root, line):
+        assert directory.stat().st_mode & 0o777 == 0o777
+    assert not (warp_root / "warp_wg_apply.lock").exists()
