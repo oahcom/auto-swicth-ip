@@ -182,7 +182,7 @@ def _regular_file_exists(path: Path, label: str) -> bool:
 def _line_directory_exists(
     path: Path, create: bool = False, secure: bool = False
 ) -> bool:
-    """Walk in-project directories with dirfd/O_NOFOLLOW to avoid path-swap races."""
+    """Walk directories via dirfd/O_NOFOLLOW and bind mode changes to opened inodes."""
     try:
         relative = path.relative_to(PROJECT)
     except ValueError as exc:
