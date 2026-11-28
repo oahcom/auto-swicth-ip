@@ -470,6 +470,19 @@ cmd_warp stop && exit 190
     assert result.returncode == 0, result.stderr
 
 
+def test_cmd_warp_lock_file_type_check_is_locale_independent(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+mkdir -p "$ASIP_DIR/.warp"
+: > "$ASIP_DIR/.warp/warp-lifecycle.lock"
+LC_ALL=sv_SE.UTF-8
+export LC_ALL
+_cmd_warp_unlocked() { return 0; }
+cmd_warp stop || exit 210
+[ -f "$ASIP_DIR/.warp/warp-lifecycle.lock" ] || exit 211
+""")
+    assert result.returncode == 0, result.stderr
+
+
 def test_cmd_warp_chmods_open_lock_inode_without_changing_safe_parent(
     tmp_path,
 ):
