@@ -59,6 +59,98 @@ _as_root() {{ "$@"; }}
     )
 
 
+def test_cmd_warp_stop_start_success_roundtrip(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_singbox() { return 0; }
+_sctl() {
+  case "$1" in
+    is-active) printf 'active\\n' ;;
+    stop|start|daemon-reload) return 0 ;;
+    *) return 0 ;;
+  esac
+}
+_exit_now() { echo proxy; }
+sleep() { :; }
+bin="$ASIP_DIR/test-bin"
+mkdir -p "$bin"
+cat > "$bin/curl" <<'SH'
+#!/bin/sh
+printf 'warp=on\\n'
+SH
+chmod +x "$bin/curl"
+PATH="$bin:$PATH"
+export PATH
+cmd_warp stop || exit 50
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -L "$f" ] && [ -f "$f.asip-bak" ] || exit 51
+done
+cmd_warp start || exit 52
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "$f.asip-bak" ] || exit 53
+done
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_cmd_warp_stop_rolls_back_partial_mask_failure(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_singbox() { return 0; }
+_sctl() {
+  case "$1" in
+    stop|start|daemon-reload) printf '%s\\n' "$1" >> "$ASIP_DIR/sctl.log"; return 0 ;;
+    *) return 0 ;;
+  esac
+}
+_exit_now() { echo proxy; }
+calls=0
+_as_root() {
+  if [ "$1" = mv ] && [ "$2" = -Tf ]; then
+    calls=$((calls + 1))
+    [ "$calls" -ne 2 ] || return 99
+  fi
+  "$@"
+}
+cmd_warp stop && exit 60
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "$f.asip-bak" ] || exit 61
+done
+grep -qx start "$ASIP_DIR/sctl.log" || exit 62
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_cmd_warp_start_remasks_after_partial_restore_failure(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_warp_mask_units || exit 70
+_singbox() { return 0; }
+_sctl() {
+  case "$1" in
+    stop|start|daemon-reload) return 0 ;;
+    *) return 0 ;;
+  esac
+}
+_exit_now() { echo proxy; }
+calls=0
+_as_root() {
+  if [ "$1" = mv ] && [ "$2" = -f ]; then
+    calls=$((calls + 1))
+    [ "$calls" -ne 2 ] || return 99
+  fi
+  "$@"
+}
+cmd_warp start && exit 80
+_as_root() { "$@"; }
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -L "$f" ] && [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] || exit 81
+done
+""")
+    assert result.returncode == 0, result.stderr
+
+
 def test_warp_unit_preflight_rejects_unknown_mask_before_changes(tmp_path):
     result = _run_batch_case(tmp_path, r"""
 ln -s /dev/null "$ASIP_UNIT_DIR/warp-wg-1.service"
