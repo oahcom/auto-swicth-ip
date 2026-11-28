@@ -502,6 +502,9 @@ def test_apply_reports_registered_devices_after_publication_failure(
 ):
     monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
     monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 1})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
     pool = [_node("a", "a.example.com")]
     monkeypatch.setattr(warp_wg, "load_nodes", lambda: pool)
     monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
@@ -513,10 +516,10 @@ def test_apply_reports_registered_devices_after_publication_failure(
         (d / "profile.conf").write_text(PROFILE)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
-    monkeypatch.setattr(
-        warp_wg, "write_line",
-        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected publish failure")),
-    )
+    def fail_write_line(*args, **kwargs):
+        raise RuntimeError("injected publish failure")
+
+    monkeypatch.setattr(warp_wg, "write_line", fail_write_line)
     monkeypatch.setattr(
         warp_wg, "refresh_main_outbounds",
         lambda: pytest.fail("publication should fail before main outbound refresh"),
