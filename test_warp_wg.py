@@ -313,7 +313,10 @@ def test_apply_rejects_short_block_plan_before_publishing(tmp_path, monkeypatch)
     monkeypatch.setattr(warp_wg, "write_line", lambda *a, **k: writes.append(a))
     monkeypatch.setattr(warp_wg, "refresh_main_outbounds", lambda: pytest.fail("must not publish"))
 
+    registered = []
+
     def fake_register(i, force=False):
+        registered.append(i)
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
@@ -322,8 +325,10 @@ def test_apply_rejects_short_block_plan_before_publishing(tmp_path, monkeypatch)
     with pytest.raises(SystemExit, match="拒绝部分 apply"):
         warp_wg.apply(count=2)
 
+    assert registered == []
     assert writes == []
     assert not warp_wg.state_path().exists()
+    assert not (tmp_path / ".warp" / "wglines").exists()
 
 
 def test_rebind_serializes_concurrent_state_updates(tmp_path, monkeypatch):
