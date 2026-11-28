@@ -5380,15 +5380,22 @@ def _rehome_one(tag: str, node: str | None) -> str:
         # apply's final generation check uses this lock; an unlocked daemon writer
         # could otherwise land between that check and publication.
         with warp_wg._state_lock():
-            warp_wg.write_line(int(m["index"]), nodes[node],
-                               family=m.get("family"))
             st = warp_wg._read_state()
             line = (st.get("lines") or {}).get(tag)
-            if isinstance(line, dict):
-                line["node"] = node
-                line["rebind_ts"] = int(time.time())
-                warp_wg.write_json(
-                    str(warp_wg.state_path()), st, mode=0o600, indent=2)
+            if not isinstance(line, dict):
+                # A config-only rehome would leave the state generation unchanged;
+                # apply could then publish a stale topology over this daemon write.
+                print(
+                    f"⚠ {tag} 缺少有效 WG state 记录，拒绝只写线路配置",
+                    file=sys.stderr,
+                )
+                return "err"
+            warp_wg.write_line(int(m["index"]), nodes[node],
+                               family=m.get("family"))
+            line["node"] = node
+            line["rebind_ts"] = int(time.time())
+            warp_wg.write_json(
+                str(warp_wg.state_path()), st, mode=0o600, indent=2)
         return "ok"
     except Exception as e:
         log(f"  ✗ 渠道重定位 {tag} -> {node} 失败: {e}")
