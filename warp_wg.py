@@ -883,16 +883,24 @@ def survey(timeout: float = 20.0, only: list[str] | None = None,
 # ---------------------------------------------------------------- 编排
 
 def _read_state() -> dict:
+    # Use the same nofollow/regular-file validation as apply's generation check.
+    # Atomic replace makes unlocked readers see either the old or new complete file.
     try:
-        return json.loads(state_path().read_text())
-    except (OSError, ValueError):
+        raw = _state_generation()
+    except FileNotFoundError:
+        raw = None
+    if raw is None:
+        return {"lines": {}}
+    try:
+        return json.loads(raw)
+    except (UnicodeDecodeError, ValueError):
         return {"lines": {}}
 
 
 def _state_generation() -> bytes | None:
-    """Read the state generation through a nofollow fd while caller holds _state_lock."""
+    """Read a complete state generation without following links or blocking on special files."""
     path = state_path()
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
