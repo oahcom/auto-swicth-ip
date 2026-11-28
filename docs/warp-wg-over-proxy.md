@@ -119,7 +119,8 @@ profile 时会复用账号文件，不重复注册。只有注册命令尚未开
 状态锁和 apply 锁也通过已验证的 `.warp` dirfd 打开，拒绝 symlink、hardlink 和非普通文件；权限修改绑定到 lock fd。
 shell lifecycle lock 的 GNU `stat %F` 文件类型检查固定 `LC_ALL=C`，不受操作系统语言环境影响。
 每条线路另有独立跨进程注册锁，apply、CLI 和 daemon 的 `register_line(i)` 共用，避免同一 line 被重复注册。
-WG state 读取也通过项目根 dirfd 逐级验证 `.warp` 父目录，并使用 `dir_fd + O_NOFOLLOW + O_NONBLOCK` 打开 state 文件；再用 `fstat` 拒绝非普通文件和多硬链接，`status`、`rebind`、`rotate`、apply generation check 共用该读取路径。apply 在开始规划前读取 state generation，并在最终发布锁内复核；若注册/退避期间 rebind/rotate 已改变 state，则拒绝发布旧拓扑。非 dry-run apply 会将既有普通 account/profile 文件 inode 收紧到 `0600`；dry-run 不改变文件权限。
+WG state 读取也通过项目根 dirfd 逐级验证 `.warp` 父目录，并使用 `dir_fd + O_NOFOLLOW + O_NONBLOCK` 打开 state 文件；再用 `fstat` 拒绝非普通文件和多硬链接，`status`、`rebind`、`rotate`、apply generation check 共用该读取路径。
+state 读取还会拒绝 group/other 可写的 `.warp` 目录，避免其他本地用户替换一个看似普通的 state 文件。daemon 的 WG `_rehome_one` 将线路配置写入与 state 更新放在同一 `_state_lock` 临界区，避免绕过 apply 的 stale-generation guard。apply 在开始规划前读取 state generation，并在最终发布锁内复核；若注册/退避期间 rebind/rotate 已改变 state，则拒绝发布旧拓扑。非 dry-run apply 会将既有普通 account/profile 文件 inode 收紧到 `0600`；dry-run 不改变文件权限。
 路径检查使用 dirfd/O_NOFOLLOW，避免其他本地用户通过静态或创建竞争 symlink 逃逸；同一运行账号的恶意并发进程仍属于可信边界，不承诺抵御同 UID 主动替换路径。
 错误信息会提示已就绪的线路数，可先按 `--count N` 生成配置。线路数超过 8 条时分批注册。
 
