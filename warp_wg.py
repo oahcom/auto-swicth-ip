@@ -806,7 +806,7 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
 
     # Registration and planning above may be slow; serialize only the topology
     # publication so rebind is not blocked by Cloudflare registration backoff.
-    with _state_lock() if not dry_run else nullcontext():
+    with (_state_lock() if not dry_run else nullcontext()):
         state = {"lines": {}, "updated": int(time.time())}
         for i in range(1, total + 1):
             group = (i - 1) // per
