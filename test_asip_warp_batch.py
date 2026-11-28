@@ -222,6 +222,7 @@ done
 
 def test_cmd_warp_preflight_failure_does_not_switch_selector_or_stop(tmp_path):
     result = _run_batch_case(tmp_path, r"""
+rm -f "$ASIP_UNIT_DIR/warp-wg-1.service"
 ln -s /dev/null "$ASIP_UNIT_DIR/warp-wg-1.service"
 _singbox() { echo called > "$ASIP_DIR/selector-called"; return 0; }
 _sctl() { echo "$1" >> "$ASIP_DIR/systemctl-called"; return 0; }
