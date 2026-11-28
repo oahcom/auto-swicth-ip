@@ -1042,11 +1042,13 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
         line_path = line_dir(i)
         line_exists = _line_directory_exists(line_path, secure=not dry_run)
         profile_exists = (
-            _regular_file_exists(line_path / "profile.conf", "WARP profile")
+            _regular_file_exists(
+                line_path / "profile.conf", "WARP profile", secure=not dry_run)
             if line_exists else False
         )
         if line_exists:
-            _regular_file_exists(line_path / "account.toml", "WARP account")
+            _regular_file_exists(
+                line_path / "account.toml", "WARP account", secure=not dry_run)
         if not profile_exists:
             if dry_run:
                 print(f"[dry-run] 将注册 {line_tag(i)}", file=sys.stderr)
