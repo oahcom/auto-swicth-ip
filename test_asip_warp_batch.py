@@ -468,3 +468,19 @@ cmd_warp stop && exit 190
 [ ! -e "$ASIP_DIR/unlocked-called" ] || exit 192
 """)
     assert result.returncode == 0, result.stderr
+
+
+def test_cmd_warp_chmods_open_lock_inode_without_changing_safe_parent(
+    tmp_path,
+):
+    result = _run_batch_case(tmp_path, r"""
+mkdir -p "$ASIP_DIR/.warp"
+chmod 755 "$ASIP_DIR/.warp"
+: > "$ASIP_DIR/.warp/warp-lifecycle.lock"
+chmod 666 "$ASIP_DIR/.warp/warp-lifecycle.lock"
+_cmd_warp_unlocked() { return 0; }
+cmd_warp stop || exit 200
+[ "$(stat -c %a "$ASIP_DIR/.warp")" = 755 ] || exit 201
+[ "$(stat -c %a "$ASIP_DIR/.warp/warp-lifecycle.lock")" = 600 ] || exit 202
+""")
+    assert result.returncode == 0, result.stderr
