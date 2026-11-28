@@ -913,3 +913,44 @@ def test_wg_lock_rejects_hardlinked_lock_file(
 
     assert external.read_text() == "do not chmod"
     assert external.stat().st_mode & 0o777 == 0o644
+
+
+def test_file_lock_closes_directory_fd_if_lock_fd_close_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    real_open = os.open
+    real_close = os.close
+    real_open_project_directory = warp_wg._open_project_directory
+    opened = {}
+    closed = []
+
+    def track_directory_open(*args, **kwargs):
+        fd = real_open_project_directory(*args, **kwargs)
+        opened["dir_fd"] = fd
+        return fd
+
+    def track_open(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if path == "warp_wg_apply.lock":
+            opened["lock_fd"] = fd
+        return fd
+
+    def fail_lock_close(fd):
+        if fd == opened.get("lock_fd"):
+            raise OSError("injected lock fd close failure")
+        if fd == opened.get("dir_fd"):
+            closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(warp_wg, "_open_project_directory", track_directory_open)
+    monkeypatch.setattr(warp_wg.os, "open", track_open)
+    monkeypatch.setattr(warp_wg.os, "close", fail_lock_close)
+
+    try:
+        with pytest.raises(OSError, match="injected lock fd close failure"):
+            with warp_wg._apply_lock():
+                pass
+        assert opened["dir_fd"] in closed
+    finally:
+        # The injected close deliberately leaves the lock fd open.
+        if "lock_fd" in opened:
+            real_close(opened["lock_fd"])
