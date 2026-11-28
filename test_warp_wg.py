@@ -1200,6 +1200,8 @@ def test_register_line_rejects_hardlinked_credentials(tmp_path, monkeypatch, fil
 def test_register_line_rejects_fifo_credential_without_blocking(
     tmp_path, monkeypatch, filename, label
 ):
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("requires POSIX fork semantics")
     monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
     wg = dict(warp_wg._wg())
     wg["wgcf_bin"] = "/bin/true"
@@ -1208,9 +1210,28 @@ def test_register_line_rejects_fifo_credential_without_blocking(
     d.mkdir(parents=True)
     os.mkfifo(d / filename)
 
-    with pytest.raises(RuntimeError, match=label):
-        warp_wg.register_line(1)
+    ctx = multiprocessing.get_context("fork")
+    results = ctx.Queue()
 
+    def worker():
+        try:
+            warp_wg.register_line(1)
+        except RuntimeError as exc:
+            results.put(("rejected", str(exc)))
+            return
+        results.put(("accepted", ""))
+
+    process = ctx.Process(target=worker)
+    process.start()
+    process.join(3)
+    if process.is_alive():
+        process.terminate()
+        process.join(2)
+        pytest.fail("register_line blocked while opening a FIFO credential")
+    assert process.exitcode == 0
+    result, message = results.get(timeout=2)
+    assert result == "rejected"
+    assert label in message
     assert (d / filename).is_fifo()
 
 
