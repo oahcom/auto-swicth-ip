@@ -314,7 +314,6 @@ def _register_line_unlocked(
     if account_exists and not force:
         # 上次可能已完成 Cloudflare 注册、但 profile 生成中断；复用账号文件，
         # 不要重复烧注册额度，也不要把它当成未注册设备。
-        os.chmod(acc, 0o600)
         if on_registration_started:
             on_registration_started(i)
     else:
@@ -323,11 +322,13 @@ def _register_line_unlocked(
         if on_registration_started:
             on_registration_started(i)
         _register_with_backoff(wgcf, acc, line_tag(i))
-        if acc.exists():
-            _regular_file_exists(acc, "WARP account", secure=True)
+        if not _regular_file_exists(acc, "WARP account", secure=True):
+            raise RuntimeError(f"wgcf register 未生成账号文件: {acc}")
     _run([wgcf, "generate", "--config", str(acc), "-p", str(prof)])
-    _regular_file_exists(acc, "WARP account", secure=True)
-    _regular_file_exists(prof, "WARP profile", secure=True)
+    if not _regular_file_exists(acc, "WARP account", secure=True):
+        raise RuntimeError(f"wgcf generate 后账号文件缺失: {acc}")
+    if not _regular_file_exists(prof, "WARP profile", secure=True):
+        raise RuntimeError(f"wgcf generate 未生成 profile 文件: {prof}")
 
 
 
