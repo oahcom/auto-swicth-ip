@@ -13,6 +13,7 @@ import fcntl
 import subprocess
 import shutil
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -975,11 +976,25 @@ def test_register_line_serializes_same_line_across_processes(tmp_path, monkeypat
 
     ctx = multiprocessing.get_context("fork")
     register_calls = ctx.Value("i", 0)
+    lock_attempts = ctx.Value("i", 0)
     start = ctx.Event()
+    second_lock_attempted = ctx.Event()
     register_entered = ctx.Event()
     release_register = ctx.Event()
-    attempting = [ctx.Event(), ctx.Event()]
     results = ctx.Queue()
+    original_file_lock = warp_wg._file_lock
+
+    @contextmanager
+    def observed_file_lock(name):
+        if name == "warp_wg_register_line_1.lock":
+            with lock_attempts.get_lock():
+                lock_attempts.value += 1
+                if lock_attempts.value == 2:
+                    second_lock_attempted.set()
+        with original_file_lock(name):
+            yield
+
+    monkeypatch.setattr(warp_wg, "_file_lock", observed_file_lock)
 
     def fake_register(wgcf, account, tag):
         with register_calls.get_lock():
@@ -996,26 +1011,22 @@ def test_register_line_serializes_same_line_across_processes(tmp_path, monkeypat
     monkeypatch.setattr(warp_wg, "_register_with_backoff", fake_register)
     monkeypatch.setattr(warp_wg, "_run", fake_run)
 
-    def worker(index):
+    def worker():
         try:
             start.wait(5)
-            attempting[index].set()
             warp_wg.register_line(1)
             results.put("ok")
         except BaseException as exc:
             results.put(("error", repr(exc)))
             raise
 
-    workers = [
-        ctx.Process(target=worker, args=(index,))
-        for index in range(2)
-    ]
+    workers = [ctx.Process(target=worker) for _ in range(2)]
     try:
         for worker_process in workers:
             worker_process.start()
         start.set()
         assert register_entered.wait(5), "first registration did not enter"
-        assert all(event.wait(5) for event in attempting), "second process did not attempt"
+        assert second_lock_attempted.wait(5), "second process never attempted the line lock"
         lock_path = tmp_path / ".warp" / "warp_wg_register_line_1.lock"
         probe_fd = os.open(lock_path, os.O_RDWR)
         try:
@@ -1033,6 +1044,7 @@ def test_register_line_serializes_same_line_across_processes(tmp_path, monkeypat
             assert worker_process.exitcode == 0
 
     assert [results.get(timeout=2) for _ in workers] == ["ok", "ok"]
+    assert lock_attempts.value == 2
     assert register_calls.value == 1
     assert (warp_wg.line_dir(1) / "account.toml").stat().st_mode & 0o777 == 0o600
     assert (warp_wg.line_dir(1) / "profile.conf").stat().st_mode & 0o777 == 0o600
