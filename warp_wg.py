@@ -1313,7 +1313,7 @@ def rotate(i: int, probe: bool = False, dry_run: bool = False) -> dict:
 
 
 def status() -> None:
-    st = json.loads(state_path().read_text()) if state_path().exists() else {"lines": {}}
+    st = _read_state()
     # 状态文件才是权威：管理机上不该为了看一眼线路而导出 WARP_WG_*。
     idxs = (sorted(int(t.rsplit("-", 1)[-1]) for t in st["lines"])
             or range(1, _wg()["count"] + 1))
