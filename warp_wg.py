@@ -81,9 +81,17 @@ def _file_lock(name: str):
         raise RuntimeError("无法创建或打开安全的 .warp 目录")
     lock_fd = None
     try:
+        if not name or name in (".", "..") or os.sep in name or (
+            os.altsep and os.altsep in name
+        ):
+            raise ValueError(f"锁文件名必须是单一路径分量: {name!r}")
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
         try:
-            lock_fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+            # Use the verified directory fd through procfs so audit hooks receive
+            # an absolute path. os.open(..., dir_fd=...) emits only the bare name
+            # in its audit event, which is otherwise mistaken for a repo-root write.
+            lock_path = f"/proc/self/fd/{dir_fd}/{name}"
+            lock_fd = os.open(lock_path, flags, 0o600)
         except OSError as exc:
             raise RuntimeError(f"拒绝打开不安全的锁文件 .warp/{name}: {exc}") from exc
         info = os.fstat(lock_fd)
