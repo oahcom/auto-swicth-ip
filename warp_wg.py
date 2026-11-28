@@ -170,14 +170,14 @@ def _restore_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
 
 def register_line(
     i: int, force: bool = False,
-    on_registered: Callable[[int], None] | None = None,
+    on_registration_started: Callable[[int], None] | None = None,
 ) -> None:
     """注册一条线的 WARP 设备并生成 WireGuard profile。
 
     每个账号是独立的 Cloudflare 设备，凭据落 `line{i}/`（mode 600，gitignored）。
     已存在则跳过：重复注册会换掉正在使用的密钥，让在跑的隧道直接掉线。
-    on_registered 在确认已有/新建 account.toml 后、生成 profile 前调用，
-    让 apply 能追踪 Cloudflare 侧可能已经存在的设备。
+    on_registration_started 在复用账号或启动新注册命令前调用，
+    让 apply 保守追踪可能产生的 Cloudflare 外部副作用。
     """
     d = line_dir(i)
     d.mkdir(parents=True, exist_ok=True)
@@ -191,14 +191,16 @@ def register_line(
         # 上次可能已完成 Cloudflare 注册、但 profile 生成中断；复用账号文件，
         # 不要重复烧注册额度，也不要把它当成未注册设备。
         os.chmod(acc, 0o600)
-        if on_registered:
-            on_registered(i)
+        if on_registration_started:
+            on_registration_started(i)
     else:
+        # Mark the attempt before invoking wgcf: a failed command may still have
+        # completed the remote registration side effect before reporting failure.
+        if on_registration_started:
+            on_registration_started(i)
         _register_with_backoff(wgcf, acc, line_tag(i))
         if acc.exists():
             os.chmod(acc, 0o600)
-        if on_registered:
-            on_registered(i)
     _run([wgcf, "generate", "--config", str(acc), "-p", str(prof)])
     for p in (acc, prof):
         os.chmod(p, 0o600)
@@ -903,7 +905,7 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
                 continue
             print(f"注册 {line_tag(i)} …", file=sys.stderr)
             try:
-                register_line(i, on_registered=_record_registered)
+                register_line(i, on_registration_started=_record_registered)
             except BaseException as e:
                 # A failed/interrupted wgcf command may still have left an account
                 # file or completed the remote side effect before returning.
