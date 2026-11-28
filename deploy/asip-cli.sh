@@ -200,7 +200,7 @@ _singbox() {
   hdr=$(mktemp) || return 1
   ( umask 077; printf 'Authorization: Bearer %s\n' "$secret" > "$hdr" )
   if [ -n "$body" ]; then
-    curl -s --max-time 5 -X "$method" -H @"$hdr" \
+    curl -fsS --max-time 5 -X "$method" -H @"$hdr" \
          -H 'Content-Type: application/json' -d "$body" "$ASIP_CLASH_API$path" || rc=$?
   else
     curl -s --max-time 5 -X "$method" -H @"$hdr" "$ASIP_CLASH_API$path" || rc=$?
