@@ -96,9 +96,11 @@ def _file_lock(name: str):
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
     finally:
-        if lock_fd is not None:
-            os.close(lock_fd)
-        os.close(dir_fd)
+        try:
+            if lock_fd is not None:
+                os.close(lock_fd)
+        finally:
+            os.close(dir_fd)
 
 
 @contextmanager
