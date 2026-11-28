@@ -438,3 +438,21 @@ grep -qx 'external lock target' "$external" || exit 171
 """
     result = _run_batch_case(tmp_path, body)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(("initial_mode", "expected_mode"), [
+    ("755", "755"),
+    ("777", "700"),
+])
+def test_cmd_warp_only_tightens_group_or_other_writable_state_dir(
+    tmp_path, initial_mode, expected_mode
+):
+    body = rf"""
+mkdir -p "$ASIP_DIR/.warp"
+chmod {initial_mode} "$ASIP_DIR/.warp"
+_cmd_warp_unlocked() {{ return 0; }}
+cmd_warp stop || exit 180
+[ "$(stat -c %a "$ASIP_DIR/.warp")" = {expected_mode} ] || exit 181
+"""
+    result = _run_batch_case(tmp_path, body)
+    assert result.returncode == 0, result.stderr
