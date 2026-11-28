@@ -206,7 +206,12 @@ def _line_directory_exists(path: Path, create: bool = False) -> bool:
                 except FileExistsError:
                     # Another creator won; reopen with O_NOFOLLOW and validate.
                     pass
-                child_fd = os.open(part, flags, dir_fd=parent_fd)
+                try:
+                    child_fd = os.open(part, flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"拒绝使用并发创建的 symlink/非目录路径: {path}/{part}: {exc}"
+                    ) from exc
             except OSError as exc:
                 raise RuntimeError(
                     f"拒绝使用包含 symlink/非目录的线路路径: {path}/{part}: {exc}"
