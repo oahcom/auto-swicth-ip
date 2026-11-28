@@ -168,6 +168,17 @@ def _restore_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
 
 # ---------------------------------------------------------------- WARP 注册
 
+def _regular_file_exists(path: Path, label: str) -> bool:
+    """Return False for a missing path; reject symlinks and non-regular files."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f"拒绝使用非普通{label}文件: {path}")
+    return True
+
+
 def register_line(
     i: int, force: bool = False,
     on_registration_started: Callable[[int], None] | None = None,
@@ -186,12 +197,14 @@ def register_line(
     # Protect credentials from the instant wgcf creates them, before post-command chmod.
     os.chmod(d, 0o700)
     acc, prof = d / "account.toml", d / "profile.conf"
-    if prof.exists() and not force:
+    account_exists = _regular_file_exists(acc, "WARP account")
+    profile_exists = _regular_file_exists(prof, "WARP profile")
+    if profile_exists and not force:
         return
     wgcf = _wg()["wgcf_bin"]
     if not os.access(wgcf, os.X_OK):
         raise SystemExit(f"缺少 wgcf 可执行文件: {wgcf}（见 docs/warp-wg-over-proxy.md）")
-    if acc.exists() and not force:
+    if account_exists and not force:
         # 上次可能已完成 Cloudflare 注册、但 profile 生成中断；复用账号文件，
         # 不要重复烧注册额度，也不要把它当成未注册设备。
         os.chmod(acc, 0o600)
@@ -903,7 +916,10 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             )
 
     for i in range(1, total + 1):
-        if not (line_dir(i) / "profile.conf").exists():
+        profile_exists = _regular_file_exists(
+            line_dir(i) / "profile.conf", "WARP profile")
+        _regular_file_exists(line_dir(i) / "account.toml", "WARP account")
+        if not profile_exists:
             if dry_run:
                 print(f"[dry-run] 将注册 {line_tag(i)}", file=sys.stderr)
                 continue
