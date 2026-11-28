@@ -284,9 +284,10 @@ def test_apply_rolls_back_all_published_files_on_failure(tmp_path, monkeypatch, 
             raise RuntimeError("injected publish failure")
 
     def write_json_then_maybe_fail(path, *args, **kwargs):
+        result = original_write_json(path, *args, **kwargs)
         if failure == "state" and Path(path) == state_file:
-            raise RuntimeError("injected state write failure")
-        return original_write_json(path, *args, **kwargs)
+            raise RuntimeError("injected state post-replace failure")
+        return result
 
     monkeypatch.setattr(warp_wg, "write_line", write_line_then_maybe_fail)
     monkeypatch.setattr(warp_wg, "refresh_main_outbounds", refresh_then_maybe_fail)
@@ -454,6 +455,32 @@ def test_rebind_serializes_cross_process_state_updates(tmp_path, monkeypatch):
     assert sorted(returned) == ["c", "d"]
     assert saved["WARP-WG-1"]["node"] == "c"
     assert saved["WARP-WG-2"]["node"] == "d"
+
+
+def test_apply_calls_are_serialized_without_locking_dry_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    active = 0
+    max_active = 0
+
+    def fake_apply(*args):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        time.sleep(0.03)
+        active -= 1
+        return {"ok": True}
+
+    monkeypatch.setattr(warp_wg, "_apply_unlocked", fake_apply)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: warp_wg.apply(count=1), (1, 2)))
+    assert results == [{"ok": True}, {"ok": True}]
+    assert max_active == 1
+    assert (tmp_path / ".warp" / "warp_wg_apply.lock").exists()
+
+    shutil = __import__("shutil")
+    shutil.rmtree(tmp_path / ".warp")
+    assert warp_wg.apply(count=1, dry_run=True) == {"ok": True}
+    assert not (tmp_path / ".warp").exists()
 
 
 def test_apply_dry_run_does_not_create_state_lock_or_files(tmp_path, monkeypatch):
