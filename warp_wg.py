@@ -1069,7 +1069,7 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
                 try:
                     account_exists = _regular_file_exists(
                         account_file, "WARP account", secure=True)
-                except RuntimeError as file_error:
+                except (OSError, RuntimeError) as file_error:
                     account_exists = False
                     print(f"✗ 注册失败后发现不安全的账号路径: {file_error}",
                           file=sys.stderr)
