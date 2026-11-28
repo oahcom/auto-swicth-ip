@@ -543,7 +543,7 @@ def test_apply_reports_registered_devices_after_publication_failure(
 
     captured = capsys.readouterr()
     assert "WARP-WG-1" in captured.err
-    assert "设备仍保留" in captured.err
+    assert "本地目录已保留" in captured.err
     assert (warp_wg.line_dir(1) / "profile.conf").is_file()
     assert not (warp_wg.line_dir(1) / "singbox.json").exists()
 
@@ -939,7 +939,7 @@ def test_file_lock_closes_directory_fd_if_lock_fd_close_raises(tmp_path, monkeyp
 
     def track_open(path, *args, **kwargs):
         fd = real_open(path, *args, **kwargs)
-        if path == "warp_wg_apply.lock":
+        if str(path).endswith("/warp_wg_apply.lock"):
             opened["lock_fd"] = fd
         return fd
 
