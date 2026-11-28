@@ -840,3 +840,75 @@ def test_dry_run_does_not_tighten_existing_wg_directories(tmp_path, monkeypatch)
     for directory in (warp_root, lines_root, line):
         assert directory.stat().st_mode & 0o777 == 0o777
     assert not (warp_root / "warp_wg_apply.lock").exists()
+
+
+@pytest.mark.parametrize(
+    "lock_context,lock_name",
+    [
+        (warp_wg._apply_lock, "warp_wg_apply.lock"),
+        (warp_wg._state_lock, "warp_wg_state.json.lock"),
+    ],
+)
+def test_wg_lock_rejects_symlinked_warp_directory(
+    tmp_path, monkeypatch, lock_context, lock_name
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / ".warp").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(RuntimeError, match="symlink/非目录"):
+        with lock_context():
+            pass
+
+    assert not (outside / lock_name).exists()
+
+
+@pytest.mark.parametrize(
+    "lock_context,lock_name",
+    [
+        (warp_wg._apply_lock, "warp_wg_apply.lock"),
+        (warp_wg._state_lock, "warp_wg_state.json.lock"),
+    ],
+)
+def test_wg_lock_rejects_symlinked_lock_file_without_chmod_target(
+    tmp_path, monkeypatch, lock_context, lock_name
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    warp_root = tmp_path / ".warp"
+    warp_root.mkdir(mode=0o700)
+    external = tmp_path / "external-lock-target"
+    external.write_text("do not chmod")
+    external.chmod(0o644)
+    (warp_root / lock_name).symlink_to(external)
+
+    with pytest.raises(RuntimeError, match="不安全的锁文件"):
+        with lock_context():
+            pass
+
+    assert external.read_text() == "do not chmod"
+    assert external.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize(
+    "lock_context,lock_name",
+    [
+        (warp_wg._apply_lock, "warp_wg_apply.lock"),
+        (warp_wg._state_lock, "warp_wg_state.json.lock"),
+    ],
+)
+def test_wg_lock_rejects_hardlinked_lock_file(
+    tmp_path, monkeypatch, lock_context, lock_name
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    warp_root = tmp_path / ".warp"
+    warp_root.mkdir(mode=0o700)
+    external = tmp_path / "external-lock-target"
+    external.write_text("do not chmod")
+    (warp_root / lock_name).hardlink_to(external)
+
+    with pytest.raises(RuntimeError, match="多硬链接"):
+        with lock_context():
+            pass
+
+    assert external.read_text() == "do not chmod"
