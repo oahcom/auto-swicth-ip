@@ -1299,3 +1299,95 @@ def test_read_state_rejects_symlinked_warp_parent(tmp_path, monkeypatch):
         warp_wg._read_state()
 
     assert json.loads(state.read_text())["lines"]["WARP-WG-1"]["node"] == "external"
+
+
+def test_apply_refuses_cross_process_state_change_during_registration(
+    tmp_path, monkeypatch
+):
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("requires POSIX fork semantics")
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    state = tmp_path / ".warp" / "state.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"lines": {"WARP-WG-1": {"node": "before"}},
+                                 "updated": 1}))
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 1})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+    monkeypatch.setattr(
+        warp_wg, "write_line",
+        lambda *a, **k: pytest.fail("stale apply must not publish line config"),
+    )
+    monkeypatch.setattr(
+        warp_wg, "refresh_main_outbounds",
+        lambda: pytest.fail("stale apply must not publish main outbounds"),
+    )
+
+    ctx = multiprocessing.get_context("fork")
+    registration_started = ctx.Event()
+    release_registration = ctx.Event()
+    results = ctx.Queue()
+
+    def fake_register(i, force=False, on_registration_started=None):
+        if on_registration_started:
+            on_registration_started(i)
+        d = warp_wg.line_dir(i)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "account.toml").write_text("account")
+        (d / "profile.conf").write_text(PROFILE)
+        registration_started.set()
+        if not release_registration.wait(5):
+            raise RuntimeError("test registration release timed out")
+
+    monkeypatch.setattr(warp_wg, "register_line", fake_register)
+
+    def apply_worker():
+        try:
+            warp_wg.apply(count=1)
+            results.put(("accepted", ""))
+        except RuntimeError as exc:
+            results.put(("rejected", str(exc)))
+        except BaseException as exc:
+            results.put(("error", repr(exc)))
+            raise
+
+    def rebind_worker():
+        try:
+            if not registration_started.wait(5):
+                raise RuntimeError("apply did not reach registration")
+            with warp_wg._state_lock():
+                warp_wg.write_json(
+                    str(state),
+                    {"lines": {"WARP-WG-1": {"node": "rebound"}}, "updated": 2},
+                    mode=0o600,
+                )
+            results.put(("rebind-written", ""))
+        except BaseException as exc:
+            results.put(("rebind-error", repr(exc)))
+            raise
+        finally:
+            release_registration.set()
+
+    apply_process = ctx.Process(target=apply_worker)
+    rebind_process = ctx.Process(target=rebind_worker)
+    apply_process.start()
+    rebind_process.start()
+    apply_process.join(10)
+    rebind_process.join(10)
+    for process in (apply_process, rebind_process):
+        if process.is_alive():
+            process.terminate()
+            process.join(2)
+    assert apply_process.exitcode == 0
+    assert rebind_process.exitcode == 0
+    outcomes = [results.get(timeout=2) for _ in range(2)]
+    assert ("rebind-written", "") in outcomes
+    rejected = [message for result, message in outcomes if result == "rejected"]
+    assert len(rejected) == 1
+    assert "state changed during apply" in rejected[0]
+    assert json.loads(state.read_text())["lines"]["WARP-WG-1"]["node"] == "rebound"
