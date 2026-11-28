@@ -5376,14 +5376,19 @@ def _rehome_one(tag: str, node: str | None) -> str:
         # 线全写成 `prefer_ipv4`，v4 出口只由 colo 决定 ⇒ 三条线挤成同一个
         # `104.28.205.117`（实测；既定事实第 27 条：v4 渠道数不应超过 colo 数）。
         # `write_line(family=None)` 自身也按 `line_family(i)` 算，与 apply 同源。
-        warp_wg.write_line(int(m["index"]), nodes[node],
-                           family=m.get("family"))
-        st = warp_wg._read_state()
-        line = (st.get("lines") or {}).get(tag)
-        if isinstance(line, dict):
-            line["node"] = node
-            line["rebind_ts"] = int(time.time())
-            warp_wg.write_json(str(warp_wg.state_path()), st, mode=0o600, indent=2)
+        # Keep the line config and its state record in the same critical section.
+        # apply's final generation check uses this lock; an unlocked daemon writer
+        # could otherwise land between that check and publication.
+        with warp_wg._state_lock():
+            warp_wg.write_line(int(m["index"]), nodes[node],
+                               family=m.get("family"))
+            st = warp_wg._read_state()
+            line = (st.get("lines") or {}).get(tag)
+            if isinstance(line, dict):
+                line["node"] = node
+                line["rebind_ts"] = int(time.time())
+                warp_wg.write_json(
+                    str(warp_wg.state_path()), st, mode=0o600, indent=2)
         return "ok"
     except Exception as e:
         log(f"  ✗ 渠道重定位 {tag} -> {node} 失败: {e}")
