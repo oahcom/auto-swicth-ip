@@ -99,7 +99,7 @@ def _run_group(group, files, env, extra):
     # Pytest may write collection/import errors to stderr. Keep both streams
     # so an error-only run cannot be reduced to an empty "无结果" summary.
     out = "\\n".join(part for part in (r.stdout, r.stderr) if part)
-    tail = out[-2000:]
+    tail = out[-12000:]
     counts = {k: int(n) for n, k in SUMMARY_RE.findall(tail)}
     failed_ids = set(FAILED_RE.findall(out))
     return r.returncode, counts, dt, tail, failed_ids
