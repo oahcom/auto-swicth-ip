@@ -86,6 +86,20 @@ def _state_lock():
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+@contextmanager
+def _apply_lock():
+    """Serialize full apply planning/registration so devices are not double-registered."""
+    path = state_path().with_name("warp_wg_apply.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as lock:
+        os.chmod(path, 0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def _snapshot_files(paths: list[Path]) -> dict[Path, Path | None]:
     """Hard-link the old inode of each file before an apply publication."""
     snapshots: dict[Path, Path | None] = {}
@@ -124,23 +138,28 @@ def _discard_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
 
 def _restore_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
     errors = []
+    durability = []
     for path, backup in reversed(list(snapshots.items())):
         try:
             if backup is None:
                 path.unlink(missing_ok=True)
             else:
                 os.replace(backup, path)
-            if path.parent.is_dir():
+        except OSError as exc:
+            errors.append(f"{path}: 文件恢复失败（快照可能仍保留）: {exc}")
+            continue
+        if path.parent.is_dir():
+            try:
                 fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
                 try:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-        except OSError as exc:
-            errors.append(f"{path}: {exc}")
-    if errors:
-        raise RuntimeError("apply 回滚不完整；保留未恢复的快照以便人工恢复: "
-                           + "; ".join(errors))
+            except OSError as exc:
+                durability.append(f"{path}: 文件已恢复，但目录 fsync 未确认: {exc}")
+    if errors or durability:
+        details = errors + durability
+        raise RuntimeError("apply 回滚需要核验: " + "; ".join(details))
 
 
 
@@ -737,7 +756,7 @@ def _rotation_for(home: dict, pool: list[dict], size: int) -> list[str]:
     return [home["tag"]] + tail[: max(0, size - 1)]
 
 
-def apply(count: int | None = None, nodes: list[str] | None = None,
+def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
           start: int = 0, probe: bool = False, dry_run: bool = False,
           publish: bool = True, delays: dict | None = None) -> dict:
     """按「落地节点 × 渠道模式」生成全部线路。
@@ -922,11 +941,22 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
                     _restore_file_snapshots(snapshots)
                 except Exception as rollback_error:
                     raise RuntimeError(
-                        f"apply 失败且回滚不完整: {rollback_error}") from exc
+                        f"apply 失败；回滚需要核验: {rollback_error}") from exc
             raise
         finally:
             if committed:
                 _discard_file_snapshots(snapshots)
+
+
+def apply(count: int | None = None, nodes: list[str] | None = None,
+          start: int = 0, probe: bool = False, dry_run: bool = False,
+          publish: bool = True, delays: dict | None = None) -> dict:
+    # Dry-run must not create a lock file or .warp directory.
+    args = (count, nodes, start, probe, dry_run, publish, delays)
+    if dry_run:
+        return _apply_unlocked(*args)
+    with _apply_lock():
+        return _apply_unlocked(*args)
 
 
 def rebind(i: int, probe: bool = False) -> str | None:
