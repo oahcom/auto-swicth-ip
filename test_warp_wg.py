@@ -1179,3 +1179,24 @@ def test_register_line_rejects_hardlinked_credentials(tmp_path, monkeypatch, fil
 
     assert external.read_text() == "secret"
     assert external.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize("filename,label", [
+    ("account.toml", "WARP account"),
+    ("profile.conf", "WARP profile"),
+])
+def test_register_line_rejects_fifo_credential_without_blocking(
+    tmp_path, monkeypatch, filename, label
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    wg = dict(warp_wg._wg())
+    wg["wgcf_bin"] = "/bin/true"
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    d = warp_wg.line_dir(1)
+    d.mkdir(parents=True)
+    os.mkfifo(d / filename)
+
+    with pytest.raises(RuntimeError, match=label):
+        warp_wg.register_line(1)
+
+    assert (d / filename).is_fifo()
