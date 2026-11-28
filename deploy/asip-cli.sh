@@ -219,7 +219,7 @@ _exit_now() {
 cmd_warp() {
   case "${1:-status}" in
     stop|start|restart)
-      local lock_fd rc lock_path warp_dir link_count
+      local lock_fd rc lock_path warp_dir link_count lock_fd_path lock_type
       warp_dir="$ASIP_DIR/.warp"
       lock_path="$warp_dir/warp-lifecycle.lock"
       if [ -L "$warp_dir" ] || { [ -e "$warp_dir" ] && [ ! -d "$warp_dir" ]; }; then
@@ -264,6 +264,27 @@ cmd_warp() {
         return 1
       }
       exec {lock_fd}>>"$lock_path" || return 1
+      lock_fd_path="/proc/$BASHPID/fd/$lock_fd"
+      lock_type=$(stat -Lc %F -- "$lock_fd_path" 2>/dev/null) || {
+        exec {lock_fd}>&-
+        echo "✗ 无法验证已打开的 WARP 生命周期锁" >&2
+        return 1
+      }
+      link_count=$(stat -Lc %h -- "$lock_fd_path" 2>/dev/null) || {
+        exec {lock_fd}>&-
+        echo "✗ 无法验证 WARP 生命周期锁硬链接数" >&2
+        return 1
+      }
+      if [ "$lock_type" != "regular file" ] || [ "$link_count" != 1 ]; then
+        exec {lock_fd}>&-
+        echo "✗ 已打开的 WARP 生命周期锁不是独立普通文件" >&2
+        return 1
+      fi
+      chmod 600 "$lock_fd_path" || {
+        exec {lock_fd}>&-
+        echo "✗ 无法保护已打开的 WARP 生命周期锁" >&2
+        return 1
+      }
       flock -x "$lock_fd" || {
         exec {lock_fd}>&-
         echo "✗ 无法获取 WARP 生命周期锁" >&2
