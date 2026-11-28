@@ -1033,3 +1033,146 @@ def test_register_line_serializes_same_line_across_processes(tmp_path, monkeypat
     assert register_calls.value == 1
     assert (warp_wg.line_dir(1) / "account.toml").stat().st_mode & 0o777 == 0o600
     assert (warp_wg.line_dir(1) / "profile.conf").stat().st_mode & 0o777 == 0o600
+
+
+def test_apply_refuses_stale_state_after_concurrent_rebind(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    state = tmp_path / ".warp" / "state.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"lines": {"WARP-WG-1": {"node": "before"}},
+                                 "updated": 1}))
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 1})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+    monkeypatch.setattr(
+        warp_wg, "write_line",
+        lambda *a, **k: pytest.fail("stale apply must not publish line config"),
+    )
+    monkeypatch.setattr(
+        warp_wg, "refresh_main_outbounds",
+        lambda: pytest.fail("stale apply must not publish main outbounds"),
+    )
+
+    def concurrent_register(i, force=False, on_registration_started=None):
+        if on_registration_started:
+            on_registration_started(i)
+        d = warp_wg.line_dir(i)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "account.toml").write_text("account")
+        (d / "profile.conf").write_text(PROFILE)
+        with warp_wg._state_lock():
+            warp_wg.write_json(
+                str(state),
+                {"lines": {"WARP-WG-1": {"node": "rebound"}}, "updated": 2},
+                mode=0o600,
+            )
+
+    monkeypatch.setattr(warp_wg, "register_line", concurrent_register)
+
+    with pytest.raises(RuntimeError, match="state changed during apply"):
+        warp_wg.apply(count=1)
+
+    assert json.loads(state.read_text())["lines"]["WARP-WG-1"]["node"] == "rebound"
+    assert "WARP-WG-1" in capsys.readouterr().err
+
+
+def test_apply_reports_registered_devices_when_later_path_preflight_fails(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6", "v6"], "home_nodes": 1})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+
+    line_parent = warp_wg.line_dir(1).parent
+    line_parent.mkdir(parents=True)
+    outside = tmp_path / "outside-line"
+    outside.mkdir()
+    warp_wg.line_dir(2).symlink_to(outside, target_is_directory=True)
+
+    def register_first_line(i, force=False, on_registration_started=None):
+        if on_registration_started:
+            on_registration_started(i)
+        d = warp_wg.line_dir(i)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "account.toml").write_text("account")
+        (d / "profile.conf").write_text(PROFILE)
+
+    monkeypatch.setattr(warp_wg, "register_line", register_first_line)
+
+    with pytest.raises(RuntimeError, match="symlink/非目录"):
+        warp_wg.apply(count=2)
+
+    captured = capsys.readouterr()
+    assert "WARP-WG-1" in captured.err
+    assert "可能已注册" in captured.err
+    assert (warp_wg.line_dir(1) / "account.toml").exists()
+
+
+def test_apply_lock_serializes_cross_process_holders(tmp_path, monkeypatch):
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("requires POSIX fork semantics")
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    ctx = multiprocessing.get_context("fork")
+    held = ctx.Event()
+    release = ctx.Event()
+    results = ctx.Queue()
+
+    def hold_apply_lock():
+        with warp_wg._apply_lock():
+            held.set()
+            if not release.wait(5):
+                raise RuntimeError("apply lock release timed out")
+            results.put("released")
+
+    worker = ctx.Process(target=hold_apply_lock)
+    worker.start()
+    try:
+        assert held.wait(5), "child did not acquire apply lock"
+        lock_path = tmp_path / ".warp" / "warp_wg_apply.lock"
+        probe_fd = os.open(lock_path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+    finally:
+        release.set()
+        worker.join(10)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(2)
+    assert worker.exitcode == 0
+    assert results.get(timeout=2) == "released"
+
+
+@pytest.mark.parametrize("filename,label", [
+    ("account.toml", "WARP account"),
+    ("profile.conf", "WARP profile"),
+])
+def test_register_line_rejects_hardlinked_credentials(tmp_path, monkeypatch, filename, label):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    wg = dict(warp_wg._wg())
+    wg["wgcf_bin"] = "/bin/true"
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    d = warp_wg.line_dir(1)
+    d.mkdir(parents=True)
+    external = tmp_path / "external-credential"
+    external.write_text("secret")
+    external.chmod(0o644)
+    os.link(external, d / filename)
+
+    with pytest.raises(RuntimeError, match="多硬链接"):
+        warp_wg.register_line(1)
+
+    assert external.read_text() == "secret"
+    assert external.stat().st_mode & 0o777 == 0o644
