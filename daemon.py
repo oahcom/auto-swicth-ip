@@ -5396,7 +5396,9 @@ def _rehome_one(tag: str, node: str | None) -> str:
                 # state row yet. Seed a complete generation record before publishing.
                 index = int(m["index"])
                 family = m.get("family") or warp_wg.line_family(index)
-                rotation = [node] + [candidate for candidate in nodes if candidate != node]
+                rotation_size = max(1, int(warp_wg._wg().get("rotation_size") or 8))
+                rotation = warp_wg._rotation_for(
+                    nodes[node], list(nodes.values()), rotation_size)
                 line = {
                     "unit": warp_wg.unit_name(index),
                     "port": warp_wg._wg()["base_port"] + index - 1,
