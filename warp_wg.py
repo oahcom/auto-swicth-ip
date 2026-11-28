@@ -180,7 +180,11 @@ def register_line(
     让 apply 保守追踪可能产生的 Cloudflare 外部副作用。
     """
     d = line_dir(i)
-    d.mkdir(parents=True, exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if d.is_symlink() or not d.is_dir():
+        raise RuntimeError(f"拒绝使用非普通线路目录: {d}")
+    # Protect credentials from the instant wgcf creates them, before post-command chmod.
+    os.chmod(d, 0o700)
     acc, prof = d / "account.toml", d / "profile.conf"
     if prof.exists() and not force:
         return
