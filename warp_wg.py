@@ -32,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from asip.atomic_io import write_json
@@ -679,7 +679,7 @@ def _rotation_for(home: dict, pool: list[dict], size: int) -> list[str]:
     return [home["tag"]] + tail[: max(0, size - 1)]
 
 
-def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
+def apply(count: int | None = None, nodes: list[str] | None = None,
           start: int = 0, probe: bool = False, dry_run: bool = False,
           publish: bool = True, delays: dict | None = None) -> dict:
     """按「落地节点 × 渠道模式」生成全部线路。
@@ -804,64 +804,52 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
                     f"  已就绪 {done} 条线，可先按 --count {done} 生成配置；"
                     f" 新设备的注册窗口过去后再补齐。") from e
 
-    state = {"lines": {}, "updated": int(time.time())}
-    for i in range(1, total + 1):
-        group = (i - 1) // per
-        if plan:
-            p = plan[i - 1]
-            home = by_tag[p["node"]]
-            family = p["family"]
-            rotation = p["rotation"]
-        else:
-            home = home_nodes[group]
-            rotation = _rotation_for(home, usable, rot_size)
-            family = families[(i - 1) % per]
-        # 同组的兄弟线错开后备顺序，避免三条线同时跳去同一个节点。
-        off = (i - 1) % per
-        head, tail = rotation[0], rotation[1:]
-        if tail:
-            off %= len(tail)
-            tail = tail[off:] + tail[:off]
-        state["lines"][line_tag(i)] = {
-            "unit": unit_name(i),
-            "port": wg["base_port"] + i - 1,
-            "node": home["tag"],
-            "family": family,
-            "home": home["tag"],
-            "rotation": [head] + tail,
-            # 写成当前时刻而不是 0：daemon 的同块轮回守护用它当「刚动过，先别
-            # 判死」的闸门，0 会让刚 apply 出来的线立刻进入判死计数。
-            "rebind_ts": int(time.time()),
-        }
+    # Registration and planning above may be slow; serialize only the topology
+    # publication so rebind is not blocked by Cloudflare registration backoff.
+    with _state_lock() if not dry_run else nullcontext():
+        state = {"lines": {}, "updated": int(time.time())}
+        for i in range(1, total + 1):
+            group = (i - 1) // per
+            if plan:
+                p = plan[i - 1]
+                home = by_tag[p["node"]]
+                family = p["family"]
+                rotation = p["rotation"]
+            else:
+                home = home_nodes[group]
+                rotation = _rotation_for(home, usable, rot_size)
+                family = families[(i - 1) % per]
+            # 同组的兄弟线错开后备顺序，避免三条线同时跳去同一个节点。
+            off = (i - 1) % per
+            head, tail = rotation[0], rotation[1:]
+            if tail:
+                off %= len(tail)
+                tail = tail[off:] + tail[:off]
+            state["lines"][line_tag(i)] = {
+                "unit": unit_name(i),
+                "port": wg["base_port"] + i - 1,
+                "node": home["tag"],
+                "family": family,
+                "home": home["tag"],
+                "rotation": [head] + tail,
+                # 写成当前时刻而不是 0：daemon 的同块轮回守护用它当「刚动过，先别
+                # 判死」的闸门，0 会让刚 apply 出来的线立刻进入判死计数。
+                "rebind_ts": int(time.time()),
+            }
+            if dry_run:
+                print(f"[dry-run] {line_tag(i)} -> {home['tag']} ({family}, "
+                      f"port {wg['base_port'] + i - 1})")
+                continue
+            write_line(i, home, family=family)
         if dry_run:
-            print(f"[dry-run] {line_tag(i)} -> {home['tag']} ({family}, "
-                  f"port {wg['base_port'] + i - 1})")
-            continue
-        write_line(i, home, family=family)
-    if dry_run:
+            return state
+
+        # 未启用的线不能进主配置：warp-outbound.json 是线上 sing-box 的唯一出站
+        # 数据源，下一轮订阅刷新就会把这些还没跑起来的端口挂进路由。
+        if publish:
+            refresh_main_outbounds()
+        write_json(str(state_path()), state, mode=0o600, indent=2)
         return state
-
-    # 未启用的线不能进主配置：warp-outbound.json 是线上 sing-box 的唯一出站
-    # 数据源，下一轮订阅刷新就会把这些还没跑起来的端口挂进路由。
-    if publish:
-        refresh_main_outbounds()
-    write_json(str(state_path()), state, mode=0o600, indent=2)
-    return state
-
-
-def apply(count: int | None = None, nodes: list[str] | None = None,
-          start: int = 0, probe: bool = False, dry_run: bool = False,
-          publish: bool = True, delays: dict | None = None) -> dict:
-    """Serialize topology publication against per-line rebind operations.
-
-    Dry-run deliberately bypasses the lock because creating the lock file would
-    itself violate the no-side-effects contract.
-    """
-    args = (count, nodes, start, probe, dry_run, publish, delays)
-    if dry_run:
-        return _apply_unlocked(*args)
-    with _state_lock():
-        return _apply_unlocked(*args)
 
 
 def rebind(i: int, probe: bool = False) -> str | None:
