@@ -46,4 +46,4 @@ jobs:
       - name: Run isolated WARP and ASIP regression groups
         run: |
           python tests/run_groups.py --group warp
-          ASIP_TEST_WRITE_GUARD=block python -m pytest -q test_asip_warp_batch.py
+          ASIP_TEST_WRITE_GUARD=block python -m pytest -q -p no:cacheprovider test_asip_warp_batch.py
