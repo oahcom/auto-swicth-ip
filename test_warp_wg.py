@@ -1610,7 +1610,7 @@ def test_daemon_wg_rehome_initializes_state_for_new_backfill_line(
         lambda index, node, family=None: writes.append((index, node["tag"], family)),
     )
 
-    assert daemon._rehome_one("WARP-WG-BACKFILL-2", "target") == "ok"
+    assert daemon._rehome_one("WARP-WG-2", "target") == "ok"
 
     st = json.loads(state.read_text())
     line = st["lines"]["WARP-WG-BACKFILL-2"]
