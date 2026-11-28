@@ -930,6 +930,10 @@ _warp_mask_units() {
         echo "✗ $u 的 .asip-bak 是符号链接，拒绝批量操作" >&2
         return 1
       fi
+      if [ -e "$f.asip-bak" ] && [ ! -f "$f.asip-bak" ]; then
+        echo "✗ $u 的 .asip-bak 不是普通文件，拒绝批量操作" >&2
+        return 1
+      fi
       if [ -e "$f.asip-bak" ] && ! _as_root cmp -s "$f" "$f.asip-bak"; then
         echo "✗ $u 存在与单元文件不一致的 .asip-bak，拒绝覆盖" >&2
         return 1
@@ -988,6 +992,10 @@ _warp_restore_units() {
     elif [ -f "$f" ]; then
       if [ -L "$f.asip-bak" ]; then
         echo "✗ $u 的 .asip-bak 是符号链接，拒绝恢复" >&2
+        return 1
+      fi
+      if [ -e "$f.asip-bak" ] && [ ! -f "$f.asip-bak" ]; then
+        echo "✗ $u 的 .asip-bak 不是普通文件，拒绝恢复" >&2
         return 1
       fi
       if [ -e "$f.asip-bak" ] && ! _as_root cmp -s "$f" "$f.asip-bak"; then
