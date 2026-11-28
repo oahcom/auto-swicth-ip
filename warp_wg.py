@@ -180,36 +180,49 @@ def _regular_file_exists(path: Path, label: str) -> bool:
 
 
 def _line_directory_exists(path: Path, create: bool = False) -> bool:
-    """Check every in-project directory component without following symlinks."""
+    """Walk in-project directories with dirfd/O_NOFOLLOW to avoid path-swap races."""
     try:
         relative = path.relative_to(PROJECT)
     except ValueError as exc:
         raise RuntimeError(f"线路目录不在项目目录内: {path}") from exc
-    try:
-        root_info = PROJECT.lstat()
-    except FileNotFoundError as exc:
-        raise RuntimeError(f"项目目录不存在: {PROJECT}") from exc
-    if not stat.S_ISDIR(root_info.st_mode):
-        raise RuntimeError(f"拒绝使用非普通项目目录: {PROJECT}")
 
-    current = PROJECT
-    for part in relative.parts:
-        current = current / part
-        try:
-            info = current.lstat()
-        except FileNotFoundError:
-            if not create:
-                return False
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        root_fd = os.open(PROJECT, flags)
+    except OSError as exc:
+        raise RuntimeError(f"拒绝使用非普通项目目录: {PROJECT}: {exc}") from exc
+
+    fds = [root_fd]
+    try:
+        for part in relative.parts:
+            parent_fd = fds[-1]
             try:
-                current.mkdir(mode=0o700)
-            except FileExistsError:
+                child_fd = os.open(part, flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                if not create:
+                    return False
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    # Another creator won; reopen with O_NOFOLLOW and validate.
+                    pass
+                child_fd = os.open(part, flags, dir_fd=parent_fd)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"拒绝使用包含 symlink/非目录的线路路径: {path}/{part}: {exc}"
+                ) from exc
+            if create:
+                # Tighten .warp, wglines and lineN so other users cannot replace
+                # a checked child entry between validation and later file access.
+                os.fchmod(child_fd, 0o700)
+            fds.append(child_fd)
+        return True
+    finally:
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
                 pass
-            info = current.lstat()
-        if not stat.S_ISDIR(info.st_mode):
-            raise RuntimeError(f"拒绝使用包含 symlink/非目录的线路路径: {current}")
-    if create:
-        os.chmod(path, 0o700)
-    return True
 
 
 def register_line(
