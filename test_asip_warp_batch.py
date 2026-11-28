@@ -312,22 +312,29 @@ def test_cmd_warp_lifecycle_lock_serializes_processes(tmp_path):
 worker='
 set -- -h
 source "$ASIP_SCRIPT" >/dev/null
+: > "$ASIP_DIR/attempt-$CASE_ID"
+other=one
+[ "$CASE_ID" = one ] && other=two
+while [ ! -e "$ASIP_DIR/attempt-$other" ]; do sleep 0.01; done
 _cmd_warp_unlocked() {
-  printf "start:%s\n" "$CASE_ID" >> "$ASIP_DIR/order.log"
-  sleep 0.15
-  printf "end:%s\n" "$CASE_ID" >> "$ASIP_DIR/order.log"
+  : > "$ASIP_DIR/active-$CASE_ID"
+  other=one
+  [ "$CASE_ID" = one ] && other=two
+  for i in $(seq 1 100); do
+    [ -e "$ASIP_DIR/active-$other" ] && {
+      echo overlap >> "$ASIP_DIR/overlap.log"
+      break
+    }
+    sleep 0.01
+  done
+  rm -f "$ASIP_DIR/active-$CASE_ID"
 }
 cmd_warp stop
 '
 CASE_ID=one bash -c "$worker" &
 CASE_ID=two bash -c "$worker" &
-wait
-mapfile -t lines < "$ASIP_DIR/order.log"
-[ "${#lines[@]}" -eq 4 ] || exit 120
-case "${lines[0]}:${lines[1]}:${lines[2]}:${lines[3]}" in
-  start:one:end:one:start:two:end:two|start:two:end:two:start:one:end:one) exit 0 ;;
-  *) exit 121 ;;
-esac
+wait || exit 122
+[ ! -e "$ASIP_DIR/overlap.log" ] || exit 121
 """)
     assert result.returncode == 0, result.stderr
 
