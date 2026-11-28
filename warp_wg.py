@@ -888,6 +888,31 @@ def _read_state() -> dict:
         return {"lines": {}}
 
 
+def _state_generation() -> bytes | None:
+    """Read the state generation through a nofollow fd while caller holds _state_lock."""
+    path = state_path()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(f"拒绝读取不安全的 WG state 文件: {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError(f"拒绝读取非普通文件或多硬链接 WG state: {path}")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def line_nodes() -> dict[str, str]:
     """`{线路 tag: 该线当前落地节点}`，取自已落盘的线路台账。
 
@@ -934,6 +959,12 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
     两条路径共用后面的注册、写配置、发布步骤 —— 分叉只在这里，因为「选哪个
     节点」是唯一真正不同的地方；把写盘也复制一份，两边就会各自漂移。
     """
+    # Capture the state generation before planning/registration. Rebind/rotate may
+    # proceed during Cloudflare backoff, but a stale apply must not overwrite them.
+    baseline_state = None
+    if not dry_run:
+        with _state_lock():
+            baseline_state = _state_generation()
     wg = _wg()
     families = list(wg.get("families") or ["v6"])
     per = len(families)
@@ -1110,6 +1141,10 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
         snapshots: dict[Path, Path | None] = {}
         committed = False
         try:
+            if not dry_run and _state_generation() != baseline_state:
+                raise RuntimeError(
+                    "WG state changed during apply planning/registration; "
+                    "refusing to publish a stale topology. Re-run apply.")
             if not dry_run:
                 snapshots = _snapshot_files(paths)
             state = {"lines": {}, "updated": int(time.time())}
