@@ -190,10 +190,13 @@ def register_line(
     if acc.exists() and not force:
         # 上次可能已完成 Cloudflare 注册、但 profile 生成中断；复用账号文件，
         # 不要重复烧注册额度，也不要把它当成未注册设备。
+        os.chmod(acc, 0o600)
         if on_registered:
             on_registered(i)
     else:
         _register_with_backoff(wgcf, acc, line_tag(i))
+        if acc.exists():
+            os.chmod(acc, 0o600)
         if on_registered:
             on_registered(i)
     _run([wgcf, "generate", "--config", str(acc), "-p", str(prof)])
@@ -905,8 +908,17 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
                 # A failed/interrupted wgcf command may still have left an account
                 # file or completed the remote side effect before returning.
                 interrupted = isinstance(e, KeyboardInterrupt)
-                if (line_dir(i) / "account.toml").is_file() or interrupted:
+                account_file = line_dir(i) / "account.toml"
+                if account_file.is_file() or interrupted:
                     _record_registered(i)
+                if account_file.is_file():
+                    try:
+                        os.chmod(account_file, 0o600)
+                    except OSError as chmod_error:
+                        print(
+                            f"✗ 无法将 {account_file} 权限收紧到 0600: {chmod_error}",
+                            file=sys.stderr,
+                        )
                 # Only discard a directory when no account may have been registered.
                 # Once account.toml exists (or execution was interrupted), preserve it.
                 if i not in registered_now:
