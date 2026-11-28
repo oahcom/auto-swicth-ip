@@ -630,3 +630,33 @@ def test_apply_reports_registration_attempt_when_wgcf_fails_without_account_file
     assert "可能已注册" in captured.err
     assert warp_wg.line_dir(1).is_dir()
     assert not (warp_wg.line_dir(1) / "account.toml").exists()
+
+
+def test_register_line_protects_credentials_before_generate(tmp_path, monkeypatch):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    wg = dict(warp_wg._wg())
+    wg["wgcf_bin"] = "/bin/true"
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    events = []
+
+    def fake_register(wgcf, account, tag):
+        assert account.parent.stat().st_mode & 0o777 == 0o700
+        account.write_text("secret")
+        account.chmod(0o644)  # Simulate wgcf's default creation mode.
+        events.append("register")
+
+    def fake_run(argv):
+        account = warp_wg.line_dir(1) / "account.toml"
+        assert account.stat().st_mode & 0o777 == 0o600
+        assert warp_wg.line_dir(1).stat().st_mode & 0o777 == 0o700
+        events.append("generate")
+        (warp_wg.line_dir(1) / "profile.conf").write_text(PROFILE)
+        return ""
+
+    monkeypatch.setattr(warp_wg, "_register_with_backoff", fake_register)
+    monkeypatch.setattr(warp_wg, "_run", fake_run)
+
+    warp_wg.register_line(1, on_registration_started=lambda i: events.append("callback"))
+
+    assert events == ["callback", "register", "generate"]
+    assert (warp_wg.line_dir(1) / "account.toml").stat().st_mode & 0o777 == 0o600
