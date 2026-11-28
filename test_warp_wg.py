@@ -1244,6 +1244,7 @@ def test_read_state_rejects_unsafe_state_file_without_blocking(
     state.parent.mkdir()
     external = tmp_path / "external-state.json"
     external.write_text(json.dumps({"lines": {"WARP-WG-1": {"node": "external"}}}))
+    external_mode = external.stat().st_mode & 0o777
     if kind == "symlink":
         state.symlink_to(external)
     elif kind == "hardlink":
@@ -1252,11 +1253,34 @@ def test_read_state_rejects_unsafe_state_file_without_blocking(
         os.mkfifo(state)
     monkeypatch.setattr(warp_wg, "state_path", lambda: state)
 
-    with pytest.raises(RuntimeError, match="WG state"):
-        warp_wg._read_state()
+    if kind == "fifo":
+        if "fork" not in multiprocessing.get_all_start_methods():
+            pytest.skip("requires POSIX fork semantics")
+        ctx = multiprocessing.get_context("fork")
+        results = ctx.Queue()
 
-    if kind != "fifo":
-        assert json.loads(external.read_text())["lines"]["WARP-WG-1"]["node"] == "external"
-        assert external.stat().st_mode & 0o777 == 0o644
-    else:
+        def worker():
+            try:
+                warp_wg._read_state()
+            except RuntimeError as exc:
+                results.put(("rejected", str(exc)))
+                return
+            results.put(("accepted", ""))
+
+        process = ctx.Process(target=worker)
+        process.start()
+        process.join(3)
+        if process.is_alive():
+            process.terminate()
+            process.join(2)
+            pytest.fail("_read_state blocked while opening a FIFO state file")
+        assert process.exitcode == 0
+        result, message = results.get(timeout=2)
+        assert result == "rejected"
+        assert "WG state" in message
         assert state.is_fifo()
+    else:
+        with pytest.raises(RuntimeError, match="WG state"):
+            warp_wg._read_state()
+        assert json.loads(external.read_text())["lines"]["WARP-WG-1"]["node"] == "external"
+        assert external.stat().st_mode & 0o777 == external_mode
