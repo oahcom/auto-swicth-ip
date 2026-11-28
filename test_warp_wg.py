@@ -1478,5 +1478,9 @@ def test_apply_state_snapshot_does_not_create_hardlink(
         assert backup.stat().st_ino != original_inode
         assert backup.stat().st_mode & 0o777 == state_mode
         assert json.loads(backup.read_text())["lines"]["WARP-WG-1"]["node"] == "before"
+        warp_wg._restore_file_snapshots(snapshots)
+        assert state.stat().st_mode & 0o777 == state_mode
+        assert state.stat().st_nlink == 1
+        assert warp_wg._read_state()["lines"]["WARP-WG-1"]["node"] == "before"
     finally:
         warp_wg._discard_file_snapshots(snapshots)
