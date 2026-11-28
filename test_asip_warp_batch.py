@@ -382,3 +382,17 @@ done
 grep -qx start "$ASIP_DIR/sctl.log" || exit 143
 """)
     assert result.returncode == 0, result.stderr
+
+
+def test_warp_unit_preflight_rejects_non_regular_backup_without_reading_it(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+f="$ASIP_UNIT_DIR/warp-wg-1.service"
+mkfifo "$f.asip-bak"
+_warp_mask_units --check && exit 150
+_warp_restore_units && exit 151
+[ -p "$f.asip-bak" ] || exit 152
+grep -qx "original:warp-wg-1.service" "$f" || exit 153
+[ -f "$ASIP_UNIT_DIR/warp-wg-2.service" ] || exit 154
+[ ! -e "$ASIP_UNIT_DIR/warp-wg-2.service.asip-bak" ] || exit 155
+""")
+    assert result.returncode == 0, result.stderr
