@@ -679,7 +679,7 @@ def _rotation_for(home: dict, pool: list[dict], size: int) -> list[str]:
     return [home["tag"]] + tail[: max(0, size - 1)]
 
 
-def apply(count: int | None = None, nodes: list[str] | None = None,
+def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
           start: int = 0, probe: bool = False, dry_run: bool = False,
           publish: bool = True, delays: dict | None = None) -> dict:
     """按「落地节点 × 渠道模式」生成全部线路。
@@ -847,6 +847,21 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
         refresh_main_outbounds()
     write_json(str(state_path()), state, mode=0o600, indent=2)
     return state
+
+
+def apply(count: int | None = None, nodes: list[str] | None = None,
+          start: int = 0, probe: bool = False, dry_run: bool = False,
+          publish: bool = True, delays: dict | None = None) -> dict:
+    """Serialize topology publication against per-line rebind operations.
+
+    Dry-run deliberately bypasses the lock because creating the lock file would
+    itself violate the no-side-effects contract.
+    """
+    args = (count, nodes, start, probe, dry_run, publish, delays)
+    if dry_run:
+        return _apply_unlocked(*args)
+    with _state_lock():
+        return _apply_unlocked(*args)
 
 
 def rebind(i: int, probe: bool = False) -> str | None:
