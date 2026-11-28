@@ -883,12 +883,16 @@ _warp_mask_units() {
   for u in $UNITS; do
     f="$ASIP_UNIT_DIR/$u"
     if [ -L "$f" ]; then
-      [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] || {
+      [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] && [ ! -L "$f.asip-bak" ] || {
         echo "✗ $u 已是未知屏蔽状态（缺少有效 .asip-bak），拒绝批量操作" >&2
         return 1
       }
     elif [ -f "$f" ]; then
-      if [ -e "$f.asip-bak" ] && ! cmp -s "$f" "$f.asip-bak"; then
+      if [ -L "$f.asip-bak" ]; then
+        echo "✗ $u 的 .asip-bak 是符号链接，拒绝批量操作" >&2
+        return 1
+      fi
+      if [ -e "$f.asip-bak" ] && ! _as_root cmp -s "$f" "$f.asip-bak"; then
         echo "✗ $u 存在与单元文件不一致的 .asip-bak，拒绝覆盖" >&2
         return 1
       fi
@@ -938,7 +942,11 @@ _warp_restore_units() {
         return 1
       }
     elif [ -f "$f" ]; then
-      if [ -e "$f.asip-bak" ] && ! cmp -s "$f" "$f.asip-bak"; then
+      if [ -L "$f.asip-bak" ]; then
+        echo "✗ $u 的 .asip-bak 是符号链接，拒绝恢复" >&2
+        return 1
+      fi
+      if [ -e "$f.asip-bak" ] && ! _as_root cmp -s "$f" "$f.asip-bak"; then
         echo "✗ $u 的 .asip-bak 与当前单元不一致，拒绝恢复" >&2
         return 1
       fi
