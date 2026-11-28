@@ -761,3 +761,32 @@ def test_apply_rejects_symlinked_line_directory_components(
     assert (outside / "account.toml").read_text() == "external account"
     assert (outside / "profile.conf").stat().st_mode & 0o777 == 0o644
     assert (outside / "account.toml").stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize("racer", ["directory", "symlink"])
+def test_line_directory_open_revalidates_file_exists_race(
+    tmp_path, monkeypatch, racer
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_mkdir = warp_wg.os.mkdir
+
+    def racing_mkdir(name, mode=0o777, *, dir_fd=None):
+        if name == "wglines":
+            if racer == "directory":
+                real_mkdir(name, mode=mode, dir_fd=dir_fd)
+            else:
+                os.symlink(outside, name, dir_fd=dir_fd)
+            raise FileExistsError(name)
+        return real_mkdir(name, mode=mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(warp_wg.os, "mkdir", racing_mkdir)
+    path = warp_wg.line_dir(1)
+    if racer == "directory":
+        assert warp_wg._line_directory_exists(path, create=True)
+        assert path.is_dir() and not path.is_symlink()
+    else:
+        with pytest.raises(RuntimeError, match="symlink/非目录"):
+            warp_wg._line_directory_exists(path, create=True)
+        assert (tmp_path / ".warp" / "wglines").is_symlink()
