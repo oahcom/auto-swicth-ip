@@ -243,6 +243,66 @@ def test_path_helpers_return_paths():
     assert warp_wg.line_dir(3).name == "line3"
 
 
+@pytest.mark.parametrize("failure", ["write_line", "publish", "state"])
+def test_apply_rolls_back_all_published_files_on_failure(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 2})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    pool = [_node("a", "a.example.com"), _node("b", "b.example.com")]
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: pool)
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+
+    original_write_json = warp_wg.write_json
+    main_outbounds = tmp_path / ".warp" / "warp-outbound.json"
+    state_file = warp_wg.state_path()
+    for i in (1, 2):
+        d = warp_wg.line_dir(i)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "profile.conf").write_text(PROFILE)
+        original_write_json(str(d / "singbox.json"), {"old_line": i},
+                            mode=0o600, indent=2)
+    original_write_json(str(main_outbounds), {"generation": "old"},
+                        mode=0o600, indent=2)
+    original_write_json(str(state_file), {"generation": "old"},
+                        mode=0o600, indent=2)
+
+    original_write_line = warp_wg.write_line
+
+    def write_line_then_maybe_fail(i, node, **kwargs):
+        result = original_write_line(i, node, **kwargs)
+        if failure == "write_line" and i == 2:
+            raise RuntimeError("injected write_line failure")
+        return result
+
+    def refresh_then_maybe_fail():
+        original_write_json(str(main_outbounds), {"generation": "new"},
+                            mode=0o600, indent=2)
+        if failure == "publish":
+            raise RuntimeError("injected publish failure")
+
+    def write_json_then_maybe_fail(path, *args, **kwargs):
+        if failure == "state" and Path(path) == state_file:
+            raise RuntimeError("injected state write failure")
+        return original_write_json(path, *args, **kwargs)
+
+    monkeypatch.setattr(warp_wg, "write_line", write_line_then_maybe_fail)
+    monkeypatch.setattr(warp_wg, "refresh_main_outbounds", refresh_then_maybe_fail)
+    monkeypatch.setattr(warp_wg, "write_json", write_json_then_maybe_fail)
+
+    with pytest.raises(RuntimeError, match="injected"):
+        warp_wg.apply(count=2)
+
+    for i in (1, 2):
+        saved = json.loads((warp_wg.line_dir(i) / "singbox.json").read_text())
+        assert saved == {"old_line": i}
+    assert json.loads(main_outbounds.read_text()) == {"generation": "old"}
+    assert json.loads(state_file.read_text()) == {"generation": "old"}
+    assert not list(tmp_path.rglob(".*.rollback-*"))
+
+
 def test_apply_writes_line_configs_and_state(tmp_path, monkeypatch):
     """端到端：注册 → 选节点 → 写每线配置 → 刷新主出站 → 写状态。"""
     sb = cfg_mod.CFG["singbox"]["binary"]
