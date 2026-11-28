@@ -33,7 +33,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from typing import Callable
 from pathlib import Path
 
 from asip.atomic_io import write_json
@@ -167,11 +168,16 @@ def _restore_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
 
 # ---------------------------------------------------------------- WARP 注册
 
-def register_line(i: int, force: bool = False) -> None:
+def register_line(
+    i: int, force: bool = False,
+    on_registered: Callable[[int], None] | None = None,
+) -> None:
     """注册一条线的 WARP 设备并生成 WireGuard profile。
 
     每个账号是独立的 Cloudflare 设备，凭据落 `line{i}/`（mode 600，gitignored）。
     已存在则跳过：重复注册会换掉正在使用的密钥，让在跑的隧道直接掉线。
+    on_registered 在确认已有/新建 account.toml 后、生成 profile 前调用，
+    让 apply 能追踪 Cloudflare 侧可能已经存在的设备。
     """
     d = line_dir(i)
     d.mkdir(parents=True, exist_ok=True)
@@ -181,7 +187,15 @@ def register_line(i: int, force: bool = False) -> None:
     wgcf = _wg()["wgcf_bin"]
     if not os.access(wgcf, os.X_OK):
         raise SystemExit(f"缺少 wgcf 可执行文件: {wgcf}（见 docs/warp-wg-over-proxy.md）")
-    _register_with_backoff(wgcf, acc, line_tag(i))
+    if acc.exists() and not force:
+        # 上次可能已完成 Cloudflare 注册、但 profile 生成中断；复用账号文件，
+        # 不要重复烧注册额度，也不要把它当成未注册设备。
+        if on_registered:
+            on_registered(i)
+    else:
+        _register_with_backoff(wgcf, acc, line_tag(i))
+        if on_registered:
+            on_registered(i)
     _run([wgcf, "generate", "--config", str(acc), "-p", str(prof)])
     for p in (acc, prof):
         os.chmod(p, 0o600)
@@ -865,6 +879,20 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
     # 先完成所有候选与数量校验，再注册设备。渠道不足时必须在任何 Cloudflare
     # 设备注册/凭据落盘之前失败，避免留下本次 apply 不会使用的孤儿 lineN。
     registered_now: list[int] = []
+
+    def _record_registered(line_no: int) -> None:
+        if line_no not in registered_now:
+            registered_now.append(line_no)
+
+    def _warn_registered_devices() -> None:
+        if registered_now:
+            tags = ", ".join(line_tag(n) for n in registered_now)
+            print(
+                "⚠ 以下 Cloudflare 设备可能已注册，但本次 apply 未完成；"
+                f"账号/profile 文件已保留，不会自动删除外部设备: {tags}",
+                file=sys.stderr,
+            )
+
     for i in range(1, total + 1):
         if not (line_dir(i) / "profile.conf").exists():
             if dry_run:
@@ -872,20 +900,28 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
                 continue
             print(f"注册 {line_tag(i)} …", file=sys.stderr)
             try:
-                register_line(i)
-                registered_now.append(i)
-            except (RuntimeError, SystemExit) as e:
-                shutil.rmtree(line_dir(i), ignore_errors=True)
+                register_line(i, on_registered=_record_registered)
+            except (Exception, SystemExit) as e:
+                # Only discard a directory when no account may have been registered.
+                # Once account.toml exists, preserve it for recovery and operator inspection.
+                if i not in registered_now:
+                    shutil.rmtree(line_dir(i), ignore_errors=True)
+                _warn_registered_devices()
                 done = sum(1 for j in range(1, total + 1)
                            if (line_dir(j) / "profile.conf").exists())
                 raise SystemExit(
-                    f"✗ {line_tag(i)} 注册失败: {e}\n"
+                    f"✗ {line_tag(i)} 注册/profile 生成失败: {e}\n"
                     f"  已就绪 {done} 条线，可先按 --count {done} 生成配置；"
-                    f" 新设备的注册窗口过去后再补齐。") from e
+                    f" 请核对保留的 account.toml 后再重试。") from e
 
     # Registration and planning above may be slow; serialize only the topology
     # publication so rebind is not blocked by Cloudflare registration backoff.
-    with (_state_lock() if not dry_run else nullcontext()):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_state_lock() if not dry_run else nullcontext())
+        except BaseException:
+            _warn_registered_devices()
+            raise
         paths = [line_dir(i) / "singbox.json" for i in range(1, total + 1)]
         if publish and not dry_run:
             paths.append(PROJECT / ".warp" / "warp-outbound.json")
@@ -940,13 +976,7 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             committed = True
             return state
         except BaseException as exc:
-            if registered_now:
-                tags = ", ".join(line_tag(i) for i in registered_now)
-                print(
-                    "⚠ 本次 apply 已成功注册但未完成拓扑发布的 Cloudflare 设备仍保留；"
-                    f"未尝试删除外部设备或凭据，请核对后重试: {tags}",
-                    file=sys.stderr,
-                )
+            _warn_registered_devices()
             if snapshots:
                 try:
                     _restore_file_snapshots(snapshots)
