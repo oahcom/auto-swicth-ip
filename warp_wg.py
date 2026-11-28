@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import socket
 import struct
 import subprocess
@@ -83,6 +84,63 @@ def _state_lock():
             yield
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _snapshot_files(paths: list[Path]) -> dict[Path, Path | None]:
+    """Hard-link the old inode of each file before an apply publication."""
+    snapshots: dict[Path, Path | None] = {}
+    try:
+        for raw in paths:
+            path = Path(raw)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                snapshots[path] = None
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError(f"拒绝对非普通文件建立 apply 回滚快照: {path}")
+            fd, backup_name = tempfile.mkstemp(
+                prefix=f".{path.name}.rollback-", dir=str(path.parent))
+            os.close(fd)
+            os.unlink(backup_name)
+            backup = Path(backup_name)
+            os.link(path, backup, follow_symlinks=False)
+            snapshots[path] = backup
+        return snapshots
+    except BaseException:
+        _discard_file_snapshots(snapshots)
+        raise
+
+
+def _discard_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
+    for backup in snapshots.values():
+        if backup is None:
+            continue
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"⚠ 清理 apply 回滚快照失败 {backup}: {exc}", file=sys.stderr)
+
+
+def _restore_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
+    errors = []
+    for path, backup in reversed(list(snapshots.items())):
+        try:
+            if backup is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.replace(backup, path)
+            if path.parent.is_dir():
+                fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+    if errors:
+        raise RuntimeError("apply 回滚不完整；保留未恢复的快照以便人工恢复: "
+                           + "; ".join(errors))
 
 
 
@@ -807,49 +865,70 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
     # Registration and planning above may be slow; serialize only the topology
     # publication so rebind is not blocked by Cloudflare registration backoff.
     with (_state_lock() if not dry_run else nullcontext()):
-        state = {"lines": {}, "updated": int(time.time())}
-        for i in range(1, total + 1):
-            group = (i - 1) // per
-            if plan:
-                p = plan[i - 1]
-                home = by_tag[p["node"]]
-                family = p["family"]
-                rotation = p["rotation"]
-            else:
-                home = home_nodes[group]
-                rotation = _rotation_for(home, usable, rot_size)
-                family = families[(i - 1) % per]
-            # 同组的兄弟线错开后备顺序，避免三条线同时跳去同一个节点。
-            off = (i - 1) % per
-            head, tail = rotation[0], rotation[1:]
-            if tail:
-                off %= len(tail)
-                tail = tail[off:] + tail[:off]
-            state["lines"][line_tag(i)] = {
-                "unit": unit_name(i),
-                "port": wg["base_port"] + i - 1,
-                "node": home["tag"],
-                "family": family,
-                "home": home["tag"],
-                "rotation": [head] + tail,
-                # 写成当前时刻而不是 0：daemon 的同块轮回守护用它当「刚动过，先别
-                # 判死」的闸门，0 会让刚 apply 出来的线立刻进入判死计数。
-                "rebind_ts": int(time.time()),
-            }
+        paths = [line_dir(i) / "singbox.json" for i in range(1, total + 1)]
+        if publish and not dry_run:
+            paths.append(PROJECT / ".warp" / "warp-outbound.json")
+        paths.append(state_path())
+        snapshots = {} if dry_run else _snapshot_files(paths)
+        committed = False
+        try:
+            state = {"lines": {}, "updated": int(time.time())}
+            for i in range(1, total + 1):
+                group = (i - 1) // per
+                if plan:
+                    p = plan[i - 1]
+                    home = by_tag[p["node"]]
+                    family = p["family"]
+                    rotation = p["rotation"]
+                else:
+                    home = home_nodes[group]
+                    rotation = _rotation_for(home, usable, rot_size)
+                    family = families[(i - 1) % per]
+                # 同组的兄弟线错开后备顺序，避免三条线同时跳去同一个节点。
+                off = (i - 1) % per
+                head, tail = rotation[0], rotation[1:]
+                if tail:
+                    off %= len(tail)
+                    tail = tail[off:] + tail[:off]
+                state["lines"][line_tag(i)] = {
+                    "unit": unit_name(i),
+                    "port": wg["base_port"] + i - 1,
+                    "node": home["tag"],
+                    "family": family,
+                    "home": home["tag"],
+                    "rotation": [head] + tail,
+                    # 写成当前时刻而不是 0：daemon 的同块轮回守护用它当「刚动过，先别
+                    # 判死」的闸门，0 会让刚 apply 出来的线立刻进入判死计数。
+                    "rebind_ts": int(time.time()),
+                }
+                if dry_run:
+                    print(f"[dry-run] {line_tag(i)} -> {home['tag']} ({family}, "
+                          f"port {wg['base_port'] + i - 1})")
+                    continue
+                write_line(i, home, family=family)
             if dry_run:
-                print(f"[dry-run] {line_tag(i)} -> {home['tag']} ({family}, "
-                      f"port {wg['base_port'] + i - 1})")
-                continue
-            write_line(i, home, family=family)
-        if dry_run:
-            return state
+                return state
 
-        # 未启用的线不能进主配置：warp-outbound.json 是线上 sing-box 的唯一出站
-        # 数据源，下一轮订阅刷新就会把这些还没跑起来的端口挂进路由。
-        if publish:
-            refresh_main_outbounds()
-        write_json(str(state_path()), state, mode=0o600, indent=2)
-        return state
+            # 未启用的线不能进主配置：warp-outbound.json 是线上 sing-box 的唯一出站
+            # 数据源，下一轮订阅刷新就会把这些还没跑起来的端口挂进路由。
+            if publish:
+                refresh_main_outbounds()
+            write_json(str(state_path()), state, mode=0o600, indent=2)
+            return state
+        except BaseException as exc:
+            if snapshots:
+                try:
+                    _restore_file_snapshots(snapshots)
+                except Exception as rollback_error:
+                    raise RuntimeError(
+                        f"apply 失败且回滚不完整: {rollback_error}") from exc
+            raise
+        else:
+            committed = not dry_run
+            return state
+        finally:
+            if committed:
+                _discard_file_snapshots(snapshots)
 
 
 def rebind(i: int, probe: bool = False) -> str | None:
