@@ -12,6 +12,19 @@ import pytest
 SCRIPT = Path(__file__).resolve().parent / "deploy" / "asip-cli.sh"
 
 
+def _locale_available(name: str) -> bool:
+    if not shutil.which("locale"):
+        return False
+    try:
+        result = subprocess.run(
+            ["locale", "-a"], capture_output=True, text=True, timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    normalize = lambda value: value.lower().replace("_", "").replace("-", "")
+    wanted = normalize(name)
+    return any(normalize(line.strip()) == wanted for line in result.stdout.splitlines())
+
+
 def _run_batch_case(tmp_path: Path, body: str) -> subprocess.CompletedProcess:
     if not shutil.which("bash"):
         pytest.skip("bash is required")
@@ -470,6 +483,10 @@ cmd_warp stop && exit 190
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skipif(
+    not _locale_available("sv_SE.UTF-8"),
+    reason="sv_SE.UTF-8 locale is not installed",
+)
 def test_cmd_warp_lock_file_type_check_is_locale_independent(tmp_path):
     result = _run_batch_case(tmp_path, r"""
 mkdir -p "$ASIP_DIR/.warp"
