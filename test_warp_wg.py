@@ -495,3 +495,38 @@ def test_apply_dry_run_does_not_create_state_lock_or_files(tmp_path, monkeypatch
 
     assert len(result["lines"]) == 2
     assert not (tmp_path / ".warp").exists()
+
+
+def test_apply_reports_registered_devices_after_publication_failure(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    pool = [_node("a", "a.example.com")]
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: pool)
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+
+    def fake_register(i, force=False):
+        d = warp_wg.line_dir(i)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "profile.conf").write_text(PROFILE)
+
+    monkeypatch.setattr(warp_wg, "register_line", fake_register)
+    monkeypatch.setattr(
+        warp_wg, "write_line",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected publish failure")),
+    )
+    monkeypatch.setattr(
+        warp_wg, "refresh_main_outbounds",
+        lambda: pytest.fail("publication should fail before main outbound refresh"),
+    )
+
+    with pytest.raises(RuntimeError, match="injected publish failure"):
+        warp_wg.apply(count=1)
+
+    captured = capsys.readouterr()
+    assert "WARP-WG-1" in captured.err
+    assert "设备仍保留" in captured.err
+    assert (warp_wg.line_dir(1) / "profile.conf").is_file()
+    assert not (warp_wg.line_dir(1) / "singbox.json").exists()
