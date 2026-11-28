@@ -903,6 +903,11 @@ def _state_generation() -> bytes | None:
     dir_fd = _open_project_directory(path.parent, create=False, secure=False)
     if dir_fd is None:
         return None
+    dir_info = os.fstat(dir_fd)
+    if dir_info.st_mode & 0o022:
+        os.close(dir_fd)
+        raise RuntimeError(
+            f"拒绝读取 group/other 可写的 WG state 目录: {path.parent}")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     fd = None
     try:
