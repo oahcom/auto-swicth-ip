@@ -917,6 +917,7 @@ _warp_mask_units() {
       return 1
     fi
     _as_root ln -s /dev/null "$tmp" || {
+      _as_root rm -f "$tmp"
       [ -L "$f" ] || _as_root rm -f "$f.asip-bak"
       echo "✗ 创建 $u 屏蔽链接失败" >&2
       return 1
@@ -1013,11 +1014,13 @@ cmd_warp() {
       echo "→ 解除屏蔽并启动 WARP 隧道"
       if ! _warp_restore_units; then
         echo "✗ 批量恢复失败，尝试重新屏蔽已恢复单元" >&2
+        _sctl stop $UNITS >/dev/null 2>&1 || echo "⚠ 部分单元可能仍在运行；出口保持 proxy" >&2
         _warp_mask_units && _sctl daemon-reload || echo "✗ start 回滚不完整；出口保持 proxy" >&2
         return 1
       fi
       if ! _sctl daemon-reload; then
         echo "✗ systemd daemon-reload 失败，尝试恢复到停止/屏蔽状态" >&2
+        _sctl stop $UNITS >/dev/null 2>&1 || echo "⚠ 部分单元可能仍在运行；出口保持 proxy" >&2
         _warp_mask_units && _sctl daemon-reload || echo "✗ start 回滚不完整；出口保持 proxy" >&2
         return 1
       fi
