@@ -1436,3 +1436,21 @@ def test_daemon_wg_rehome_holds_state_lock_for_config_and_state(
     assert write_seen["value"]
     assert lock_depth["value"] == 0
     assert json.loads(state.read_text())["lines"]["WARP-WG-1"]["node"] == "target"
+
+
+@pytest.mark.parametrize("directory_mode", ["0775", "0777"])
+def test_read_state_rejects_group_or_other_writable_warp_directory(
+    tmp_path, monkeypatch, directory_mode
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    state_dir = tmp_path / ".warp"
+    state_dir.mkdir()
+    state_dir.chmod(int(directory_mode, 8))
+    state = state_dir / "state.json"
+    state.write_text(json.dumps({"lines": {"WARP-WG-1": {"node": "safe"}}}))
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+
+    with pytest.raises(RuntimeError, match="group/other 可写"):
+        warp_wg._read_state()
+
+    assert state_dir.stat().st_mode & 0o777 == int(directory_mode, 8)
