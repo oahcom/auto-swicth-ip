@@ -955,3 +955,53 @@ def test_file_lock_closes_directory_fd_if_lock_fd_close_raises(tmp_path, monkeyp
         # The injected close deliberately leaves the lock fd open.
         if "lock_fd" in opened:
             real_close(opened["lock_fd"])
+
+
+def test_register_line_serializes_same_line_across_processes(tmp_path, monkeypatch):
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("requires POSIX fork semantics")
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    wg = dict(warp_wg._wg())
+    wg["wgcf_bin"] = "/bin/true"
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+
+    ctx = multiprocessing.get_context("fork")
+    register_calls = ctx.Value("i", 0)
+    start = ctx.Event()
+    results = ctx.Queue()
+
+    def fake_register(wgcf, account, tag):
+        with register_calls.get_lock():
+            register_calls.value += 1
+        time.sleep(0.1)
+        account.write_text("account")
+
+    def fake_run(argv):
+        Path(argv[-1]).write_text(PROFILE)
+        return ""
+
+    monkeypatch.setattr(warp_wg, "_register_with_backoff", fake_register)
+    monkeypatch.setattr(warp_wg, "_run", fake_run)
+
+    def worker():
+        try:
+            start.wait(5)
+            warp_wg.register_line(1)
+            results.put("ok")
+        except BaseException as exc:
+            results.put(("error", repr(exc)))
+            raise
+
+    workers = [ctx.Process(target=worker) for _ in range(2)]
+    for worker_process in workers:
+        worker_process.start()
+    start.set()
+    for worker_process in workers:
+        worker_process.join(10)
+        assert not worker_process.is_alive(), "register_line child timed out"
+        assert worker_process.exitcode == 0
+
+    assert [results.get(timeout=2) for _ in workers] == ["ok", "ok"]
+    assert register_calls.value == 1
+    assert (warp_wg.line_dir(1) / "account.toml").stat().st_mode & 0o777 == 0o600
+    assert (warp_wg.line_dir(1) / "profile.conf").stat().st_mode & 0o777 == 0o600
