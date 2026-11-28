@@ -309,6 +309,7 @@ grep -qx 'untrusted-target' "$external" || exit 114
 
 def test_cmd_warp_lifecycle_lock_is_held_across_operation(tmp_path):
     result = _run_batch_case(tmp_path, r"""
+command -v flock >/dev/null || exit 119
 worker='
 set -- -h
 source "$ASIP_SCRIPT" >/dev/null
