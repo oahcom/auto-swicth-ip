@@ -705,6 +705,7 @@ def test_apply_rejects_symlink_profile_instead_of_skipping_registration(
     line_dir.mkdir(parents=True)
     external = tmp_path / "external-profile"
     external.write_text("not a WG profile")
+    external.chmod(0o644)
     (line_dir / "profile.conf").symlink_to(external)
     monkeypatch.setattr(
         warp_wg, "register_line",
@@ -715,6 +716,7 @@ def test_apply_rejects_symlink_profile_instead_of_skipping_registration(
         warp_wg.apply(count=1)
 
     assert external.read_text() == "not a WG profile"
+    assert external.stat().st_mode & 0o777 == 0o644
 
 
 @pytest.mark.parametrize("symlink_component", ["wglines", "line1"])
