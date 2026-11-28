@@ -1,0 +1,120 @@
+"""Regression tests for asip-cli WARP unit batch rollback helpers."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+SCRIPT = Path(__file__).resolve().parent / "deploy" / "asip-cli.sh"
+
+
+def _run_batch_case(tmp_path: Path, body: str) -> subprocess.CompletedProcess:
+    if not shutil.which("bash"):
+        pytest.skip("bash is required")
+    unit_dir = tmp_path / "units"
+    unit_dir.mkdir()
+    units = ("warp-wg-1.service", "warp-wg-2.service")
+    for unit in units:
+        (unit_dir / unit).write_text(f"original:{unit}\n", encoding="utf-8")
+
+    env_file = tmp_path / "cli.env"
+    env_file.write_text(
+        "\n".join([
+            f"ASIP_LOG={tmp_path}/daemon.log",
+            f"ASIP_GATE_LOG={tmp_path}/gate.log",
+            f"ASIP_SECRET_FILE={tmp_path}/secret",
+            "ASIP_CLASH_API=http://127.0.0.1:1",
+            "ASIP_PY=python3",
+            f"ASIP_IP_USED_FILE={tmp_path}/ip-used.json",
+            f"ASIP_CYCLES_FILE={tmp_path}/cycles.json",
+            f"ASIP_LINE_STATE_FILE={tmp_path}/line-state.json",
+            "ASIP_SOCKS_HOST=127.0.0.1",
+            f"ASIP_UNIT_DIR={unit_dir}",
+            "ASIP_SYSTEMD_SCOPE=system",
+            f"ASIP_DIR={tmp_path}",
+            "ASIP_SERVICE=asip-test.service",
+            "ASIP_WARP_SELECTOR=opencode-out",
+            "ASIP_POOL_SELECTOR=proxy",
+            "ASIP_WARP_MEMBERS='WARP-WG-1 1110 warp-wg-1.service",
+            "WARP-WG-2 1111 warp-wg-2.service'",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    script = f"""
+set -- -h
+source "$ASIP_SCRIPT" >/dev/null
+_as_root() {{ "$@"; }}
+{body}
+"""
+    env = os.environ.copy()
+    env["ASIP_CLI_ENV"] = str(env_file)
+    env["ASIP_SCRIPT"] = str(SCRIPT)
+    return subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=10
+    )
+
+
+def test_warp_unit_batch_mask_restore_roundtrip(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_warp_mask_units || exit 10
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -L "$f" ] && [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] || exit 11
+done
+_warp_restore_units || exit 12
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "$f.asip-bak" ] || exit 13
+  grep -qx "original:$u" "$f" || exit 14
+done
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_warp_unit_mask_partial_failure_can_be_rolled_back(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+calls=0
+_as_root() {
+  if [ "$1" = mv ] && [ "$2" = -Tf ]; then
+    calls=$((calls + 1))
+    [ "$calls" -ne 2 ] || return 99
+  fi
+  "$@"
+}
+_warp_mask_units && exit 20
+_as_root() { "$@"; }
+_warp_restore_units || exit 21
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "$f.asip-bak" ] || exit 22
+  grep -qx "original:$u" "$f" || exit 23
+done
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_warp_unit_restore_partial_failure_can_be_remasked(tmp_path):
+    result = _run_batch_case(tmp_path, r"""
+_warp_mask_units || exit 30
+calls=0
+_as_root() {
+  if [ "$1" = mv ] && [ "$2" = -f ]; then
+    calls=$((calls + 1))
+    [ "$calls" -ne 2 ] || return 99
+  fi
+  "$@"
+}
+_warp_restore_units && exit 31
+_as_root() { "$@"; }
+_warp_mask_units || exit 32
+for u in $UNITS; do
+  f="$ASIP_UNIT_DIR/$u"
+  [ -L "$f" ] && [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] || exit 33
+done
+""")
+    assert result.returncode == 0, result.stderr
