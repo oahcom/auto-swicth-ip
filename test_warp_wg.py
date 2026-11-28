@@ -1613,7 +1613,7 @@ def test_daemon_wg_rehome_initializes_state_for_new_backfill_line(
     assert daemon._rehome_one("WARP-WG-2", "target") == "ok"
 
     st = json.loads(state.read_text())
-    line = st["lines"]["WARP-WG-BACKFILL-2"]
+    line = st["lines"]["WARP-WG-2"]
     assert line["unit"] == warp_wg.unit_name(2)
     assert line["port"] == warp_wg._wg()["base_port"] + 1
     assert line["node"] == "target"
