@@ -751,13 +751,16 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
         candidate = blocks.plan_lines(
             wg_chans, min(total, len(wg_chans)), rotation_size=rot_size)
         if len(candidate) < total:
-            print(f"  ⚠ WG 渠道去重后只有 {len(candidate)} 条（要 {total} 条）；"
-                  f"按实际条数建线", file=sys.stderr)
-        if candidate:
-            plan = candidate
-            total = len(plan)
-            print(f"  块模型接管分配：{len(plan)} 条渠道 → {total} 条线路",
-                  file=sys.stderr)
+            # CFG / members 与安装脚本仍按请求数量生成端口、selector 和 systemd
+            # 单元。静默缩减只改本函数的 total，会留下「配置声明 N 条、实际只
+            # 生成 M 条」的裂缝；宁可 fail closed，也不能发布半套拓扑。
+            raise SystemExit(
+                f"✗ WG 渠道去重后只有 {len(candidate)} 条（请求 {total} 条）；"
+                f"拒绝部分 apply，请先把 WARP_WG_COUNT / WARP_WG_NODES 调整到可用数量。")
+        plan = candidate
+        total = len(plan)
+        print(f"  块模型接管分配：{len(plan)} 条渠道 → {total} 条线路",
+              file=sys.stderr)
 
     # 选了块模型就不再跑 `assign_nodes`：那是另一套选点逻辑，它算出来的
     # `home_nodes` 一条也不会被用到，但它会先在「可用节点不足」时 SystemExit
