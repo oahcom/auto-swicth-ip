@@ -20,6 +20,7 @@ WHY detour 绑定具体节点，而不是主池的 7890：
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from asip.atomic_io import write_json
@@ -67,6 +69,20 @@ def line_dir(i: int) -> Path:
 
 def state_path() -> Path:
     return PROJECT / ".warp" / "warp_wg_state.json"
+
+
+@contextmanager
+def _state_lock():
+    """Serialize WG state read-modify-write operations across processes."""
+    path = state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    with lock_path.open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 
@@ -838,47 +854,48 @@ def rebind(i: int, probe: bool = False) -> str | None:
     重启留给调用方：daemon 要按自己的并发锁与在途连接判定来重启，CLI 的
     rotate 则立刻重启。两处共用这一个「换节点」原语，避免两份选点逻辑漂移。
     """
-    st = _read_state()
-    line = st.setdefault("lines", {}).setdefault(line_tag(i), {
-        "unit": unit_name(i), "port": _wg()["base_port"] + i - 1,
-        "family": line_family(i), "rotation": [],
-    })
-    pool = {n["tag"]: n for n in udp_capable(load_nodes())}
-    rot = [t for t in (line.get("rotation") or []) if t in pool]
-    cur = line.get("node")
-    if cur in rot:
-        k = rot.index(cur)
-        rot = rot[k + 1:] + rot[:k]
-    # 兄弟线占着的节点排到最后：rotation 是每条线一份**同一份全序**，批量换
-    # 节点（同块轮回一次处理整池）时所有线都会先撞排序第一的那个 —— 实测
-    # 2026-11-10 15 条线全被换到 bilibili-image-cdn.juhazf.cn:50011-any，
-    # 出口清一色 ORD，单节点故障就是 15 条一起死。占用集合每次现读、逐线
-    # 更新（write_json 已落盘），后面的线自然避开。池子真不够时才允许重复。
-    try:
-        busy = {n for t, n in line_nodes().items() if t != line_tag(i) and n}
-    except Exception:
-        busy = set()
-    ordered = ([t for t in rot if t not in busy]
-               + [t for t in rot if t in busy])
-    for tag in ordered:
-        if tag == cur:
-            continue
-        if probe and not probe_node_tcp(pool[tag]):
-            continue
-        # family 用**当前配置声明的值**，不用状态表里的 `line["family"]`：
-        # 后者是上一次 `apply()` 的快照，改过拓扑（如 `WARP_WG_FAMILIES`
-        # 从 `v4,v6,v6,v6` 变成 `v6`）之后它就是旧世代残留。实测远端
-        # 2026-11-05：状态表记 WG-1/2/3 为 v4，而 `.env` 是 `v6` —— rebind
-        # 按状态表重写，把 line2/line3 写回了 `prefer_ipv4`，v4 出口只由
-        # colo 决定 ⇒ 三条线撞成同一个 `104.28.205.117`。
-        # `line_family(i)` 与 `apply()` 的取值口径完全一致。
-        write_line(i, pool[tag], family=line_family(i))
-        line["node"] = tag
-        line["rebind_ts"] = int(time.time())
-        st["updated"] = int(time.time())
-        write_json(str(state_path()), st, mode=0o600, indent=2)
-        return tag
-    return None
+    with _state_lock():
+        st = _read_state()
+        line = st.setdefault("lines", {}).setdefault(line_tag(i), {
+            "unit": unit_name(i), "port": _wg()["base_port"] + i - 1,
+            "family": line_family(i), "rotation": [],
+        })
+        pool = {n["tag"]: n for n in udp_capable(load_nodes())}
+        rot = [t for t in (line.get("rotation") or []) if t in pool]
+        cur = line.get("node")
+        if cur in rot:
+            k = rot.index(cur)
+            rot = rot[k + 1:] + rot[:k]
+        # 兄弟线占着的节点排到最后：rotation 是每条线一份**同一份全序**，批量换
+        # 节点（同块轮回一次处理整池）时所有线都会先撞排序第一的那个 —— 实测
+        # 2026-11-10 15 条线全被换到 bilibili-image-cdn.juhazf.cn:50011-any，
+        # 出口清一色 ORD，单节点故障就是 15 条一起死。占用集合每次现读、逐线
+        # 更新（write_json 已落盘），后面的线自然避开。池子真不够时才允许重复。
+        try:
+            busy = {n for t, n in line_nodes().items() if t != line_tag(i) and n}
+        except Exception:
+            busy = set()
+        ordered = ([t for t in rot if t not in busy]
+                   + [t for t in rot if t in busy])
+        for tag in ordered:
+            if tag == cur:
+                continue
+            if probe and not probe_node_tcp(pool[tag]):
+                continue
+            # family 用**当前配置声明的值**，不用状态表里的 `line["family"]`：
+            # 后者是上一次 `apply()` 的快照，改过拓扑（如 `WARP_WG_FAMILIES`
+            # 从 `v4,v6,v6,v6` 变成 `v6`）之后它就是旧世代残留。实测远端
+            # 2026-11-05：状态表记 WG-1/2/3 为 v4，而 `.env` 是 `v6` —— rebind
+            # 按状态表重写，把 line2/line3 写回了 `prefer_ipv4`，v4 出口只由
+            # colo 决定 ⇒ 三条线撞成同一个 `104.28.205.117`。
+            # `line_family(i)` 与 `apply()` 的取值口径完全一致。
+            write_line(i, pool[tag], family=line_family(i))
+            line["node"] = tag
+            line["rebind_ts"] = int(time.time())
+            st["updated"] = int(time.time())
+            write_json(str(state_path()), st, mode=0o600, indent=2)
+            return tag
+        return None
 
 
 def validate_bindings(probe: bool = False) -> list[str]:
