@@ -569,7 +569,9 @@ def test_apply_preserves_account_after_registration_command_failure(
     captured = capsys.readouterr()
     assert "WARP-WG-1" in captured.err
     assert "可能已注册" in captured.err
-    assert (warp_wg.line_dir(1) / "account.toml").read_text() == "possibly-registered"
+    account = warp_wg.line_dir(1) / "account.toml"
+    assert account.read_text() == "possibly-registered"
+    assert account.stat().st_mode & 0o777 == 0o600
 
 
 def test_apply_preserves_account_when_registration_is_interrupted(
@@ -598,4 +600,6 @@ def test_apply_preserves_account_when_registration_is_interrupted(
     captured = capsys.readouterr()
     assert "WARP-WG-1" in captured.err
     assert "可能已注册" in captured.err
-    assert (warp_wg.line_dir(1) / "account.toml").read_text() == "possibly-registered"
+    account = warp_wg.line_dir(1) / "account.toml"
+    assert account.read_text() == "possibly-registered"
+    assert account.stat().st_mode & 0o777 == 0o600
