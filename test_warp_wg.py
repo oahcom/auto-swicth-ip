@@ -661,3 +661,26 @@ def test_register_line_protects_credentials_before_generate(tmp_path, monkeypatc
 
     assert events == ["callback", "register", "generate"]
     assert (warp_wg.line_dir(1) / "account.toml").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("filename,label", [
+    ("account.toml", "WARP account"),
+    ("profile.conf", "WARP profile"),
+])
+def test_register_line_rejects_symlink_metadata(tmp_path, monkeypatch, filename, label):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    wg = dict(warp_wg._wg())
+    wg["wgcf_bin"] = "/bin/true"
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    line_dir = warp_wg.line_dir(1)
+    line_dir.mkdir(parents=True)
+    external = tmp_path / "external-secret"
+    external.write_text("external")
+    external.chmod(0o644)
+    (line_dir / filename).symlink_to(external)
+
+    with pytest.raises(RuntimeError, match=label):
+        warp_wg.register_line(1)
+
+    assert external.read_text() == "external"
+    assert external.stat().st_mode & 0o777 == 0o644
