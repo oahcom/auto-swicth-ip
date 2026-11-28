@@ -317,12 +317,12 @@ def test_apply_writes_line_configs_and_state(tmp_path, monkeypatch):
     monkeypatch.setattr(warp_wg, "load_nodes", lambda: pool)
     monkeypatch.setattr(warp_wg, "refresh_main_outbounds", lambda: None)
 
-    def fake_register(i, force=False, on_registered=None):
+    def fake_register(i, force=False, on_registration_started=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
-        if on_registered:
-            on_registered(i)
+        if on_registration_started:
+            on_registration_started(i)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
 
@@ -348,12 +348,12 @@ def test_apply_rejects_short_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
     monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a", "a.example.com")])
 
-    def fake_register(i, force=False, on_registered=None):
+    def fake_register(i, force=False, on_registration_started=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
-        if on_registered:
-            on_registered(i)
+        if on_registration_started:
+            on_registration_started(i)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     with pytest.raises(SystemExit):
@@ -382,13 +382,13 @@ def test_apply_rejects_short_block_plan_before_publishing(tmp_path, monkeypatch)
 
     registered = []
 
-    def fake_register(i, force=False, on_registered=None):
+    def fake_register(i, force=False, on_registration_started=None):
         registered.append(i)
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
-        if on_registered:
-            on_registered(i)
+        if on_registration_started:
+            on_registration_started(i)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     with pytest.raises(SystemExit, match="拒绝部分 apply"):
@@ -516,12 +516,12 @@ def test_apply_reports_registered_devices_after_publication_failure(
     monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
     monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
 
-    def fake_register(i, force=False, on_registered=None):
+    def fake_register(i, force=False, on_registration_started=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
-        if on_registered:
-            on_registered(i)
+        if on_registration_started:
+            on_registration_started(i)
 
     monkeypatch.setattr(warp_wg, "register_line", fake_register)
     def fail_write_line(*args, **kwargs):
@@ -555,7 +555,7 @@ def test_apply_preserves_account_after_registration_command_failure(
     monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
     monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
 
-    def failed_register(i, force=False, on_registered=None):
+    def failed_register(i, force=False, on_registration_started=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "account.toml").write_text("possibly-registered")
@@ -586,7 +586,7 @@ def test_apply_preserves_account_when_registration_is_interrupted(
     monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
     monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
 
-    def interrupted_register(i, force=False, on_registered=None):
+    def interrupted_register(i, force=False, on_registration_started=None):
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "account.toml").write_text("possibly-registered")
