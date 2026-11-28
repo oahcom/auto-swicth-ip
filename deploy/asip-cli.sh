@@ -214,6 +214,39 @@ _exit_now() {
   echo "${now:-查询失败}"
 }
 
+# Serialize the complete WARP lifecycle, not just individual file operations.
+# stop/start/restart share one lock so selector, systemd and unit-file state cannot interleave.
+cmd_warp() {
+  case "${1:-status}" in
+    stop|start|restart)
+      local lock_fd rc
+      ( umask 077; : >> "$ASIP_DIR/.warp-lifecycle.lock" ) || {
+        echo "✗ 无法创建 WARP 生命周期锁" >&2
+        return 1
+      }
+      exec {lock_fd}>"$ASIP_DIR/.warp-lifecycle.lock" || return 1
+      chmod 600 "$ASIP_DIR/.warp-lifecycle.lock" 2>/dev/null || {
+        exec {lock_fd}>&-
+        echo "✗ 无法保护 WARP 生命周期锁文件" >&2
+        return 1
+      }
+      flock -x "$lock_fd" || {
+        exec {lock_fd}>&-
+        echo "✗ 无法获取 WARP 生命周期锁" >&2
+        return 1
+      }
+      _cmd_warp_unlocked "$@"
+      rc=$?
+      flock -u "$lock_fd" || :
+      exec {lock_fd}>&-
+      return "$rc"
+      ;;
+    *)
+      _cmd_warp_unlocked "$@"
+      ;;
+  esac
+}
+
 # ── 第七闸口（代理池兜底）：只读诊断 ──────────────────────────────────────
 # 证据分散在三处，单看任何一处都会得出错误结论：
 #   daemon.log      选它 / 报障 / 池内轮换
@@ -912,12 +945,13 @@ _warp_mask_units() {
         return 1
       }
     fi
-    tmp="$f.asip-mask.$"
-    if [ -e "$tmp" ] || [ -L "$tmp" ]; then
-      echo "✗ 临时屏蔽路径已存在: $tmp" >&2
+    # mktemp reserves a unique same-directory name; only this invocation owns it.
+    tmp=$(_as_root mktemp "$f.asip-mask.XXXXXX") || {
+      [ -L "$f" ] || _as_root rm -f "$f.asip-bak"
+      echo "✗ 创建 $u 临时屏蔽路径失败" >&2
       return 1
-    fi
-    _as_root ln -s /dev/null "$tmp" || {
+    }
+    _as_root ln -sfn /dev/null "$tmp" || {
       _as_root rm -f "$tmp"
       [ -L "$f" ] || _as_root rm -f "$f.asip-bak"
       echo "✗ 创建 $u 屏蔽链接失败" >&2
@@ -939,8 +973,8 @@ _warp_restore_units() {
   for u in $UNITS; do
     f="$ASIP_UNIT_DIR/$u"
     if [ -L "$f" ]; then
-      [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] || {
-        echo "✗ $u 屏蔽链接缺少有效备份，无法恢复" >&2
+      [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] && [ ! -L "$f.asip-bak" ] || {
+        echo "✗ $u 屏蔽链接缺少有效普通文件备份，无法恢复" >&2
         return 1
       }
     elif [ -f "$f" ]; then
@@ -977,7 +1011,7 @@ _warp_restore_units() {
   return 0
 }
 
-cmd_warp() {
+_cmd_warp_unlocked() {
   case "${1:-status}" in
     stop)
       _warp_mask_units --check || { echo "✗ WARP unit 备份状态预检失败，未停止线路" >&2; return 1; }
@@ -1017,19 +1051,28 @@ cmd_warp() {
       _singbox PUT /proxies/$ASIP_WARP_SELECTOR '{"name":"proxy"}' >/dev/null || { echo "✗ selector 切换到 proxy 失败，拒绝恢复 WARP" >&2; return 1; }
       if ! _warp_restore_units; then
         echo "✗ 批量恢复失败，尝试重新屏蔽已恢复单元" >&2
-        _sctl stop $UNITS >/dev/null 2>&1 || echo "⚠ 部分单元可能仍在运行；出口保持 proxy" >&2
+        if ! _sctl stop $UNITS >/dev/null 2>&1; then
+          echo "✗ 无法确认所有 WARP 单元已停止；不继续屏蔽，保留 unit 文件以便恢复（出口保持 proxy）" >&2
+          return 1
+        fi
         _warp_mask_units && _sctl daemon-reload || echo "✗ start 回滚不完整；出口保持 proxy" >&2
         return 1
       fi
       if ! _sctl daemon-reload; then
         echo "✗ systemd daemon-reload 失败，尝试恢复到停止/屏蔽状态" >&2
-        _sctl stop $UNITS >/dev/null 2>&1 || echo "⚠ 部分单元可能仍在运行；出口保持 proxy" >&2
+        if ! _sctl stop $UNITS >/dev/null 2>&1; then
+          echo "✗ 无法确认所有 WARP 单元已停止；不继续屏蔽，保留 unit 文件以便恢复（出口保持 proxy）" >&2
+          return 1
+        fi
         _warp_mask_units && _sctl daemon-reload || echo "✗ start 回滚不完整；出口保持 proxy" >&2
         return 1
       fi
       if ! _sctl start $UNITS; then
         echo "✗ 启动 WARP 单元失败，尝试恢复到停止/屏蔽状态" >&2
-        _sctl stop $UNITS >/dev/null 2>&1 || echo "⚠ 部分单元可能仍在运行；出口保持 proxy" >&2
+        if ! _sctl stop $UNITS >/dev/null 2>&1; then
+          echo "✗ 无法确认所有 WARP 单元已停止；不继续屏蔽，保留 unit 文件以便恢复（出口保持 proxy）" >&2
+          return 1
+        fi
         _warp_mask_units && _sctl daemon-reload || echo "✗ start 回滚不完整；出口保持 proxy" >&2
         return 1
       fi
@@ -1063,8 +1106,8 @@ cmd_warp() {
       echo "出口:   $(_exit_now)"
       ;;
     restart)
-      cmd_warp stop || return 1
-      cmd_warp start || return 1
+      _cmd_warp_unlocked stop || return 1
+      _cmd_warp_unlocked start || return 1
       ;;
     status|'')
       # 逐条带单元名：`is-active` 一次收 44 个参数只回一排字母，配不上号。
