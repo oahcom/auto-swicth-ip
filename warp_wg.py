@@ -213,9 +213,12 @@ def _line_directory_exists(path: Path, create: bool = False) -> bool:
                 ) from exc
             fds.append(child_fd)
             if create:
-                # Tighten .warp, wglines and lineN so other users cannot replace
-                # a checked child entry between validation and later file access.
-                os.fchmod(child_fd, 0o700)
+                mode = os.fstat(child_fd).st_mode
+                is_leaf = part == relative.parts[-1]
+                # The leaf must be private. Parent directories only need to be
+                # non-writable by group/others so they cannot replace child entries.
+                if is_leaf or mode & 0o022:
+                    os.fchmod(child_fd, 0o700)
         return True
     finally:
         for fd in reversed(fds):
