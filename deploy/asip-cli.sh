@@ -924,6 +924,7 @@ _warp_mask_units() {
       return 1
     }
   done
+  return 0
 }
 
 _warp_restore_units() {
@@ -963,6 +964,7 @@ _warp_restore_units() {
       }
     fi
   done
+  return 0
 }
 
 cmd_warp() {
