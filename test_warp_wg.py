@@ -263,8 +263,6 @@ def test_apply_rolls_back_all_published_files_on_failure(tmp_path, monkeypatch, 
         d = warp_wg.line_dir(i)
         d.mkdir(parents=True, exist_ok=True)
         (d / "profile.conf").write_text(PROFILE)
-        if on_registered:
-            on_registered(i)
         original_write_json(str(d / "singbox.json"), {"old_line": i},
                             mode=0o600, indent=2)
     original_write_json(str(main_outbounds), {"generation": "old"},
