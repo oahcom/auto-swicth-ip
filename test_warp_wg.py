@@ -937,9 +937,10 @@ def test_file_lock_closes_directory_fd_if_lock_fd_close_raises(tmp_path, monkeyp
     def fail_lock_close(fd):
         if fd == opened.get("lock_fd"):
             raise OSError("injected lock fd close failure")
+        result = real_close(fd)
         if fd == opened.get("dir_fd"):
             closed.append(fd)
-        return real_close(fd)
+        return result
 
     monkeypatch.setattr(warp_wg, "_open_project_directory", track_directory_open)
     monkeypatch.setattr(warp_wg.os, "open", track_open)
