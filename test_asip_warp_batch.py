@@ -64,7 +64,7 @@ def test_cmd_warp_stop_start_success_roundtrip(tmp_path):
 _singbox() { return 0; }
 _sctl() {
   case "$1" in
-    is-active) printf 'active\\n' ;;
+    is-active) printf 'active\n' ;;
     stop|start|daemon-reload) return 0 ;;
     *) return 0 ;;
   esac
@@ -75,7 +75,7 @@ bin="$ASIP_DIR/test-bin"
 mkdir -p "$bin"
 cat > "$bin/curl" <<'SH'
 #!/bin/sh
-printf 'warp=on\\n'
+printf 'warp=on\n'
 SH
 chmod +x "$bin/curl"
 PATH="$bin:$PATH"
@@ -99,7 +99,7 @@ def test_cmd_warp_stop_rolls_back_partial_mask_failure(tmp_path):
 _singbox() { return 0; }
 _sctl() {
   case "$1" in
-    stop|start|daemon-reload) printf '%s\\n' "$1" >> "$ASIP_DIR/sctl.log"; return 0 ;;
+    stop|start|daemon-reload) printf '%s\n' "$1" >> "$ASIP_DIR/sctl.log"; return 0 ;;
     *) return 0 ;;
   esac
 }
