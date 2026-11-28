@@ -118,7 +118,7 @@ def _apply_lock():
 
 
 def _snapshot_files(paths: list[Path]) -> dict[Path, Path | None]:
-    """Hard-link the old inode of each file before an apply publication."""
+    """Create rollback snapshots before an apply publication."""
     snapshots: dict[Path, Path | None] = {}
     try:
         for raw in paths:
@@ -140,7 +140,7 @@ def _snapshot_files(paths: list[Path]) -> dict[Path, Path | None]:
                 # Keep the state snapshot on an independent inode.
                 try:
                     shutil.copy2(path, backup, follow_symlinks=False)
-                    snapshot_fd = os.open(backup, os.O_RDONLY | os.O_CLOEXEC)
+                    snapshot_fd = os.open(backup, os.O_RDWR | os.O_CLOEXEC)
                     try:
                         os.fsync(snapshot_fd)
                     finally:
