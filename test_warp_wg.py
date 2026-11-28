@@ -570,3 +570,32 @@ def test_apply_preserves_account_after_registration_command_failure(
     assert "WARP-WG-1" in captured.err
     assert "可能已注册" in captured.err
     assert (warp_wg.line_dir(1) / "account.toml").read_text() == "possibly-registered"
+
+
+def test_apply_preserves_account_when_registration_is_interrupted(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 1})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a", "a.example.com")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+
+    def interrupted_register(i, force=False, on_registered=None):
+        d = warp_wg.line_dir(i)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "account.toml").write_text("possibly-registered")
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(warp_wg, "register_line", interrupted_register)
+
+    with pytest.raises(KeyboardInterrupt):
+        warp_wg.apply(count=1)
+
+    captured = capsys.readouterr()
+    assert "WARP-WG-1" in captured.err
+    assert "可能已注册" in captured.err
+    assert (warp_wg.line_dir(1) / "account.toml").read_text() == "possibly-registered"
