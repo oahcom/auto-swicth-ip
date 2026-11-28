@@ -603,3 +603,30 @@ def test_apply_preserves_account_when_registration_is_interrupted(
     account = warp_wg.line_dir(1) / "account.toml"
     assert account.read_text() == "possibly-registered"
     assert account.stat().st_mode & 0o777 == 0o600
+
+
+def test_apply_reports_registration_attempt_when_wgcf_fails_without_account_file(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    monkeypatch.setattr(warp_wg, "load_colo_map", lambda: {})
+    wg = dict(warp_wg._wg())
+    wg.update({"families": ["v6"], "home_nodes": 1, "wgcf_bin": "/bin/true"})
+    monkeypatch.setattr(warp_wg, "_wg", lambda: wg)
+    monkeypatch.setattr(warp_wg, "load_nodes", lambda: [_node("a", "a.example.com")])
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    monkeypatch.setattr(warp_wg.blocks, "enabled", lambda cfg: False)
+
+    def uncertain_register(*args, **kwargs):
+        raise RuntimeError("injected uncertain register failure")
+
+    monkeypatch.setattr(warp_wg, "_register_with_backoff", uncertain_register)
+
+    with pytest.raises(SystemExit, match="注册/profile 生成失败"):
+        warp_wg.apply(count=1)
+
+    captured = capsys.readouterr()
+    assert "WARP-WG-1" in captured.err
+    assert "可能已注册" in captured.err
+    assert warp_wg.line_dir(1).is_dir()
+    assert not (warp_wg.line_dir(1) / "account.toml").exists()
