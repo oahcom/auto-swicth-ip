@@ -194,7 +194,7 @@ def _line_directory_exists(path: Path, create: bool = False) -> bool:
 
     fds = [root_fd]
     try:
-        for part in relative.parts:
+        for index, part in enumerate(relative.parts):
             parent_fd = fds[-1]
             try:
                 child_fd = os.open(part, flags, dir_fd=parent_fd)
@@ -214,7 +214,7 @@ def _line_directory_exists(path: Path, create: bool = False) -> bool:
             fds.append(child_fd)
             if create:
                 mode = os.fstat(child_fd).st_mode
-                is_leaf = part == relative.parts[-1]
+                is_leaf = index == len(relative.parts) - 1
                 # The leaf must be private. Parent directories only need to be
                 # non-writable by group/others so they cannot replace child entries.
                 if is_leaf or mode & 0o022:
