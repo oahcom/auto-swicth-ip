@@ -889,7 +889,7 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             tags = ", ".join(line_tag(n) for n in registered_now)
             print(
                 "⚠ 以下 Cloudflare 设备可能已注册，但本次 apply 未完成；"
-                f"账号/profile 文件已保留，不会自动删除外部设备: {tags}",
+                f"对应本地目录已保留，不会自动删除外部设备: {tags}",
                 file=sys.stderr,
             )
 
@@ -902,6 +902,10 @@ def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
             try:
                 register_line(i, on_registered=_record_registered)
             except (Exception, SystemExit) as e:
+                # A failed wgcf command may still have left an account file after the
+                # remote registration side effect. Treat that as possibly registered.
+                if (line_dir(i) / "account.toml").is_file():
+                    _record_registered(i)
                 # Only discard a directory when no account may have been registered.
                 # Once account.toml exists, preserve it for recovery and operator inspection.
                 if i not in registered_now:
