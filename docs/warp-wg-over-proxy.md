@@ -116,7 +116,7 @@ Cloudflare 对设备注册限流：实测同一窗口到第 10 台返回 `429 To
 apply 会把 Cloudflare 设备视为「可能已注册」，注册前通过 dirfd/O_NOFOLLOW 逐级验证 `.warp/wglines/lineN` 都不是符号链接；非 dry-run apply 也会收紧已有 group/other 可写的父目录和线路目录，dry-run 不改变目录权限；线路目录为 `0700`，随后尽力将
 `account.toml` 权限收紧到 `0600`；不会自动删除外部设备或凭据，以免丢失恢复所需的账号信息。已有 `account.toml` 但缺少
 profile 时会复用账号文件，不重复注册。只有注册命令尚未开始、且没有账号文件的半成品目录才会清理；一旦 apply 记录注册尝试（在调用注册子进程前），即使命令失败且未落下账号文件，也会按可能存在外部副作用处理。
-状态锁和 apply 锁也通过已验证的 `.warp` dirfd 打开，拒绝 symlink、hardlink 和非普通文件；权限修改绑定到 lock fd。
+状态锁和 apply 锁也通过已验证的 `.warp` dirfd 打开，并经 `/proc/self/fd/<dirfd>/<lock>` 访问；拒绝 symlink、hardlink 和非普通文件，权限修改绑定到 lock fd。该实现依赖 Linux procfs。
 shell lifecycle lock 的 GNU `stat %F` 文件类型检查固定 `LC_ALL=C`，不受操作系统语言环境影响。
 每条线路另有独立跨进程注册锁，apply、CLI 和 daemon 的 `register_line(i)` 共用，避免同一 line 被重复注册。
 WG state 读取也通过项目根 dirfd 逐级验证 `.warp` 父目录，并使用 `dir_fd + O_NOFOLLOW + O_NONBLOCK` 打开 state 文件；再用 `fstat` 拒绝非普通文件和多硬链接，`status`、`rebind`、`rotate`、apply generation check 共用该读取路径。
