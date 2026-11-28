@@ -1580,3 +1580,46 @@ def test_daemon_wg_rehome_refuses_to_write_config_without_state_record(
         assert "WARP-WG-1" not in json.loads(state.read_text())["lines"]
     elif state_kind == "invalid_record":
         assert json.loads(state.read_text())["lines"]["WARP-WG-1"] == "invalid"
+
+
+def test_daemon_wg_rehome_initializes_state_for_new_backfill_line(
+    tmp_path, monkeypatch
+):
+    import daemon
+
+    monkeypatch.setattr(warp_wg, "PROJECT", tmp_path)
+    state = tmp_path / ".warp" / "state.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({
+        "lines": {"WARP-WG-BASE": {"node": "existing", "rotation": ["existing"]}},
+        "updated": 1,
+    }))
+    monkeypatch.setattr(warp_wg, "state_path", lambda: state)
+    monkeypatch.setattr(daemon, "_warp_member", lambda tag: {
+        "tag": tag, "kind": "wg", "index": 2, "family": "v6",
+        "backfill_for": "WARP-WG-BASE",
+    })
+    monkeypatch.setattr(
+        warp_wg, "load_nodes",
+        lambda: [_node("target"), _node("spare")],
+    )
+    monkeypatch.setattr(warp_wg, "udp_capable", lambda nodes, probe=False: nodes)
+    writes = []
+    monkeypatch.setattr(
+        warp_wg, "write_line",
+        lambda index, node, family=None: writes.append((index, node["tag"], family)),
+    )
+
+    assert daemon._rehome_one("WARP-WG-BACKFILL-2", "target") == "ok"
+
+    st = json.loads(state.read_text())
+    line = st["lines"]["WARP-WG-BACKFILL-2"]
+    assert line["unit"] == warp_wg.unit_name(2)
+    assert line["port"] == warp_wg._wg()["base_port"] + 1
+    assert line["node"] == "target"
+    assert line["home"] == "target"
+    assert line["family"] == "v6"
+    assert line["rotation"] == ["target", "spare"]
+    assert line["rebind_ts"] > 0
+    assert st["updated"] > 1
+    assert writes == [(2, "target", "v6")]
