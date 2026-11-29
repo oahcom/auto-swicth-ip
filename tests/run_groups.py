@@ -14,8 +14,7 @@ pytest 单进程跑全量时这些污染源互相叠加（实证：test_rotate.p
 独立 python 进程（组间零共享），同一组可重复运行得到稳定红绿信号。
 
 分组规则与 conftest.py 的 _GROUP_PREFIXES 一致（文件名前缀 test_<组名>_*，
-标记由 conftest 自动打点），这里通过收集结果的模块名机械推导，无手工清单
-漂移问题。默认开写入护栏（ASIP_TEST_WRITE_GUARD=block）：跑测试不许写
+标记由 conftest 自动打点），这里仅枚举文件路径并机械推导，不导入其他分组模块，也无手工清单漂移问题。默认开写入护栏（ASIP_TEST_WRITE_GUARD=block）：跑测试不许写
 生产状态目录 —— 与 conftest 的写入审计钩子配套。
 """
 import argparse
@@ -67,39 +66,43 @@ def _group_of(mod_path: str) -> str:
 
 
 def _collect_groups():
-    """跑一次 --collect-only，从收集结果推导 组名 -> 文件集合。"""
-    r = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q",
-         "-p", "no:cacheprovider"],
-        capture_output=True, text=True, cwd=REPO_ROOT, timeout=300)
+    """按 pytest 的 test_*.py 命名规则枚举文件，不导入其他组的测试模块。"""
     groups = {}
-    for line in r.stdout.splitlines():
-        line = line.strip()
-        if "::" not in line:
-            continue
-        mod = line.split("::", 1)[0]
-        if not mod.endswith(".py"):
-            continue
-        mod = mod[:-3]
-        groups.setdefault(_group_of(mod), set()).add(mod)
+    ignored_dirs = {
+        ".git", ".pytest_cache", "__pycache__", ".venv", "venv",
+        "node_modules", "build", "dist", ".tox",
+    }
+    for root, dirs, files in os.walk(REPO_ROOT):
+        dirs[:] = sorted(
+            name for name in dirs
+            if name not in ignored_dirs and not name.startswith(".")
+        )
+        for filename in files:
+            if not filename.startswith("test_") or not filename.endswith(".py"):
+                continue
+            full_path = os.path.join(root, filename)
+            relative = os.path.relpath(full_path, REPO_ROOT).replace(os.sep, "/")
+            module_path = relative[:-3]
+            groups.setdefault(_group_of(module_path), set()).add(relative)
     if not groups:
-        sys.exit("收集失败或无用例：\n" + r.stdout[-2000:] + r.stderr[-2000:])
+        sys.exit("未找到 test_*.py 测试文件")
     return groups
 
 
-def _run_group(group, env, extra):
+def _run_group(group, files, env, extra):
     cmd = [sys.executable, "-m", "pytest", "-m", group,
-           "-p", "no:cacheprovider", "-q"] + extra
+           "-p", "no:cacheprovider", "-q"] + sorted(files) + extra
     t0 = time.time()
     r = subprocess.run(cmd, capture_output=True, text=True,
                        cwd=REPO_ROOT, env=env, timeout=1800)
     dt = time.time() - t0
-    out = r.stdout or ""
-    tail = out[-800:]
+    # Pytest may write collection/import errors to stderr. Keep both streams
+    # so an error-only run cannot be reduced to an empty "无结果" summary.
+    out = "\\n".join(part for part in (r.stdout, r.stderr) if part)
+    tail = out[-12000:]
     counts = {k: int(n) for n, k in SUMMARY_RE.findall(tail)}
     failed_ids = set(FAILED_RE.findall(out))
     return r.returncode, counts, dt, tail, failed_ids
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -136,25 +139,38 @@ def main():
         if args.repeat > 1:
             print("════ 第 %d/%d 遍 ════" % (rep, args.repeat))
         for g in order:
-            rc, counts, dt, tail, failed_ids = _run_group(g, env, args.extra)
+            rc, counts, dt, tail, failed_ids = _run_group(
+                g, groups[g], env, args.extra)
             stat = " ".join("%s %s" % (n, k) for k, n in
                             sorted(counts.items())) or "无结果"
             unexpected = sorted(failed_ids - EXPECTED_RED)
             expected = sorted(failed_ids & EXPECTED_RED)
-            if unexpected or (rc != 0 and not failed_ids):
-                flag = "FAIL"      # 意外红，或无 FAILED 明细的异常（收集错等）
+            errors = counts.get("error", 0)
+            extra_failed = max(0, counts.get("failed", 0) - len(expected))
+            unattributed_nonzero = rc != 0 and not failed_ids
+            has_failure = bool(unexpected) or errors > 0 or extra_failed > 0 or unattributed_nonzero
+            if has_failure:
+                flag = "FAIL"
+                details = unexpected or []
+                if errors:
+                    details.append("<pytest error: %d>" % errors)
+                if extra_failed:
+                    details.append("<unmatched failed count: %d>" % extra_failed)
+                if unattributed_nonzero:
+                    details.append("<pytest exited %d without FAILED details>" % rc)
+                failed.append((rep, g, details))
             elif expected:
                 flag = "EXP-RED"   # 预期红：③组修前红，漂移修复后转绿
             elif rc != 0:
                 flag = "FAIL"
+                failed.append((rep, g, ["<pytest exited %d>" % rc]))
             else:
                 flag = "OK"
             print("[%s] %-14s %-38s %6.1fs" % (flag, g, stat, dt))
             for tid in expected:
                 expected_seen.append((rep, tid))
                 print("       预期红（③组修前红）: %s" % tid)
-            if unexpected:
-                failed.append((rep, g, unexpected))
+            if has_failure or rc != 0:
                 print(tail)
     if expected_seen:
         print("\n预期红 %d 例次（③组漂移验收，有意设计，非故障）：%s"

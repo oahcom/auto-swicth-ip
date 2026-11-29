@@ -200,7 +200,7 @@ _singbox() {
   hdr=$(mktemp) || return 1
   ( umask 077; printf 'Authorization: Bearer %s\n' "$secret" > "$hdr" )
   if [ -n "$body" ]; then
-    curl -s --max-time 5 -X "$method" -H @"$hdr" \
+    curl -fsS --max-time 5 -X "$method" -H @"$hdr" \
          -H 'Content-Type: application/json' -d "$body" "$ASIP_CLASH_API$path" || rc=$?
   else
     curl -s --max-time 5 -X "$method" -H @"$hdr" "$ASIP_CLASH_API$path" || rc=$?
@@ -212,6 +212,102 @@ _singbox() {
 _exit_now() {
   local now=$(_singbox GET "/proxies/$ASIP_WARP_SELECTOR" | grep -oP '"now"\s*:\s*"\K[^"]+')
   echo "${now:-查询失败}"
+}
+
+# Serialize the complete WARP lifecycle, not just individual file operations.
+# stop/start/restart share one lock so selector, systemd and unit-file state cannot interleave.
+cmd_warp() {
+  case "${1:-status}" in
+    stop|start|restart)
+      local lock_fd rc lock_path warp_dir link_count lock_fd_path lock_type
+      warp_dir="$ASIP_DIR/.warp"
+      lock_path="$warp_dir/warp-lifecycle.lock"
+      if [ -L "$warp_dir" ] || { [ -e "$warp_dir" ] && [ ! -d "$warp_dir" ]; }; then
+        echo "✗ WARP 状态目录不是可信普通目录" >&2
+        return 1
+      fi
+      mkdir -p "$warp_dir" || {
+        echo "✗ 无法创建 WARP 状态目录" >&2
+        return 1
+      }
+      [ ! -L "$warp_dir" ] && [ -d "$warp_dir" ] || {
+        echo "✗ WARP 状态目录在创建期间变为非普通目录" >&2
+        return 1
+      }
+      local warp_mode
+      warp_mode=$(stat -c %a -- "$warp_dir" 2>/dev/null) || {
+        echo "✗ 无法检查 WARP 状态目录权限" >&2
+        return 1
+      }
+      if (( (8#$warp_mode & 0022) != 0 )); then
+        chmod 700 "$warp_dir" || {
+          echo "✗ 无法保护 WARP 状态目录" >&2
+          return 1
+        }
+      fi
+      if [ -L "$lock_path" ] || { [ -e "$lock_path" ] && [ ! -f "$lock_path" ]; }; then
+        echo "✗ WARP 生命周期锁不是普通文件" >&2
+        return 1
+      fi
+      if [ -e "$lock_path" ]; then
+        link_count=$(stat -c %h -- "$lock_path" 2>/dev/null) || {
+          echo "✗ 无法检查 WARP 生命周期锁硬链接数" >&2
+          return 1
+        }
+        [ "$link_count" = 1 ] || {
+          echo "✗ WARP 生命周期锁存在多个硬链接，拒绝使用" >&2
+          return 1
+        }
+      fi
+      ( umask 077; : >> "$lock_path" ) || {
+        echo "✗ 无法创建 WARP 生命周期锁" >&2
+        return 1
+      }
+      exec {lock_fd}>>"$lock_path" || return 1
+      lock_fd_path="/proc/$BASHPID/fd/$lock_fd"
+      lock_type=$(LC_ALL=C stat -Lc %F -- "$lock_fd_path" 2>/dev/null) || {
+        exec {lock_fd}>&-
+        echo "✗ 无法验证已打开的 WARP 生命周期锁" >&2
+        return 1
+      }
+      link_count=$(stat -Lc %h -- "$lock_fd_path" 2>/dev/null) || {
+        exec {lock_fd}>&-
+        echo "✗ 无法验证 WARP 生命周期锁硬链接数" >&2
+        return 1
+      }
+      case "$lock_type" in
+        "regular file"|"regular empty file") ;;
+        *)
+          exec {lock_fd}>&-
+          echo "✗ 已打开的 WARP 生命周期锁不是普通文件" >&2
+          return 1
+          ;;
+      esac
+      if [ "$link_count" != 1 ]; then
+        exec {lock_fd}>&-
+        echo "✗ 已打开的 WARP 生命周期锁不是独立文件" >&2
+        return 1
+      fi
+      chmod 600 "$lock_fd_path" || {
+        exec {lock_fd}>&-
+        echo "✗ 无法保护已打开的 WARP 生命周期锁" >&2
+        return 1
+      }
+      flock -x "$lock_fd" || {
+        exec {lock_fd}>&-
+        echo "✗ 无法获取 WARP 生命周期锁" >&2
+        return 1
+      }
+      _cmd_warp_unlocked "$@"
+      rc=$?
+      flock -u "$lock_fd" || :
+      exec {lock_fd}>&-
+      return "$rc"
+      ;;
+    *)
+      _cmd_warp_unlocked "$@"
+      ;;
+  esac
 }
 
 # ── 第七闸口（代理池兜底）：只读诊断 ──────────────────────────────────────
@@ -877,41 +973,183 @@ cmd_inbox() {
   esac
 }
 
-cmd_warp() {
+_warp_mask_units() {
+  local u f tmp
+  # Preflight the whole batch before touching any unit.
+  for u in $UNITS; do
+    f="$ASIP_UNIT_DIR/$u"
+    if [ -L "$f" ]; then
+      [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] && [ ! -L "$f.asip-bak" ] || {
+        echo "✗ $u 已是未知屏蔽状态（缺少有效 .asip-bak），拒绝批量操作" >&2
+        return 1
+      }
+    elif [ -f "$f" ]; then
+      if [ -L "$f.asip-bak" ]; then
+        echo "✗ $u 的 .asip-bak 是符号链接，拒绝批量操作" >&2
+        return 1
+      fi
+      if [ -e "$f.asip-bak" ] && [ ! -f "$f.asip-bak" ]; then
+        echo "✗ $u 的 .asip-bak 不是普通文件，拒绝批量操作" >&2
+        return 1
+      fi
+      if [ -e "$f.asip-bak" ] && ! _as_root cmp -s "$f" "$f.asip-bak"; then
+        echo "✗ $u 存在与单元文件不一致的 .asip-bak，拒绝覆盖" >&2
+        return 1
+      fi
+    else
+      echo "✗ 找不到可备份的单元文件: $f" >&2
+      return 1
+    fi
+  done
+  [ "${1:-}" = "--check" ] && return 0
+
+  for u in $UNITS; do
+    f="$ASIP_UNIT_DIR/$u"
+    [ -L "$f" ] && continue
+    if [ ! -f "$f.asip-bak" ]; then
+      _as_root cp -p "$f" "$f.asip-bak" || {
+        if ! _as_root rm -f "$f.asip-bak"; then
+          echo "✗ 备份 $u 失败且无法清理部分备份: $f.asip-bak" >&2
+        fi
+        echo "✗ 备份 $u 失败" >&2
+        return 1
+      }
+    fi
+    # mktemp reserves a unique same-directory name; only this invocation owns it.
+    tmp=$(_as_root mktemp "$f.asip-mask.XXXXXX") || {
+      [ -L "$f" ] || _as_root rm -f "$f.asip-bak"
+      echo "✗ 创建 $u 临时屏蔽路径失败" >&2
+      return 1
+    }
+    _as_root ln -sfn /dev/null "$tmp" || {
+      _as_root rm -f "$tmp"
+      [ -L "$f" ] || _as_root rm -f "$f.asip-bak"
+      echo "✗ 创建 $u 屏蔽链接失败" >&2
+      return 1
+    }
+    _as_root mv -Tf "$tmp" "$f" || {
+      _as_root rm -f "$tmp"
+      [ -L "$f" ] || _as_root rm -f "$f.asip-bak"
+      echo "✗ 安装 $u 屏蔽链接失败" >&2
+      return 1
+    }
+  done
+  return 0
+}
+
+_warp_restore_units() {
+  local u f
+  # Preflight before restoring any member of the batch.
+  for u in $UNITS; do
+    f="$ASIP_UNIT_DIR/$u"
+    if [ -L "$f" ]; then
+      [ "$(readlink "$f")" = /dev/null ] && [ -f "$f.asip-bak" ] && [ ! -L "$f.asip-bak" ] || {
+        echo "✗ $u 屏蔽链接缺少有效普通文件备份，无法恢复" >&2
+        return 1
+      }
+    elif [ -f "$f" ]; then
+      if [ -L "$f.asip-bak" ]; then
+        echo "✗ $u 的 .asip-bak 是符号链接，拒绝恢复" >&2
+        return 1
+      fi
+      if [ -e "$f.asip-bak" ] && [ ! -f "$f.asip-bak" ]; then
+        echo "✗ $u 的 .asip-bak 不是普通文件，拒绝恢复" >&2
+        return 1
+      fi
+      if [ -e "$f.asip-bak" ] && ! _as_root cmp -s "$f" "$f.asip-bak"; then
+        echo "✗ $u 的 .asip-bak 与当前单元不一致，拒绝恢复" >&2
+        return 1
+      fi
+    else
+      echo "✗ 找不到待恢复的单元文件: $f" >&2
+      return 1
+    fi
+  done
+
+  for u in $UNITS; do
+    f="$ASIP_UNIT_DIR/$u"
+    if [ -L "$f" ]; then
+      # 同目录 mv 原子替换 /dev/null 链接，不先 rm，避免留下缺失窗口。
+      _as_root mv -f "$f.asip-bak" "$f" || {
+        echo "✗ 恢复 $u 失败" >&2
+        return 1
+      }
+    elif [ -e "$f.asip-bak" ]; then
+      # 上次 stop 在 cp 后、安装屏蔽链接前中断；原文件仍完整，清理重复备份。
+      _as_root rm -f "$f.asip-bak" || {
+        echo "✗ 清理 $u 的重复备份失败" >&2
+        return 1
+      }
+    fi
+  done
+  return 0
+}
+
+_cmd_warp_unlocked() {
   case "${1:-status}" in
     stop)
+      _warp_mask_units --check || { echo "✗ WARP unit 备份状态预检失败，未停止线路" >&2; return 1; }
       echo "→ 切 opencode 出口到轮换池 proxy"
-      _singbox PUT /proxies/$ASIP_WARP_SELECTOR '{"name":"proxy"}' >/dev/null
-      # Restart=always 会让 stop 后 5s 重生；systemctl mask 会因单元文件已存在而失败，
-      # 直接把单元文件覆盖成 /dev/null 软链才是有效屏蔽（原文件内容见下方 start 的还原）。
+      _singbox PUT /proxies/$ASIP_WARP_SELECTOR '{"name":"proxy"}' >/dev/null || { echo "✗ selector 切换到 proxy 失败，拒绝停止 WARP" >&2; return 1; }
+      # Restart=always 会让 stop 后 5s 重生；备份与屏蔽作为一个批次处理。
       echo "→ 停止并屏蔽 WARP 隧道"
-      _sctl stop $UNITS 2>/dev/null
-      for u in $UNITS; do
-        f="$ASIP_UNIT_DIR/$u"
-        # 备份失败必须中止：原本行之后无条件 ln -sf /dev/null，cp 失败时
-        # 单元内容被覆盖且没有备份 —— 20 条隧道再也起不来，start 也还原不了
-        # （它靠 .asip-bak 判断），而且全程报成功。
-        if [ -e "$f" ] && [ ! -L "$f" ]; then
-          _as_root cp "$f" "$f.asip-bak" || { echo "✗ 备份 $u 失败，拒绝屏蔽" >&2; return 1; }
+      if ! _sctl stop $UNITS 2>/dev/null; then
+        echo "✗ 停止 WARP 单元失败，尝试恢复运行态" >&2
+        _sctl start $UNITS >/dev/null 2>&1 || echo "✗ stop 失败后的启动回滚也失败；出口保持 proxy" >&2
+        return 1
+      fi
+      if ! _warp_mask_units; then
+        echo "✗ 批量屏蔽失败，尝试恢复所有单元并启动" >&2
+        if _warp_restore_units && _sctl daemon-reload && _sctl start $UNITS; then
+          echo "✓ 已回滚到未屏蔽状态（出口保持 proxy）" >&2
+        else
+          echo "✗ stop 回滚不完整；出口保持 proxy，请检查每条 .asip-bak 与 unit" >&2
         fi
-        _as_root ln -sf /dev/null "$f" || return 1
-      done
-      _sctl daemon-reload
+        return 1
+      fi
+      if ! _sctl daemon-reload; then
+        echo "✗ systemd daemon-reload 失败，尝试恢复所有单元并启动" >&2
+        if _warp_restore_units && _sctl daemon-reload && _sctl start $UNITS; then
+          echo "✓ 已回滚到未屏蔽状态（出口保持 proxy）" >&2
+        else
+          echo "✗ stop 回滚不完整；出口保持 proxy，请检查每条 .asip-bak 与 unit" >&2
+        fi
+        return 1
+      fi
       sleep 1
       echo "WARP:   $(_sctl is-active $UNITS 2>/dev/null | tr '\n' ' ')"
       echo "出口:   $(_exit_now)"
       ;;
     start)
-      echo "→ 解除屏蔽并启动 WARP 隧道"
-      for u in $UNITS; do
-        f="$ASIP_UNIT_DIR/$u"
-        if [ -L "$f" ] && [ -f "$f.asip-bak" ]; then
-          _as_root rm -f "$f" || return 1
-          _as_root mv "$f.asip-bak" "$f" || return 1
+      echo "→ 先将出口切到 proxy，再恢复并启动 WARP 隧道"
+      _singbox PUT /proxies/$ASIP_WARP_SELECTOR '{"name":"proxy"}' >/dev/null || { echo "✗ selector 切换到 proxy 失败，拒绝恢复 WARP" >&2; return 1; }
+      if ! _warp_restore_units; then
+        echo "✗ 批量恢复失败，尝试重新屏蔽已恢复单元" >&2
+        if ! _sctl stop $UNITS >/dev/null 2>&1; then
+          echo "✗ 无法确认所有 WARP 单元已停止；不继续屏蔽，保留 unit 文件以便恢复（出口保持 proxy）" >&2
+          return 1
         fi
-      done
-      _sctl daemon-reload
-      _sctl start $UNITS
+        _warp_mask_units && _sctl daemon-reload || echo "✗ start 回滚不完整；出口保持 proxy" >&2
+        return 1
+      fi
+      if ! _sctl daemon-reload; then
+        echo "✗ systemd daemon-reload 失败，尝试恢复到停止/屏蔽状态" >&2
+        if ! _sctl stop $UNITS >/dev/null 2>&1; then
+          echo "✗ 无法确认所有 WARP 单元已停止；不继续屏蔽，保留 unit 文件以便恢复（出口保持 proxy）" >&2
+          return 1
+        fi
+        _warp_mask_units && _sctl daemon-reload || echo "✗ start 回滚不完整；出口保持 proxy" >&2
+        return 1
+      fi
+      if ! _sctl start $UNITS; then
+        echo "✗ 启动 WARP 单元失败，尝试恢复到停止/屏蔽状态" >&2
+        if ! _sctl stop $UNITS >/dev/null 2>&1; then
+          echo "✗ 无法确认所有 WARP 单元已停止；不继续屏蔽，保留 unit 文件以便恢复（出口保持 proxy）" >&2
+          return 1
+        fi
+        _warp_mask_units && _sctl daemon-reload || echo "✗ start 回滚不完整；出口保持 proxy" >&2
+        return 1
+      fi
       sleep 3
       for i in $(seq 1 10); do
         up=$(printf '%s\n' $PORTS | xargs -P10 -I{} sh -c \
@@ -931,7 +1169,7 @@ cmd_warp() {
           if curl -s --max-time 3 --socks5-hostname "$ASIP_SOCKS_HOST:$p" \
                https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q "warp=on"; then
             tag=$(awk -v p="$p" '$2==p {print $1}' <<<"$ASIP_WARP_MEMBERS")
-            _singbox PUT /proxies/$ASIP_WARP_SELECTOR "{\"name\":\"$tag\"}" >/dev/null
+            _singbox PUT /proxies/$ASIP_WARP_SELECTOR "{\"name\":\"$tag\"}" >/dev/null || { echo "✗ selector 切换到 $tag 失败，出口保持原状" >&2; return 1; }
             echo "→ 出口已切到 $tag"
             break
           fi
@@ -942,8 +1180,8 @@ cmd_warp() {
       echo "出口:   $(_exit_now)"
       ;;
     restart)
-      cmd_warp stop
-      cmd_warp start
+      _cmd_warp_unlocked stop || return 1
+      _cmd_warp_unlocked start || return 1
       ;;
     status|'')
       # 逐条带单元名：`is-active` 一次收 44 个参数只回一排字母，配不上号。

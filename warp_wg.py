@@ -20,17 +20,21 @@ WHY detour 绑定具体节点，而不是主池的 7890：
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager, nullcontext
+from typing import Callable
 from pathlib import Path
 
 from asip.atomic_io import write_json
@@ -69,29 +73,318 @@ def state_path() -> Path:
     return PROJECT / ".warp" / "warp_wg_state.json"
 
 
+@contextmanager
+def _file_lock(name: str):
+    """Open a lock relative to a verified .warp dirfd; never follow lock symlinks."""
+    dir_fd = _open_project_directory(PROJECT / ".warp", create=True, secure=True)
+    if dir_fd is None:
+        raise RuntimeError("无法创建或打开安全的 .warp 目录")
+    lock_fd = None
+    try:
+        if not name or name in (".", "..") or os.sep in name or (
+            os.altsep and os.altsep in name
+        ):
+            raise ValueError(f"锁文件名必须是单一路径分量: {name!r}")
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            # Use the verified directory fd through procfs so audit hooks receive
+            # an absolute path. os.open(..., dir_fd=...) emits only the bare name
+            # in its audit event, which is otherwise mistaken for a repo-root write.
+            lock_path = f"/proc/self/fd/{dir_fd}/{name}"
+            lock_fd = os.open(lock_path, flags, 0o600)
+        except OSError as exc:
+            raise RuntimeError(f"拒绝打开不安全的锁文件 .warp/{name}: {exc}") from exc
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError(f"拒绝使用非普通文件或多硬链接锁: .warp/{name}")
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        try:
+            if lock_fd is not None:
+                os.close(lock_fd)
+        finally:
+            os.close(dir_fd)
+
+
+@contextmanager
+def _state_lock():
+    """Serialize WG state read-modify-write operations across processes."""
+    with _file_lock("warp_wg_state.json.lock"):
+        yield
+
+
+@contextmanager
+def _apply_lock():
+    """Serialize full apply planning/registration so devices are not double-registered."""
+    with _file_lock("warp_wg_apply.lock"):
+        yield
+
+
+def _snapshot_files(paths: list[Path]) -> dict[Path, Path | None]:
+    """Create rollback snapshots before an apply publication."""
+    snapshots: dict[Path, Path | None] = {}
+    try:
+        for raw in paths:
+            path = Path(raw)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                snapshots[path] = None
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError(f"拒绝对非普通文件建立 apply 回滚快照: {path}")
+            fd, backup_name = tempfile.mkstemp(
+                prefix=f".{path.name}.rollback-", dir=str(path.parent))
+            os.close(fd)
+            backup = Path(backup_name)
+            if path == state_path():
+                # State readers require st_nlink == 1. A hard-link rollback snapshot
+                # would make our own valid state look unsafe until publication.
+                # Keep the state snapshot on an independent inode.
+                try:
+                    shutil.copy2(path, backup, follow_symlinks=False)
+                    backup_mode = stat.S_IMODE(info.st_mode)
+                    os.chmod(backup, backup_mode | stat.S_IWUSR)
+                    snapshot_fd = os.open(backup, os.O_RDWR | os.O_CLOEXEC)
+                    try:
+                        os.fchmod(snapshot_fd, backup_mode)
+                        os.fsync(snapshot_fd)
+                    finally:
+                        os.close(snapshot_fd)
+                except BaseException:
+                    backup.unlink(missing_ok=True)
+                    raise
+            else:
+                os.unlink(backup_name)
+                os.link(path, backup, follow_symlinks=False)
+            snapshots[path] = backup
+        return snapshots
+    except BaseException:
+        _discard_file_snapshots(snapshots)
+        raise
+
+
+def _discard_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
+    for backup in snapshots.values():
+        if backup is None:
+            continue
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"⚠ 清理 apply 回滚快照失败 {backup}: {exc}", file=sys.stderr)
+
+
+def _restore_file_snapshots(snapshots: dict[Path, Path | None]) -> None:
+    errors = []
+    durability = []
+    for path, backup in reversed(list(snapshots.items())):
+        try:
+            if backup is None:
+                path.unlink(missing_ok=True)
+            else:
+                try:
+                    backup_info = backup.lstat()
+                    path_info = path.lstat()
+                except FileNotFoundError:
+                    os.replace(backup, path)
+                else:
+                    if (backup_info.st_dev, backup_info.st_ino) == (
+                        path_info.st_dev, path_info.st_ino
+                    ):
+                        # Unchanged hard-link snapshots share the original inode.
+                        # rename/replace of two names for the same inode is a no-op
+                        # on Linux, so explicitly unlink the redundant snapshot.
+                        backup.unlink()
+                    else:
+                        os.replace(backup, path)
+        except OSError as exc:
+            errors.append(f"{path}: 文件恢复失败（快照可能仍保留）: {exc}")
+            continue
+        if path.parent.is_dir():
+            try:
+                fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                durability.append(f"{path}: 文件已恢复，但目录 fsync 未确认: {exc}")
+    if errors or durability:
+        details = errors + durability
+        raise RuntimeError("apply 回滚需要核验: " + "; ".join(details))
+
+
 
 
 
 # ---------------------------------------------------------------- WARP 注册
 
-def register_line(i: int, force: bool = False) -> None:
+def _regular_file_exists(
+    path: Path, label: str, secure: bool = False
+) -> bool:
+    """Open without following links; optionally tighten the verified inode to 0600."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RuntimeError(f"拒绝打开不安全的{label}文件: {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError(f"拒绝使用非普通文件或多硬链接{label}: {path}")
+        if secure:
+            os.fchmod(fd, 0o600)
+        return True
+    finally:
+        os.close(fd)
+
+
+def _open_project_directory(
+    path: Path, create: bool = False, secure: bool = False
+) -> int | None:
+    """Return a verified directory fd; caller owns and must close the returned fd."""
+    try:
+        relative = path.relative_to(PROJECT)
+    except ValueError as exc:
+        raise RuntimeError(f"线路目录不在项目目录内: {path}") from exc
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root_fd = os.open(PROJECT, flags)
+    except OSError as exc:
+        raise RuntimeError(f"拒绝使用非普通项目目录: {PROJECT}: {exc}") from exc
+
+    current_fd = root_fd
+    try:
+        for index, part in enumerate(relative.parts):
+            parent_fd = current_fd
+            try:
+                child_fd = os.open(part, flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                if not create:
+                    if current_fd != root_fd:
+                        os.close(current_fd)
+                    os.close(root_fd)
+                    return None
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    # Another creator won; reopen with O_NOFOLLOW and validate.
+                    pass
+                try:
+                    child_fd = os.open(part, flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"拒绝使用并发创建的 symlink/非目录路径: {path}/{part}: {exc}"
+                    ) from exc
+            except OSError as exc:
+                raise RuntimeError(
+                    f"拒绝使用包含 symlink/非目录的线路路径: {path}/{part}: {exc}"
+                ) from exc
+
+            current_fd = child_fd
+            if parent_fd != root_fd:
+                os.close(parent_fd)
+            if create or secure:
+                mode = os.fstat(current_fd).st_mode
+                is_leaf = index == len(relative.parts) - 1
+                # The leaf must be private. Parent directories only need to be
+                # non-writable by group/others so they cannot replace child entries.
+                if is_leaf or mode & 0o022:
+                    os.fchmod(current_fd, 0o700)
+
+        if current_fd == root_fd:
+            return root_fd
+        os.close(root_fd)
+        return current_fd
+    except BaseException:
+        if current_fd != root_fd:
+            try:
+                os.close(current_fd)
+            except OSError:
+                pass
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _line_directory_exists(
+    path: Path, create: bool = False, secure: bool = False
+) -> bool:
+    """Validate a line directory path; bind checks and mode changes to dirfds."""
+    fd = _open_project_directory(path, create=create, secure=secure)
+    if fd is None:
+        return False
+    os.close(fd)
+    return True
+
+
+def _register_line_unlocked(
+    i: int, force: bool = False,
+    on_registration_started: Callable[[int], None] | None = None,
+) -> None:
     """注册一条线的 WARP 设备并生成 WireGuard profile。
 
     每个账号是独立的 Cloudflare 设备，凭据落 `line{i}/`（mode 600，gitignored）。
     已存在则跳过：重复注册会换掉正在使用的密钥，让在跑的隧道直接掉线。
+    on_registration_started 在复用账号或启动新注册命令前调用，
+    让 apply 保守追踪可能产生的 Cloudflare 外部副作用。
     """
     d = line_dir(i)
-    d.mkdir(parents=True, exist_ok=True)
+    # Create each component only after lstat confirms it is not a symlink.
+    # The leaf is private before any credential-producing subprocess starts.
+    _line_directory_exists(d, create=True)
     acc, prof = d / "account.toml", d / "profile.conf"
-    if prof.exists() and not force:
+    account_exists = _regular_file_exists(acc, "WARP account", secure=True)
+    profile_exists = _regular_file_exists(prof, "WARP profile", secure=True)
+    if profile_exists and not force:
         return
     wgcf = _wg()["wgcf_bin"]
     if not os.access(wgcf, os.X_OK):
         raise SystemExit(f"缺少 wgcf 可执行文件: {wgcf}（见 docs/warp-wg-over-proxy.md）")
-    _register_with_backoff(wgcf, acc, line_tag(i))
+    if account_exists and not force:
+        # 上次可能已完成 Cloudflare 注册、但 profile 生成中断；复用账号文件，
+        # 不要重复烧注册额度，也不要把它当成未注册设备。
+        if on_registration_started:
+            on_registration_started(i)
+    else:
+        # Mark the attempt before invoking wgcf: a failed command may still have
+        # completed the remote registration side effect before reporting failure.
+        if on_registration_started:
+            on_registration_started(i)
+        _register_with_backoff(wgcf, acc, line_tag(i))
+        if not _regular_file_exists(acc, "WARP account", secure=True):
+            raise RuntimeError(f"wgcf register 未生成账号文件: {acc}")
     _run([wgcf, "generate", "--config", str(acc), "-p", str(prof)])
-    for p in (acc, prof):
-        os.chmod(p, 0o600)
+    if not _regular_file_exists(acc, "WARP account", secure=True):
+        raise RuntimeError(f"wgcf generate 后账号文件缺失: {acc}")
+    if not _regular_file_exists(prof, "WARP profile", secure=True):
+        raise RuntimeError(f"wgcf generate 未生成 profile 文件: {prof}")
+
+
+
+def register_line(
+    i: int, force: bool = False,
+    on_registration_started: Callable[[int], None] | None = None,
+) -> None:
+    """跨进程串行注册单条线路，apply、CLI 和 daemon 共用同一把 line lock."""
+    line_no = int(i)
+    if line_no < 1:
+        raise ValueError(f"线路编号必须为正整数: {i}")
+    with _file_lock(f"warp_wg_register_line_{line_no}.lock"):
+        return _register_line_unlocked(
+            line_no, force=force,
+            on_registration_started=on_registration_started,
+        )
 
 
 def _register_with_backoff(wgcf: str, acc: Path, tag: str,
@@ -630,10 +923,55 @@ def survey(timeout: float = 20.0, only: list[str] | None = None,
 # ---------------------------------------------------------------- 编排
 
 def _read_state() -> dict:
+    # Use the same nofollow/regular-file validation as apply's generation check.
+    # Atomic replace makes unlocked readers see either the old or new complete file.
     try:
-        return json.loads(state_path().read_text())
-    except (OSError, ValueError):
+        raw = _state_generation()
+    except FileNotFoundError:
+        raw = None
+    if raw is None:
         return {"lines": {}}
+    try:
+        return json.loads(raw)
+    except (UnicodeDecodeError, ValueError):
+        return {"lines": {}}
+
+
+def _state_generation() -> bytes | None:
+    """Read a complete state generation without following links or blocking on special files."""
+    path = state_path()
+    dir_fd = _open_project_directory(path.parent, create=False, secure=False)
+    if dir_fd is None:
+        return None
+    dir_info = os.fstat(dir_fd)
+    if dir_info.st_mode & 0o022:
+        os.close(dir_fd)
+        raise RuntimeError(
+            f"拒绝读取 group/other 可写的 WG state 目录: {path.parent}")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = None
+    try:
+        try:
+            fd = os.open(path.name, flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise RuntimeError(
+                f"拒绝读取不安全的 WG state 文件: {path}: {exc}") from exc
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError(f"拒绝读取非普通文件或多硬链接 WG state: {path}")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dir_fd)
 
 
 def line_nodes() -> dict[str, str]:
@@ -663,7 +1001,7 @@ def _rotation_for(home: dict, pool: list[dict], size: int) -> list[str]:
     return [home["tag"]] + tail[: max(0, size - 1)]
 
 
-def apply(count: int | None = None, nodes: list[str] | None = None,
+def _apply_unlocked(count: int | None = None, nodes: list[str] | None = None,
           start: int = 0, probe: bool = False, dry_run: bool = False,
           publish: bool = True, delays: dict | None = None) -> dict:
     """按「落地节点 × 渠道模式」生成全部线路。
@@ -682,6 +1020,12 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
     两条路径共用后面的注册、写配置、发布步骤 —— 分叉只在这里，因为「选哪个
     节点」是唯一真正不同的地方；把写盘也复制一份，两边就会各自漂移。
     """
+    # Capture the state generation before planning/registration. Rebind/rotate may
+    # proceed during Cloudflare backoff, but a stale apply must not overwrite them.
+    baseline_state = None
+    if not dry_run:
+        with _state_lock():
+            baseline_state = _state_generation()
     wg = _wg()
     families = list(wg.get("families") or ["v6"])
     per = len(families)
@@ -692,24 +1036,6 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
     homes = total // per
     if total <= 0:
         raise SystemExit("线路数为 0：设置 WARP_WG_FAMILIES / WARP_WG_COUNT")
-
-    for i in range(1, total + 1):
-        if not (line_dir(i) / "profile.conf").exists():
-            if dry_run:
-                print(f"[dry-run] 将注册 {line_tag(i)}", file=sys.stderr)
-                continue
-            print(f"注册 {line_tag(i)} …", file=sys.stderr)
-            try:
-                register_line(i)
-            except (RuntimeError, SystemExit) as e:
-                # 半成品目录会让下次 apply 误以为已注册，清掉才能重来。
-                shutil.rmtree(line_dir(i), ignore_errors=True)
-                done = sum(1 for j in range(1, total + 1)
-                           if (line_dir(j) / "profile.conf").exists())
-                raise SystemExit(
-                    f"✗ {line_tag(i)} 注册失败: {e}\n"
-                    f"  已就绪 {done} 条线，可先按 --count {done} 生成配置；"
-                    f" 新设备的注册窗口过去后再补齐。") from e
 
     pool = udp_capable(load_nodes(), probe=probe)
     by_tag = {n["tag"]: n for n in pool}
@@ -751,13 +1077,16 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
         candidate = blocks.plan_lines(
             wg_chans, min(total, len(wg_chans)), rotation_size=rot_size)
         if len(candidate) < total:
-            print(f"  ⚠ WG 渠道去重后只有 {len(candidate)} 条（要 {total} 条）；"
-                  f"按实际条数建线", file=sys.stderr)
-        if candidate:
-            plan = candidate
-            total = len(plan)
-            print(f"  块模型接管分配：{len(plan)} 条渠道 → {total} 条线路",
-                  file=sys.stderr)
+            # CFG / members 与安装脚本仍按请求数量生成端口、selector 和 systemd
+            # 单元。静默缩减只改本函数的 total，会留下「配置声明 N 条、实际只
+            # 生成 M 条」的裂缝；宁可 fail closed，也不能发布半套拓扑。
+            raise SystemExit(
+                f"✗ WG 渠道去重后只有 {len(candidate)} 条（请求 {total} 条）；"
+                f"拒绝部分 apply，请先把 WARP_WG_COUNT / WARP_WG_NODES 调整到可用数量。")
+        plan = candidate
+        total = len(plan)
+        print(f"  块模型接管分配：{len(plan)} 条渠道 → {total} 条线路",
+              file=sys.stderr)
 
     # 选了块模型就不再跑 `assign_nodes`：那是另一套选点逻辑，它算出来的
     # `home_nodes` 一条也不会被用到，但它会先在「可用节点不足」时 SystemExit
@@ -784,49 +1113,168 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
             home_nodes = assign_nodes(
                 usable, homes, start, key=region_key,
                 rank=lambda k: 0 if k in known else 1)
-    state = {"lines": {}, "updated": int(time.time())}
-    for i in range(1, total + 1):
-        group = (i - 1) // per
-        if plan:
-            p = plan[i - 1]
-            home = by_tag[p["node"]]
-            family = p["family"]
-            rotation = p["rotation"]
-        else:
-            home = home_nodes[group]
-            rotation = _rotation_for(home, usable, rot_size)
-            family = families[(i - 1) % per]
-        # 同组的兄弟线错开后备顺序，避免三条线同时跳去同一个节点。
-        off = (i - 1) % per
-        head, tail = rotation[0], rotation[1:]
-        if tail:
-            off %= len(tail)
-            tail = tail[off:] + tail[:off]
-        state["lines"][line_tag(i)] = {
-            "unit": unit_name(i),
-            "port": wg["base_port"] + i - 1,
-            "node": home["tag"],
-            "family": family,
-            "home": home["tag"],
-            "rotation": [head] + tail,
-            # 写成当前时刻而不是 0：daemon 的同块轮回守护用它当「刚动过，先别
-            # 判死」的闸门，0 会让刚 apply 出来的线立刻进入判死计数。
-            "rebind_ts": int(time.time()),
-        }
-        if dry_run:
-            print(f"[dry-run] {line_tag(i)} -> {home['tag']} ({family}, "
-                  f"port {wg['base_port'] + i - 1})")
-            continue
-        write_line(i, home, family=family)
-    if dry_run:
-        return state
+    # 先完成所有候选与数量校验，再注册设备。渠道不足时必须在任何 Cloudflare
+    # 设备注册/凭据落盘之前失败，避免留下本次 apply 不会使用的孤儿 lineN。
+    registered_now: list[int] = []
 
-    # 未启用的线不能进主配置：warp-outbound.json 是线上 sing-box 的唯一出站
-    # 数据源，下一轮订阅刷新就会把这些还没跑起来的端口挂进路由。
-    if publish:
-        refresh_main_outbounds()
-    write_json(str(state_path()), state, mode=0o600, indent=2)
-    return state
+    def _record_registered(line_no: int) -> None:
+        if line_no not in registered_now:
+            registered_now.append(line_no)
+
+    def _warn_registered_devices() -> None:
+        if registered_now:
+            tags = ", ".join(line_tag(n) for n in registered_now)
+            print(
+                "⚠ 以下 Cloudflare 设备可能已注册，但本次 apply 未完成；"
+                f"对应本地目录已保留，不会自动删除外部设备: {tags}",
+                file=sys.stderr,
+            )
+
+    for i in range(1, total + 1):
+        try:
+            line_path = line_dir(i)
+            line_exists = _line_directory_exists(line_path, secure=not dry_run)
+            profile_exists = (
+                _regular_file_exists(
+                    line_path / "profile.conf", "WARP profile", secure=not dry_run)
+                if line_exists else False
+            )
+            if line_exists:
+                _regular_file_exists(
+                    line_path / "account.toml", "WARP account", secure=not dry_run)
+        except BaseException:
+            _warn_registered_devices()
+            raise
+        if not profile_exists:
+            if dry_run:
+                print(f"[dry-run] 将注册 {line_tag(i)}", file=sys.stderr)
+                continue
+            print(f"注册 {line_tag(i)} …", file=sys.stderr)
+            try:
+                register_line(i, on_registration_started=_record_registered)
+            except BaseException as e:
+                # The pre-command callback already marks uncertain external effects.
+                # Account-file presence and interruption are fallback evidence if failure
+                # occurs before that callback can run.
+                interrupted = isinstance(e, KeyboardInterrupt)
+                account_file = line_dir(i) / "account.toml"
+                try:
+                    account_exists = _regular_file_exists(
+                        account_file, "WARP account", secure=True)
+                except (OSError, RuntimeError) as file_error:
+                    account_exists = False
+                    print(f"✗ 注册失败后发现不安全的账号路径: {file_error}",
+                          file=sys.stderr)
+                if account_exists or interrupted:
+                    _record_registered(i)
+                # Only discard a directory when no account may have been registered.
+                # Once account.toml exists (or execution was interrupted), preserve it.
+                if i not in registered_now:
+                    shutil.rmtree(line_dir(i), ignore_errors=True)
+                _warn_registered_devices()
+                if interrupted:
+                    raise
+                done = sum(1 for j in range(1, total + 1)
+                           if (line_dir(j) / "profile.conf").exists())
+                recovery_hint = (
+                    "请核对保留的 account.toml 后再重试。"
+                    if account_exists
+                    else "注册结果可能已在 Cloudflare 侧生效但本地没有 account.toml；"
+                         "重试前请先核实设备清单。"
+                )
+                raise SystemExit(
+                    f"✗ {line_tag(i)} 注册/profile 生成失败: {e}\n"
+                    f"  已就绪 {done} 条线，可先按 --count {done} 生成配置；"
+                    f" {recovery_hint}") from e
+
+    # Registration and planning above may be slow; serialize only the topology
+    # publication so rebind is not blocked by Cloudflare registration backoff.
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_state_lock() if not dry_run else nullcontext())
+        except BaseException:
+            _warn_registered_devices()
+            raise
+        paths = [line_dir(i) / "singbox.json" for i in range(1, total + 1)]
+        if publish and not dry_run:
+            paths.append(PROJECT / ".warp" / "warp-outbound.json")
+        paths.append(state_path())
+        snapshots: dict[Path, Path | None] = {}
+        committed = False
+        try:
+            if not dry_run and _state_generation() != baseline_state:
+                raise RuntimeError(
+                    "WG state changed during apply planning/registration; "
+                    "refusing to publish a stale topology. Re-run apply.")
+            if not dry_run:
+                snapshots = _snapshot_files(paths)
+            state = {"lines": {}, "updated": int(time.time())}
+            for i in range(1, total + 1):
+                group = (i - 1) // per
+                if plan:
+                    p = plan[i - 1]
+                    home = by_tag[p["node"]]
+                    family = p["family"]
+                    rotation = p["rotation"]
+                else:
+                    home = home_nodes[group]
+                    rotation = _rotation_for(home, usable, rot_size)
+                    family = families[(i - 1) % per]
+                # 同组的兄弟线错开后备顺序，避免三条线同时跳去同一个节点。
+                off = (i - 1) % per
+                head, tail = rotation[0], rotation[1:]
+                if tail:
+                    off %= len(tail)
+                    tail = tail[off:] + tail[:off]
+                state["lines"][line_tag(i)] = {
+                    "unit": unit_name(i),
+                    "port": wg["base_port"] + i - 1,
+                    "node": home["tag"],
+                    "family": family,
+                    "home": home["tag"],
+                    "rotation": [head] + tail,
+                    # 写成当前时刻而不是 0：daemon 的同块轮回守护用它当「刚动过，先别
+                    # 判死」的闸门，0 会让刚 apply 出来的线立刻进入判死计数。
+                    "rebind_ts": int(time.time()),
+                }
+                if dry_run:
+                    print(f"[dry-run] {line_tag(i)} -> {home['tag']} ({family}, "
+                          f"port {wg['base_port'] + i - 1})")
+                    continue
+                write_line(i, home, family=family)
+            if dry_run:
+                return state
+
+            # 未启用的线不能进主配置：warp-outbound.json 是线上 sing-box 的唯一出站
+            # 数据源，下一轮订阅刷新就会把这些还没跑起来的端口挂进路由。
+            if publish:
+                refresh_main_outbounds()
+            write_json(str(state_path()), state, mode=0o600, indent=2)
+            committed = True
+            return state
+        except BaseException as exc:
+            _warn_registered_devices()
+            if snapshots:
+                try:
+                    _restore_file_snapshots(snapshots)
+                except Exception as rollback_error:
+                    raise RuntimeError(
+                        f"apply 失败；文件回滚需要核验: {rollback_error}") from exc
+            raise
+        finally:
+            if committed:
+                _discard_file_snapshots(snapshots)
+
+
+def apply(count: int | None = None, nodes: list[str] | None = None,
+          start: int = 0, probe: bool = False, dry_run: bool = False,
+          publish: bool = True, delays: dict | None = None) -> dict:
+    # Dry-run must not create a lock file or .warp directory.
+    args = (count, nodes, start, probe, dry_run, publish, delays)
+    if dry_run:
+        return _apply_unlocked(*args)
+    with _apply_lock():
+        return _apply_unlocked(*args)
 
 
 def rebind(i: int, probe: bool = False) -> str | None:
@@ -835,47 +1283,48 @@ def rebind(i: int, probe: bool = False) -> str | None:
     重启留给调用方：daemon 要按自己的并发锁与在途连接判定来重启，CLI 的
     rotate 则立刻重启。两处共用这一个「换节点」原语，避免两份选点逻辑漂移。
     """
-    st = _read_state()
-    line = st.setdefault("lines", {}).setdefault(line_tag(i), {
-        "unit": unit_name(i), "port": _wg()["base_port"] + i - 1,
-        "family": line_family(i), "rotation": [],
-    })
-    pool = {n["tag"]: n for n in udp_capable(load_nodes())}
-    rot = [t for t in (line.get("rotation") or []) if t in pool]
-    cur = line.get("node")
-    if cur in rot:
-        k = rot.index(cur)
-        rot = rot[k + 1:] + rot[:k]
-    # 兄弟线占着的节点排到最后：rotation 是每条线一份**同一份全序**，批量换
-    # 节点（同块轮回一次处理整池）时所有线都会先撞排序第一的那个 —— 实测
-    # 2026-11-10 15 条线全被换到 bilibili-image-cdn.juhazf.cn:50011-any，
-    # 出口清一色 ORD，单节点故障就是 15 条一起死。占用集合每次现读、逐线
-    # 更新（write_json 已落盘），后面的线自然避开。池子真不够时才允许重复。
-    try:
-        busy = {n for t, n in line_nodes().items() if t != line_tag(i) and n}
-    except Exception:
-        busy = set()
-    ordered = ([t for t in rot if t not in busy]
-               + [t for t in rot if t in busy])
-    for tag in ordered:
-        if tag == cur:
-            continue
-        if probe and not probe_node_tcp(pool[tag]):
-            continue
-        # family 用**当前配置声明的值**，不用状态表里的 `line["family"]`：
-        # 后者是上一次 `apply()` 的快照，改过拓扑（如 `WARP_WG_FAMILIES`
-        # 从 `v4,v6,v6,v6` 变成 `v6`）之后它就是旧世代残留。实测远端
-        # 2026-11-05：状态表记 WG-1/2/3 为 v4，而 `.env` 是 `v6` —— rebind
-        # 按状态表重写，把 line2/line3 写回了 `prefer_ipv4`，v4 出口只由
-        # colo 决定 ⇒ 三条线撞成同一个 `104.28.205.117`。
-        # `line_family(i)` 与 `apply()` 的取值口径完全一致。
-        write_line(i, pool[tag], family=line_family(i))
-        line["node"] = tag
-        line["rebind_ts"] = int(time.time())
-        st["updated"] = int(time.time())
-        write_json(str(state_path()), st, mode=0o600, indent=2)
-        return tag
-    return None
+    with _state_lock():
+        st = _read_state()
+        line = st.setdefault("lines", {}).setdefault(line_tag(i), {
+            "unit": unit_name(i), "port": _wg()["base_port"] + i - 1,
+            "family": line_family(i), "rotation": [],
+        })
+        pool = {n["tag"]: n for n in udp_capable(load_nodes())}
+        rot = [t for t in (line.get("rotation") or []) if t in pool]
+        cur = line.get("node")
+        if cur in rot:
+            k = rot.index(cur)
+            rot = rot[k + 1:] + rot[:k]
+        # 兄弟线占着的节点排到最后：rotation 是每条线一份**同一份全序**，批量换
+        # 节点（同块轮回一次处理整池）时所有线都会先撞排序第一的那个 —— 实测
+        # 2026-11-10 15 条线全被换到 bilibili-image-cdn.juhazf.cn:50011-any，
+        # 出口清一色 ORD，单节点故障就是 15 条一起死。占用集合每次现读、逐线
+        # 更新（write_json 已落盘），后面的线自然避开。池子真不够时才允许重复。
+        try:
+            busy = {n for t, n in line_nodes().items() if t != line_tag(i) and n}
+        except Exception:
+            busy = set()
+        ordered = ([t for t in rot if t not in busy]
+                   + [t for t in rot if t in busy])
+        for tag in ordered:
+            if tag == cur:
+                continue
+            if probe and not probe_node_tcp(pool[tag]):
+                continue
+            # family 用**当前配置声明的值**，不用状态表里的 `line["family"]`：
+            # 后者是上一次 `apply()` 的快照，改过拓扑（如 `WARP_WG_FAMILIES`
+            # 从 `v4,v6,v6,v6` 变成 `v6`）之后它就是旧世代残留。实测远端
+            # 2026-11-05：状态表记 WG-1/2/3 为 v4，而 `.env` 是 `v6` —— rebind
+            # 按状态表重写，把 line2/line3 写回了 `prefer_ipv4`，v4 出口只由
+            # colo 决定 ⇒ 三条线撞成同一个 `104.28.205.117`。
+            # `line_family(i)` 与 `apply()` 的取值口径完全一致。
+            write_line(i, pool[tag], family=line_family(i))
+            line["node"] = tag
+            line["rebind_ts"] = int(time.time())
+            st["updated"] = int(time.time())
+            write_json(str(state_path()), st, mode=0o600, indent=2)
+            return tag
+        return None
 
 
 def validate_bindings(probe: bool = False) -> list[str]:
@@ -916,7 +1365,7 @@ def rotate(i: int, probe: bool = False, dry_run: bool = False) -> dict:
 
 
 def status() -> None:
-    st = json.loads(state_path().read_text()) if state_path().exists() else {"lines": {}}
+    st = _read_state()
     # 状态文件才是权威：管理机上不该为了看一眼线路而导出 WARP_WG_*。
     idxs = (sorted(int(t.rsplit("-", 1)[-1]) for t in st["lines"])
             or range(1, _wg()["count"] + 1))

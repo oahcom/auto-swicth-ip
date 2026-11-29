@@ -5376,14 +5376,50 @@ def _rehome_one(tag: str, node: str | None) -> str:
         # 线全写成 `prefer_ipv4`，v4 出口只由 colo 决定 ⇒ 三条线挤成同一个
         # `104.28.205.117`（实测；既定事实第 27 条：v4 渠道数不应超过 colo 数）。
         # `write_line(family=None)` 自身也按 `line_family(i)` 算，与 apply 同源。
-        warp_wg.write_line(int(m["index"]), nodes[node],
-                           family=m.get("family"))
-        st = warp_wg._read_state()
-        line = (st.get("lines") or {}).get(tag)
-        if isinstance(line, dict):
+        # Keep the line config and its state record in the same critical section.
+        # apply's final generation check uses this lock; an unlocked daemon writer
+        # could otherwise land between that check and publication.
+        with warp_wg._state_lock():
+            raw_state = warp_wg._state_generation()
+            if raw_state is None:
+                raise RuntimeError("WG state 文件缺失，拒绝重定位")
+            try:
+                st = json.loads(raw_state)
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise RuntimeError("WG state 文件损坏，拒绝重定位") from exc
+            lines = st.get("lines") if isinstance(st, dict) else None
+            if not isinstance(lines, dict):
+                raise RuntimeError("WG state 缺少有效 lines 映射，拒绝重定位")
+            line = lines.get(tag)
+            if line is None and m.get("backfill_for"):
+                # Backfill lines are freshly registered and intentionally have no
+                # state row yet. Seed a complete generation record before publishing.
+                index = int(m["index"])
+                family = m.get("family") or warp_wg.line_family(index)
+                rotation_size = max(1, int(warp_wg._wg().get("rotation_size") or 8))
+                rotation = warp_wg._rotation_for(
+                    nodes[node], list(nodes.values()), rotation_size)
+                line = {
+                    "unit": warp_wg.unit_name(index),
+                    "port": warp_wg._wg()["base_port"] + index - 1,
+                    "node": node,
+                    "family": family,
+                    "home": node,
+                    "rotation": rotation,
+                    "rebind_ts": int(time.time()),
+                }
+                lines[tag] = line
+            if not isinstance(line, dict):
+                # A config-only rehome would leave the state generation unchanged;
+                # apply could then publish a stale topology over this daemon write.
+                raise RuntimeError(f"{tag} 缺少有效 WG state 记录，拒绝只写线路配置")
+            warp_wg.write_line(int(m["index"]), nodes[node],
+                               family=m.get("family"))
             line["node"] = node
             line["rebind_ts"] = int(time.time())
-            warp_wg.write_json(str(warp_wg.state_path()), st, mode=0o600, indent=2)
+            st["updated"] = int(time.time())
+            warp_wg.write_json(
+                str(warp_wg.state_path()), st, mode=0o600, indent=2)
         return "ok"
     except Exception as e:
         log(f"  ✗ 渠道重定位 {tag} -> {node} 失败: {e}")

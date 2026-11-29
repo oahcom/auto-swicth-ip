@@ -112,8 +112,18 @@ WARP_WG_FAMILIES=v4,v6,v6,v6 WARP_WG_NODES=4 \
 `apply` 会跳过已存在的 profile（重复注册会换掉正在使用的密钥，让隧道掉线）。
 
 Cloudflare 对设备注册限流：实测同一窗口到第 10 台返回 `429 Too Many Requests`。
-`register_line` 按 30/90/240s 退避重试，仍失败则删掉半成品目录后退出，并提示
-「已就绪 N 条线，可先按 `--count N` 生成配置」。线路数超过 8 条时分批注册。
+`register_line` 按 30/90/240s 退避重试。若注册成功后 profile 生成/权限设置失败，或注册过程被中断，
+apply 会把 Cloudflare 设备视为「可能已注册」，注册前通过 dirfd/O_NOFOLLOW 逐级验证 `.warp/wglines/lineN` 都不是符号链接；非 dry-run apply 也会收紧已有 group/other 可写的父目录和线路目录，dry-run 不改变目录权限；线路目录为 `0700`，随后尽力将
+`account.toml` 权限收紧到 `0600`；不会自动删除外部设备或凭据，以免丢失恢复所需的账号信息。已有 `account.toml` 但缺少
+profile 时会复用账号文件，不重复注册。只有注册命令尚未开始、且没有账号文件的半成品目录才会清理；一旦 apply 记录注册尝试（在调用注册子进程前），即使命令失败且未落下账号文件，也会按可能存在外部副作用处理。
+状态锁和 apply 锁也通过已验证的 `.warp` dirfd 打开，并经 `/proc/self/fd/<dirfd>/<lock>` 访问；拒绝 symlink、hardlink 和非普通文件，权限修改绑定到 lock fd。该实现依赖 Linux procfs。
+shell lifecycle lock 的 GNU `stat %F` 文件类型检查固定 `LC_ALL=C`，不受操作系统语言环境影响。
+每条线路另有独立跨进程注册锁，apply、CLI 和 daemon 的 `register_line(i)` 共用，避免同一 line 被重复注册。
+WG state 读取也通过项目根 dirfd 逐级验证 `.warp` 父目录，并使用 `dir_fd + O_NOFOLLOW + O_NONBLOCK` 打开 state 文件；再用 `fstat` 拒绝非普通文件和多硬链接，`status`、`rebind`、`rotate`、apply generation check 共用该读取路径。
+state 读取还会拒绝 group/other 可写的 `.warp` 目录，避免其他本地用户替换一个看似普通的 state 文件。daemon 的 WG `_rehome_one` 将线路配置写入与 state 更新放在同一 `_state_lock` 临界区；state 文件缺失或损坏时 fail closed；普通线路缺少记录时返回可重试错误；新建的 backfill 线路仅在已有有效 state 文件和 `lines` 映射时，才初始化完整的 unit/port/node/family/home/rotation 记录后一起发布，确保 state generation 与配置同步变化。
+apply 回滚快照对 state 文件使用独立 inode 的 `copy2` 副本，而不是 hardlink；因此快照存在期间 state 仍保持 `st_nlink == 1`，daemon 读取不会把 apply 自己创建的快照误判为外部硬链接。apply 在开始规划前读取 state generation，并在最终发布锁内复核；若注册/退避期间 rebind/rotate 已改变 state，则拒绝发布旧拓扑。非 dry-run apply 会将既有普通 account/profile 文件 inode 收紧到 `0600`；dry-run 不改变文件权限。
+路径检查使用 dirfd/O_NOFOLLOW，避免其他本地用户通过静态或创建竞争 symlink 逃逸；同一运行账号的恶意并发进程仍属于可信边界，不承诺抵御同 UID 主动替换路径。
+错误信息会提示已就绪的线路数，可先按 `--count N` 生成配置。线路数超过 8 条时分批注册。
 
 ### 3.4 文件布局
 
