@@ -9,11 +9,11 @@
 
 只读探测：每条隧道一次 POST，不切线、不碰生产状态文件。退出码非 0 表示有隧道不可用。
 
-背景：主动轮换此前是盲切（config.warp 注释），因为直连上游会被 403
-FreeTierError 拒掉。实测定位到唯一门控项是请求体里 `read`/`shell` 两个工具
-的逐字定义（消融：含工具 200 / 去工具 403），以及系统提示里的 `<env>` 块和
-**TLS 栈**：同一出口、同一分钟、同一份 body，Bun 200 / curl 429（9router
-commit bfd5ad66 实测）。因此请求必须走 Bun 的 HTTP 栈，不能用 curl。
+背景：主动轮换此前是盲切，因为探针请求可能收到 FreeTierError。按当前策略，
+FreeTierError 无论以 HTTP 403 还是 429 返回，都归为出口 IP 级 rate429；因此探针
+必须尽量复刻生产请求，避免探针自身的请求形态差异污染出口质量判断。实测同一
+出口、同一分钟、同一份 body，Bun 200 / curl 429（9router commit bfd5ad66），
+因此请求必须走 Bun 的 HTTP 栈，不能用 curl。
 
 per-tunnel 是 SOCKS5（1080-1099），Bun fetch 只认 HTTP 代理，故每次探测先在
 本地起一个 CONNECT→SOCKS5 的桥（probe_fetch.mjs 负责 Bun 侧）。会话按「出口 IP」
@@ -55,19 +55,19 @@ UA = "opencode/latest/2.0.26/cli"
 FREEMODEL = "deepseek-v4.1-flash-free"
 URL = "https://opencode.ai/inference/v1/chat/completions"
 # 9router 运行期拼的 ENV_FINGERPRINT_PROMPT（open-sse/utils/opencodeFingerprint.js）。
-# 上游把这一整块当门控项，**缺 heading 行或任一行都回 429 FreeUsageLimitError**——
-# 那个 429 带 Retry-After 到 UTC 零点，看起来像固定时间窗限流，实测与出口 IP
-# 无关。旧版本这里只抄了 4 行（漏掉 heading、git repo、Platform、Prefer tmp），于是
-# 每一条探测都被判 quota，19 条线全被打成坏线。
+# 上游会校验这一整块；缺 heading 行或任一行都可能返回 429 FreeUsageLimitError。
+# 当前策略将 FreeUsageLimitError 统一视为出口 IP 级 rate429，因此探针必须与生产
+# 指纹保持一致，避免请求形态错误造成错误的出口惩罚。旧版本这里只抄了 4 行，
+# 漏掉 heading、git repo、Platform、Prefer tmp，导致探针结果失真。
 # 值取 9router 服务进程的取值：platform = linux、tmp = os.tmpdir()/opencode。
 # --check-fingerprint 会与源码逐行比对。
 # 默认值必须与 9router 生产 marker 完全一致（open-sse/utils/
 # opencodeFingerprint.js 的 OPENCODE_ENV_WORKING_DIR 默认 /home/user/project）。
 # 上游按这一行路径做门控，且是**精确字符串**判定：2026-11-10 实测同一隧道、
 # 同一分钟、同一 session，只把 Working directory 写成 /home/administrator/.9router
-# 就 429 FreeUsageLimitError（伪装成固定时间窗限流，带 Retry-After 到次日），
-# 改成 /home/user/project 立刻 200；把同一个字符串加个后缀 .9router2 也 200 ——
-# 是本机这条路径被拉黑，不是用户名或配额。旧默认值取家目录推导，家目录在
+# 就 429 FreeUsageLimitError（带 Retry-After 到次日），
+# 改成 /home/user/project 立刻 200；把同一个字符串加个后缀 .9router2 也 200。
+# 因此探针必须使用与生产一致的 marker，避免请求差异触发出口级限流判定。旧默认值取家目录推导，家目录在
 # /home/administrator 下的机器（本机、软路由）探测全被判 quota，台账一天烧掉
 # 1.3 万个「从未成功过」的脏 IP，把池子打空、还反过来触发无限换线。探测必须
 # 发与生产同一份 marker，否则测的不是同一条腿。
@@ -601,12 +601,12 @@ def _bun_probe(bun: str, proxy_url: str, sid: str,
 
 
 def classify(status: int | None, head: str) -> str:
-    if "abusive traffic" in head or "FreeTierError" in head:
-        return "flagged"     # 出口 IP 信誉被拉黑 → 换线有效
-    if "Free usage limit reached" in head:
-        return "provider_quota"  # 模型/账号/工作区额度；跨出口实测仍相同，不标脏 IP
-    if "FreeUsageLimitError" in head:
-        return "quota"       # 其余明确 rate-limit 文案仍按出口级限流处理
+    if "FreeTierError" in head:
+        return "quota"       # FreeTierError 即使以 HTTP 403 返回，也按出口 IP 限流处理
+    if "abusive traffic" in head:
+        return "flagged"     # 仅 abusive traffic 属于出口 IP 信誉拦截
+    if "FreeUsageLimitError" in head or "Free usage limit reached" in head or "Rate limit exceeded" in head:
+        return "quota"       # OpenCode Free usage / rate limit 是出口 IP 级限流
     # 200 但没读到 data: ——本质是可用线，只是首个 chunk 比 read 窗口慢
     if status == 200 or head.startswith("data:"):
         return "OK"
@@ -726,7 +726,7 @@ def check_fingerprint() -> int:
         return 1
     text = open(src, encoding="utf-8").read()
     # <env> 块和工具定义一样是上游门控项，而且是**逐行**门控：只要块形状不对就回
-    # 429 FreeUsageLimitError（伪装成每日配额，与出口 IP 无关）。旧版本这里只检查
+    # 429 FreeUsageLimitError（按出口 IP 级 rate429 处理）。旧版本这里只检查
     # 两行 "Working directory / Workspace root folder" 是否存在，于是漏掉 heading、
     # git repo、Platform、Prefer tmp 这四行的漂移一路带到线上 —— 每条探测恒 429，
     # 19 条线全被判坏线，换 IP 换了几千次都是量一个假信号。所以现在整块逐行比。

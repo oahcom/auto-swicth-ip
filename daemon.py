@@ -1154,8 +1154,7 @@ _PROBE_BLOCKED_AT: dict[str, float] = {}
 
 # 只有 quota / flagged 是地址自身的持久结论，参与 IP 惩罚、线回收和渠道锁。
 _WARP_PROBE_PERSISTENT = frozenset({"quota", "flagged"})
-# provider_quota 只需要持久缓存，避免重复探测；它不属于地址级坏结论。
-_WARP_PROBE_CACHED = _WARP_PROBE_PERSISTENT | frozenset({"provider_quota"})
+_WARP_PROBE_CACHED = _WARP_PROBE_PERSISTENT
 
 # OK 单独一档，比瞬时档长、比持久档短。WHY 不能和 unreachable/err 一起按 2min
 # 过期：OK 说的也是地址状态（这格配额此刻能用），而它的重探间隔中位是 212s ——
@@ -1166,14 +1165,12 @@ _WARP_PROBE_CACHED = _WARP_PROBE_PERSISTENT | frozenset({"provider_quota"})
 # `_probe_cache_forget` 立即作废 OK，不依赖本 TTL 兜底。取 600s：命中率已饱和
 # （1200s 只多 0.1 个点），再长只是把「凭旧 OK 选线」的窗口拉宽。
 _WARP_PROBE_OK = frozenset({"OK"})
-# 跨线可复用的结论只包含地址级 OK / rate-limit / reputation；provider_quota
-# 按 tag+IP 缓存，不跨不同出口传播。
+# 跨线可复用的结论均为出口地址级 OK / rate-limit / reputation。
 _WARP_PROBE_ADDRESS_SCOPED = _WARP_PROBE_OK | frozenset({"quota", "flagged"})
 # 正在探测中的 (tag -> ip)：用来量「同一地址是否被多条线同时探」。
 _PROBING_IP: dict[str, str] = {}
 
-# 只有明确出口级结论才映射到 IP 惩罚。provider_quota 不在映射中：它是
-# OpenCode Free 模型/账号/工作区额度，不代表当前出口 IP 已坏。
+# 明确的出口级结论映射到 IP 惩罚。
 _MODEL_VERDICT_BLOCK_KIND = {"quota": "rate429", "flagged": "abuse403"}
 
 
@@ -1186,10 +1183,9 @@ def _probe_ttl(verdict: str, retry_after: float | None = None) -> float:
     """缓存寿命来自最近一次真实模型探测，不由历史 IP 台账决定。"""
     w = _warp()
     if verdict in _WARP_PROBE_CACHED:
-        # 保留配置中的持久结论 TTL；Retry-After 延长 quota / provider_quota
-        # 缓存，不能因缺失响应头把结论缩短成 60s，导致反复探测。
+        # 保留配置中的持久结论 TTL；Retry-After 延长出口 quota 缓存。
         fallback = float(w.get("probe_persistent_ttl_sec", 21600))
-        return max(fallback, float(retry_after or 0.0)) if verdict in ("quota", "provider_quota") else fallback
+        return max(fallback, float(retry_after or 0.0)) if verdict == "quota" else fallback
     if verdict in _WARP_PROBE_OK:
         return float(w.get("probe_ok_ttl_sec", 1800))
     return float(w.get("probe_transient_ttl_sec", 120))
@@ -1372,7 +1368,7 @@ def _probe_cache_put(tag: str, ip: str, verdict: str,
             return False
         key = (tag, ip)
         _WARP_PROBE_SEEN[key] = (verdict, now)
-        if verdict in ("quota", "provider_quota") and retry_after and retry_after > 0:
+        if verdict == "quota" and retry_after and retry_after > 0:
             _PROBE_RETRY_AFTER[key] = float(retry_after)
         else:
             _PROBE_RETRY_AFTER.pop(key, None)
@@ -1540,8 +1536,6 @@ def _warp_ip_refresh_reason(ip: str | None, now: float,
             verdict = _probe_cache_verdict(tag, ip, now)
             return f"模型层 {verdict}" if verdict in _WARP_PROBE_PERSISTENT else "惩罚期"
         verdict = _probe_cache_verdict(tag, ip, now)
-        if verdict == "provider_quota":
-            return ""  # provider/model quota is not an IP refresh reason
         if verdict in _WARP_PROBE_PERSISTENT:
             return ""  # 精确解禁后，缓存旧结论不再驱动刷新
         if verdict == "OK" or verdict is None:
@@ -1550,8 +1544,6 @@ def _warp_ip_refresh_reason(ip: str | None, now: float,
             return ""
         return f"模型层 {verdict}"
     verdict = _probe_cache_verdict(tag, ip, now)
-    if verdict == "provider_quota":
-        return ""  # model/account quota must not trigger per-IP refresh
     if verdict in _WARP_PROBE_PERSISTENT and not _warp_ip_is_blocked(ip, now):
         # 精确解禁已到期：旧结论不再作为低质理由（与 needs_refresh 同源）。
         verdict = None
@@ -2012,7 +2004,7 @@ if _STATE_STORE is not None:
 # "Free usage limit reached. Subscribe to OpenCode Go..."（type 仍是
 # FreeUsageLimitError）。只认旧文案时实测最近 2000 条错误里 1751 条 429 全被
 # 判成「非出口级错误」→ consec_err 恒 0 → 87% 错误率下也永不换线。
-# 两个文案都留：免费层可能按账号/时间灰度高版，不是全局切换。
+# 两个文案都留：上游可能按请求/时段灰度展示不同文案；两者均按出口 IP 级限流处理。
 def _classify_egress_error(body: str | None) -> str | None:
     """把一条错误归为出口级拦截，返回 'abuse403' / 'rate429' / None。
 
@@ -2024,14 +2016,12 @@ def _classify_egress_error(body: str | None) -> str | None:
     """
     if not body:
         return None
+    if "FreeTierError" in body:
+        return "rate429"
     if "abusive traffic" in body:
         return "abuse403"
-    # Explicit Free usage limit reached is model/account/workspace scoped. A different
-    # proxy-pool egress reproduced the same 43,103s Retry-After; do not mark more IPs
-    # as bad. Keep actual Rate limit exceeded wording egress-scoped.
-    if "Free usage limit reached" in body:
-        return None
-    if "Rate limit exceeded" in body or "FreeUsageLimitError" in body:
+    # OpenCode Free usage 429 is出口 IP级限流，必须进入 rate429 惩罚/换线链路。
+    if "FreeUsageLimitError" in body or "Free usage limit reached" in body or "Rate limit exceeded" in body:
         return "rate429"
     return None
 
@@ -2107,8 +2097,8 @@ class ErrorWindow(NamedTuple):
 def get_9router_error_rate(max_backoff_ts: int | None = None) -> ErrorWindow:
     """从 SQLite 读最近 N 个 OpenCode Free 请求，返回 ErrorWindow。
 
-    reject_ratio：最近 REJECT_WINDOW 条中 403 占全部错误的比例。OpenCode 免费层只允许
-    其自家客户端使用，403 FreeTierError 是客户端指纹拒绝，与出口 IP 无关——据此避免无效轮换。
+    reject_ratio：最近 REJECT_WINDOW 条中出口级拒绝占全部错误的比例。FreeTierError
+    即使上游以 HTTP 403 返回，也按 rate429 出口 IP 限流处理；abusive traffic 才是 abuse403。
 
     明确针对 OpenCode Free provider（`requestDetails.provider = "opencode"`）。
     其他免费 provider 不参与切换决策——它们不触发 IP 轮换。
@@ -3050,7 +3040,7 @@ def count_warp_blocked_since(ts: float, limit: int | None = None) -> dict[str, i
     """统计**开始于** ts 之后、opencode 最近 limit 条（默认 RECENT_WINDOW）里的两类出口级拦截。
 
     - abuse403：IP 信誉拦截（"abusive traffic from this IP"）
-    - rate429：IP 级限流（FreeUsageLimitError "Rate limit exceeded"）
+    - rate429：出口 IP 级限流（FreeTierError / FreeUsageLimitError / Rate limit exceeded；HTTP 状态不改变分类）
     - transport：9router Bun 传输悬挂产生的 503（无上游字节）。不是出口级
       证据（sidecar 全局故障也会产生），单独计数供「先探出口再换线」使用，
       不进 consec_err/full_err。
@@ -7573,9 +7563,6 @@ def _probe_one_line(member: dict) -> None:
         with _DRAIN_LOCK:
             _BAD_ON_SLOT.pop(tag, None)
         return
-    if verdict == "provider_quota":
-        log(f"  ⏸ {tag} 命中 OpenCode provider/model quota；保留隧道，不重启、不惩罚 IP")
-        return
     if tag == active:
         _reconnect_warp_now(f"探测失败 {verdict}", time.time())
     else:
@@ -8214,8 +8201,6 @@ def _warp_ip_needs_refresh(ip: str | None, now: float,
         verdict = _probe_cache_verdict(tag, ip, now)
         if verdict == "OK":
             return False
-        if verdict == "provider_quota":
-            return False
         if verdict in _WARP_PROBE_PERSISTENT:
             # Retry-After/惩罚期已经结束时，旧 quota/flagged 不再驱动重启。
             return _warp_ip_is_blocked(ip, now)
@@ -8228,8 +8213,6 @@ def _warp_ip_needs_refresh(ip: str | None, now: float,
     # 通道失明期间例外：那批 unreachable 说的是探测器自己没打通，不是地址被拒
     # （见 `_warp_probe_blind`）—— 照它重启只会白烧隧道与配额。
     verdict = _probe_cache_verdict(tag, ip, now)
-    if verdict == "provider_quota":
-        return False
     if verdict in _WARP_PROBE_PERSISTENT:
         # 精确解禁（Retry-After）可能早于 6h 缓存 TTL 到期：惩罚期已过就不该
         # 再凭旧结论重启，交给下一次模型实测重新判定。
@@ -8913,10 +8896,6 @@ def _warp_model_usable(member: dict, ip: str) -> bool:
             f"（{int(time.time() - hit[1])}s 前落账，跳过实测）"
             f"{_warp_refresh_count_note(tag)}")
         return True
-    if cached == "provider_quota":
-        _PROBE_LAST_VERDICT[tag] = cached
-        log(f"  · {tag} 出口 {ip} 命中 provider/model quota 缓存，跳过探测和隧道回收")
-        return False
     # 负结论：地址已被上游拒绝且封禁仍在生效。
     # 也要看 ban_until：上游给过 Retry-After 时，它可能比缓存 TTL 先到期；
     # 此时必须重探，否则「精确解禁」在模型模式下会被缓存多锁住最多 1.4h。
@@ -9008,8 +8987,8 @@ def _warp_model_usable(member: dict, ip: str) -> bool:
         # 撑过流量的地址同权 —— 实测台账 2945 条里 738 条属于这种「验过没用过」。
         _ledger_mark_probe_ok(ip, now)
     elif verdict in _MODEL_VERDICT_BLOCK_KIND:
-        # 模型层判 quota/flagged 与生产侧 429/403 是同一件事（前者是
-        # FreeUsageLimitError，后者是 abusive traffic），都该落进 blocked 台账：
+        # 模型层判 quota/flagged 与生产侧出口级 rate429/abuse403 对齐：
+        # quota（含 FreeTierError）按出口 IP 限流，flagged（abusive traffic）按 IP 信誉拦截。
         # 光记探测缓存的话，「脏 IP 在探测之前就排除」这条设计对模型模式完全失效。
         # 实测 7 个烧毁段里 648 个 /128 被逐个探测、608 个（94%）判 quota —— 段内
         # 每个新地址都要白烧一格配额才被认出来，而段级静置本可以提前挡住。
@@ -14781,10 +14760,6 @@ def _repair_slot_impl(slot, reason):
         # 只有上游明确拒绝（quota / flagged）才把这条线记脏。unreachable 是
         # 「12 秒内没拿到结论」——慢线握手超时也会这样，记脏等于把好线也封了，
         # 候选会被快速耗光。没结论就只在本轮排除，不进全局惩罚表。
-        if verdict == "provider_quota":
-            _slot_mark(name, "bad", "provider_quota")
-            log("⏸ 槽位 %s 探测到 OpenCode 模型/账号额度耗尽；停止继续消耗出口候选" % name)
-            return
         if verdict in ("quota", "flagged") and new_ip:
             _mark_warp_ip_used(new_ip, time.time(), blocked=True, kind=reason)
         avoid.add(pick)
