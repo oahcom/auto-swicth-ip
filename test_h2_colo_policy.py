@@ -5,11 +5,16 @@ from asip.h2_colo_policy import (
     analyze_log_quality,
     balanced_assignment,
     build_channel_meta,
+    channel_row_colo,
+    merge_channel_probe_health,
+    device_resource_pressure,
+    rebalance_cooldown,
     parse_model_verdict_lines,
     plan_log_rebalance,
     quota_day_start,
     reconcile_baseline_assignments,
     verified_target_nodes,
+    validate_policy_state,
 )
 
 
@@ -144,7 +149,7 @@ class H2ColoLogPolicyTests(unittest.TestCase):
             "WARP-H2-IST-4": {"recent_ok": 3, "recent_quota": 0, "day_ok": 20, "day_quota": 2},
         }
         domains = analyze_log_quality(meta, ev, {r["unit"] for r in rows})
-        plan = plan_log_rebalance(domains, time.time(), 0, underprovisioned_factor=0.5)
+        plan = plan_log_rebalance(domains, time.time(), 0)
         self.assertIsNotNone(plan)
         self.assertEqual(plan["from_domain"], "H2:LAX")
         self.assertEqual(plan["to_domain"], "H2:IST")
@@ -185,23 +190,25 @@ class H2ColoLogPolicyTests(unittest.TestCase):
         self.assertIsNone(plan_log_rebalance(domains, time.time(), 0))
 
 
-    def test_target_nodes_require_stable_ok_tunnel_on_exact_node(self):
+    def test_target_nodes_accept_one_recent_ok_as_low_confidence_seed(self):
         rows = [
             self._row("WARP-H2-IST-72", 72, "IST"),
             self._row("WARP-H2-IST-73", 73, "IST"),
         ]
         meta = build_channel_meta(rows, [], {})
-        now = time.time()
         evidence = {
             "WARP-H2-IST-72": {"recent_ok": 3, "recent_quota": 0, "day_ok": 33, "day_quota": 7},
             "WARP-H2-IST-73": {"recent_ok": 1, "recent_quota": 1, "day_ok": 4, "day_quota": 1},
         }
         domains = analyze_log_quality(meta, evidence, {r["unit"] for r in rows})
-        selected = {"WARP-H2-IST-72": "ist-good", "WARP-H2-IST-73": "ist-not-stable"}
-        node_colos = {"ist-good": "IST", "ist-not-stable": "IST", "lax-good": "LAX"}
+        selected = {"WARP-H2-IST-72": "ist-stable", "WARP-H2-IST-73": "ist-seed"}
+        node_colos = {"ist-stable": "IST", "ist-seed": "IST", "lax-good": "LAX"}
         self.assertEqual(
-            verified_target_nodes(domains, "IST", selected, node_colos),
-            ["ist-good"],
+            verified_target_nodes(
+                domains, "IST", selected, node_colos,
+                selected_counts={"ist-stable": 10, "ist-seed": 0},
+            ),
+            ["ist-stable", "ist-seed"],
         )
         self.assertEqual(verified_target_nodes(domains, "LAX", selected, node_colos), [])
 
@@ -309,3 +316,188 @@ def test_policy_state_writer_emits_parseable_json_with_real_newline(tmp_path):
     assert raw.endswith(b"\n")
     assert not raw.endswith(b"\\n")
     assert json.loads(raw) == expected
+
+
+def test_channel_row_colo_uses_tag_fallback_consistently_for_legacy_rows():
+    assert channel_row_colo({"member_tag": "WARP-H2-IST-12"}) == "IST"
+    assert channel_row_colo({"channel": "WARP-H2-LAX-7", "colo": ""}) == "LAX"
+    assert channel_row_colo({"member_tag": "WARP-H2-IST-12", "colo": "lax"}) == "LAX"
+    assert channel_row_colo({"member_tag": "not-an-h2-tag"}) == ""
+
+
+def test_policy_state_loader_distinguishes_missing_from_corrupt_state():
+    assert validate_policy_state(None, exists=False) == {}
+    assert validate_policy_state({"baseline_assignments": {"tag": "LAX"}}, exists=True) == {
+        "baseline_assignments": {"tag": "LAX"}
+    }
+    for invalid in (None, []):
+        try:
+            validate_policy_state(invalid, exists=True)
+        except ValueError:
+            continue
+        raise AssertionError("corrupt existing state must fail closed")
+
+
+def test_global_low_ok_rate_triggers_even_without_local_colo_threshold():
+    rows = [
+        {"member_tag": "WARP-H2-LAX-1", "index": 1, "colo": "LAX", "unit": "usque-h2-1.service"},
+        {"member_tag": "WARP-H2-LAX-2", "index": 2, "colo": "LAX", "unit": "usque-h2-2.service"},
+        {"member_tag": "WARP-H2-IST-3", "index": 3, "colo": "IST", "unit": "usque-h2-3.service"},
+        {"member_tag": "WARP-H2-IST-4", "index": 4, "colo": "IST", "unit": "usque-h2-4.service"},
+    ]
+    meta = build_channel_meta(rows, [], {})
+    evidence = {
+        "WARP-H2-LAX-1": {"recent_ok": 11, "recent_quota": 89, "day_ok": 11, "day_quota": 89},
+        "WARP-H2-IST-3": {"recent_ok": 3, "recent_quota": 17, "day_ok": 3, "day_quota": 17},
+    }
+    domains = analyze_log_quality(meta, evidence, {r["unit"] for r in rows})
+    assert not domains["H2:LAX"]["low_quality"]
+    assert domains["H2:LAX"]["recent_ok_rate"] > 0.10
+    assert domains["H2:IST"]["recent_ok_rate"] > 0.10
+    assert domains["H2:IST"]["recent_ok_rate"] < 0.20
+    plan = plan_log_rebalance(
+        domains, time.time(), 0, global_min_events=10, global_low_ok_rate=0.20,
+    )
+    assert plan is not None
+    assert plan["trigger"] == "global_ok_rate_pressure"
+    assert plan["from_domain"] == "H2:LAX"
+    assert plan["to_domain"] == "H2:IST"
+    assert plan["tag"] == "WARP-H2-LAX-1"
+    assert plan["global_ok_rate"] < 0.20
+
+
+def test_global_trigger_does_not_move_when_best_candidate_is_not_better():
+    rows = [
+        {"member_tag": "WARP-H2-LAX-1", "index": 1, "colo": "LAX", "unit": "usque-h2-1.service"},
+        {"member_tag": "WARP-H2-LAX-2", "index": 2, "colo": "LAX", "unit": "usque-h2-2.service"},
+        {"member_tag": "WARP-H2-IST-3", "index": 3, "colo": "IST", "unit": "usque-h2-3.service"},
+        {"member_tag": "WARP-H2-IST-4", "index": 4, "colo": "IST", "unit": "usque-h2-4.service"},
+    ]
+    meta = build_channel_meta(rows, [], {})
+    evidence = {
+        "WARP-H2-LAX-1": {"recent_ok": 1, "recent_quota": 9, "day_ok": 1, "day_quota": 9},
+        "WARP-H2-IST-3": {"recent_ok": 1, "recent_quota": 9, "day_ok": 1, "day_quota": 9},
+    }
+    domains = analyze_log_quality(meta, evidence, {r["unit"] for r in rows})
+    assert plan_log_rebalance(
+        domains, time.time(), 0, global_min_events=10, global_low_ok_rate=0.20,
+    ) is None
+
+
+def test_native_probe_requires_three_spaced_failures_before_channel_degradation():
+    state = {}
+    for ts in (100, 400, 700):
+        state, degraded, device_bad = merge_channel_probe_health(
+            state,
+            {"ts": ts, "channels": [
+                {"channel": "WARP-H2-LAX-1", "result": None},
+                {"channel": "WARP-H2-IST-1", "result": {"tls_ms": 120}},
+            ]},
+            now=800,
+        )
+        assert not device_bad
+    assert degraded == {"WARP-H2-LAX-1"}
+
+
+def test_native_probe_stale_data_is_not_channel_failure():
+    state, degraded, device_bad = merge_channel_probe_health(
+        {},
+        {"ts": 100, "channels": [{"channel": "WARP-H2-LAX-1", "result": None}]},
+        now=10000,
+    )
+    assert degraded == set()
+    assert not device_bad
+
+
+def test_native_probe_all_warp_endpoint_failures_pause_policy():
+    state, degraded, device_bad = merge_channel_probe_health(
+        {},
+        {
+            "ts": 1000,
+            "warp_endpoints": [
+                {"endpoint": "162.159.198.3", "tcp_ms": None},
+                {"endpoint": "162.159.198.4", "tcp_ms": None},
+            ],
+            "channels": [{"channel": "WARP-H2-LAX-1", "result": None}],
+        },
+        now=1100,
+    )
+    assert device_bad
+    assert degraded == set()
+
+
+def test_persistent_probe_degradation_is_local_source_trigger():
+    rows = [
+        {"member_tag": "WARP-H2-LAX-1", "index": 1, "colo": "LAX", "unit": "usque-h2-1.service"},
+        {"member_tag": "WARP-H2-LAX-2", "index": 2, "colo": "LAX", "unit": "usque-h2-2.service"},
+        {"member_tag": "WARP-H2-IST-3", "index": 3, "colo": "IST", "unit": "usque-h2-3.service"},
+        {"member_tag": "WARP-H2-IST-4", "index": 4, "colo": "IST", "unit": "usque-h2-4.service"},
+    ]
+    meta = build_channel_meta(rows, [], {})
+    evidence = {
+        "WARP-H2-LAX-2": {"recent_ok": 10, "recent_quota": 0, "day_ok": 10, "day_quota": 0},
+        "WARP-H2-IST-3": {"recent_ok": 1, "recent_quota": 2, "day_ok": 1, "day_quota": 2},
+    }
+    domains = analyze_log_quality(
+        meta, evidence, {r["unit"] for r in rows},
+        probe_degraded_tags={"WARP-H2-LAX-1"},
+    )
+    assert domains["H2:LAX"]["low_quality"]
+    plan = plan_log_rebalance(domains, time.time(), 0)
+    assert plan is not None
+    assert plan["trigger"] == "local_channel_degradation"
+    assert plan["tag"] == "WARP-H2-LAX-1"
+    assert plan["to"] == "IST"
+
+
+def test_global_ok_rate_scales_rebalance_cooldown_with_pressure():
+    assert rebalance_cooldown(1800, 0.30, 0.20) == 1800
+    assert rebalance_cooldown(1800, 0.10, 0.20) == 900
+    assert rebalance_cooldown(1800, 0.00, 0.20) == 450
+    assert rebalance_cooldown(1800, None, 0.20) == 1800
+
+
+def test_entire_native_channel_probe_batch_failure_is_device_level_not_colo_level():
+    _, degraded, device_bad = merge_channel_probe_health(
+        {},
+        {
+            "ts": 1000,
+            "channels": [
+                {"channel": "WARP-H2-LAX-1", "result": None},
+                {"channel": "WARP-H2-IST-2", "result": None},
+            ],
+        },
+        now=1100,
+    )
+    assert device_bad
+    assert degraded == set()
+
+
+def test_host_resource_guard_only_blocks_clear_resource_exhaustion():
+    assert not device_resource_pressure(2.0, 8, 1024 * 1024, 10 * 1024**3)
+    assert device_resource_pressure(40.0, 8, 1024 * 1024, 10 * 1024**3)
+    assert device_resource_pressure(1.0, 8, 128 * 1024, 10 * 1024**3)
+    assert device_resource_pressure(1.0, 8, 1024 * 1024, 128 * 1024**2)
+
+
+def test_single_channel_low_ok_ratio_triggers_local_reallocation_even_with_healthy_siblings():
+    rows = [
+        {"member_tag": "WARP-H2-LAX-1", "index": 1, "colo": "LAX", "unit": "usque-h2-1.service"},
+        {"member_tag": "WARP-H2-LAX-2", "index": 2, "colo": "LAX", "unit": "usque-h2-2.service"},
+        {"member_tag": "WARP-H2-IST-3", "index": 3, "colo": "IST", "unit": "usque-h2-3.service"},
+        {"member_tag": "WARP-H2-IST-4", "index": 4, "colo": "IST", "unit": "usque-h2-4.service"},
+    ]
+    meta = build_channel_meta(rows, [], {})
+    evidence = {
+        "WARP-H2-LAX-1": {"recent_ok": 1, "recent_quota": 9, "day_ok": 1, "day_quota": 9},
+        "WARP-H2-LAX-2": {"recent_ok": 20, "recent_quota": 0, "day_ok": 20, "day_quota": 0},
+        "WARP-H2-IST-3": {"recent_ok": 4, "recent_quota": 1, "day_ok": 4, "day_quota": 1},
+    }
+    domains = analyze_log_quality(meta, evidence, {r["unit"] for r in rows})
+    assert domains["H2:LAX"]["recent_ok_rate"] > 0.5
+    assert domains["H2:LAX"]["low_quality"]
+    plan = plan_log_rebalance(domains, time.time(), 0)
+    assert plan is not None
+    assert plan["trigger"] == "local_channel_degradation"
+    assert plan["tag"] == "WARP-H2-LAX-1"
+    assert plan["to"] == "IST"

@@ -60,11 +60,16 @@ from asip.h2_colo_policy import (
     analyze_log_quality as _analyze_h2_log_quality,
     balanced_assignment as _balanced_h2_assignment,
     build_channel_meta as _build_h2_channel_meta,
+    channel_row_colo as _h2_policy_row_colo,
+    device_resource_pressure as _h2_device_resource_pressure,
     parse_model_verdict_lines as _parse_h2_model_verdict_lines,
+    merge_channel_probe_health as _merge_h2_probe_health,
     plan_log_rebalance as _plan_h2_log_rebalance,
+    rebalance_cooldown as _h2_rebalance_cooldown,
     quota_day_start as _h2_quota_day_start,
     reconcile_baseline_assignments as _reconcile_h2_baseline_assignments,
     verified_target_nodes as _verified_h2_target_nodes,
+    validate_policy_state as _validate_h2_policy_state,
 )
 from asip import config_projection
 from asip.redact import redact_secrets as _redact_secrets
@@ -5437,7 +5442,7 @@ def _h2_policy_apply_move(
 
 
 def _run_h2_colo_rebalance() -> bool:
-    """Log-only quality assessment; move only when a stable target is underused."""
+    """Run guarded H2 channel reallocation from local/global quality evidence."""
     cfg = _warp()
     if not cfg.get("h2_colo_rebalance_enabled", False):
         return False
@@ -5446,14 +5451,8 @@ def _run_h2_colo_rebalance() -> bool:
     pressure = _h2_recent_429_pressure(
         int(cfg.get("h2_colo_rebalance_request_limit", 1000))
     )
-    request_min = int(cfg.get("h2_colo_rebalance_request_min_rows", 100))
-    pressure_min = float(cfg.get("h2_colo_rebalance_min_429_rate", 0.30))
-    pressure_min_span = float(cfg.get("h2_colo_rebalance_min_pressure_span_sec", 300))
-    pressure_ok = bool(
-        pressure and pressure["total"] >= request_min
-        and pressure["rate429"] >= pressure_min
-        and pressure["span_sec"] >= pressure_min_span
-    )
+    global_min_events = int(cfg.get("h2_colo_rebalance_global_min_events", 10))
+    global_low_ok_rate = float(cfg.get("h2_colo_rebalance_global_low_ok_rate", 0.20))
 
     channels_path = os.path.join(_PROJECT, ".warp", "h2", "channels.json")
     rows = _h2_policy_read_json(channels_path, None)
@@ -5474,10 +5473,15 @@ def _run_h2_colo_rebalance() -> bool:
         log(f"⚠ H2 colo 无法确认活跃隧道：{exc}")
         return False
 
-    conflicted_units = _h2_policy_conflicted_units(rows, active_units)
-    now_logs = _h2_policy_model_evidence(now, recent_hours)
-    if not now_logs:
+    active_h2_services = {
+        str(member.get("service") or "")
+        for member in h2_members if member.get("service")
+    }
+    if not active_h2_services.intersection(active_units):
+        log("⚠ H2 colo 暂停动态调整：当前没有活跃 H2 隧道，先排除服务/设备状态异常")
         return False
+
+    conflicted_units = _h2_policy_conflicted_units(rows, active_units)
     target_pools, node_colo = _h2_policy_node_map()
     try:
         selectors = _h2_policy_selector_snapshot(h2_members)
@@ -5485,14 +5489,60 @@ def _run_h2_colo_rebalance() -> bool:
         log(f"⚠ H2 colo 读取 selector 失败，本轮保持原配置：{exc}")
         return False
 
-    meta = _build_h2_channel_meta(rows, [], {})
-    domains = _analyze_h2_log_quality(
-        meta, now_logs["evidence"], active_units,
-        conflicted_units=conflicted_units,
+    state_exists = os.path.exists(_H2_COLO_REBALANCE_STATE)
+    raw_state = _h2_policy_read_json(_H2_COLO_REBALANCE_STATE, None)
+    try:
+        state = _validate_h2_policy_state(raw_state, exists=state_exists)
+    except ValueError as exc:
+        log(f"⚠ H2 colo 状态文件无效，拒绝重建每日基线：{exc}")
+        return False
+
+    # Check host health before interpreting channel quality or moving channels.
+    load1 = None
+    try:
+        load1 = os.getloadavg()[0]
+    except (AttributeError, OSError):
+        pass
+    mem_available_kb = None
+    try:
+        with open("/proc/meminfo", encoding="ascii") as mem_file:
+            for mem_line in mem_file:
+                if mem_line.startswith("MemAvailable:"):
+                    mem_available_kb = int(mem_line.split()[1])
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        disk_free_bytes = shutil.disk_usage(_PROJECT).free
+    except OSError:
+        disk_free_bytes = None
+    if _h2_device_resource_pressure(load1, os.cpu_count(), mem_available_kb, disk_free_bytes):
+        log(
+            f"⚠ H2 colo 暂停动态调整：本机资源压力过高 "
+            f"(load1={load1}, MemAvailable={mem_available_kb}KB, disk_free={disk_free_bytes})"
+        )
+        return False
+
+    probe_path = os.path.join(_PROJECT, ".warp", "channel_latency.json")
+    probe_data = _h2_policy_read_json(probe_path, {})
+    try:
+        previous_probe_ts = float((state.get("probe_health") or {}).get("last_probe_ts") or 0)
+    except (TypeError, ValueError):
+        previous_probe_ts = 0.0
+    probe_health, degraded_tags, device_unhealthy = _merge_h2_probe_health(
+        state.get("probe_health") or {}, probe_data, now,
+        max_age_sec=int(cfg.get("h2_colo_probe_max_age_sec", 7200)),
+        high_latency_ms=float(cfg.get("h2_colo_probe_high_latency_ms", 1500)),
+        required_bad_samples=int(cfg.get("h2_colo_probe_bad_samples", 3)),
+        minimum_bad_span_sec=int(cfg.get("h2_colo_probe_min_bad_span_sec", 600)),
     )
-    state = _h2_policy_read_json(_H2_COLO_REBALANCE_STATE, {})
-    if not isinstance(state, dict):
-        state = {}
+    if device_unhealthy:
+        log("⚠ H2 colo 暂停动态调整：本机/全局探测异常，先排除设备、网卡或探测器故障")
+        return False
+    if float(probe_health.get("last_probe_ts") or 0) > previous_probe_ts:
+        state["probe_health"] = probe_health
+        _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
+
     tags = [str(row.get("member_tag") or row.get("channel") or "")
             for row in rows if row.get("member_tag") or row.get("channel")]
     colos = sorted(target_pools)
@@ -5531,7 +5581,7 @@ def _run_h2_colo_rebalance() -> bool:
         for row in rows:
             tag = str(row.get("member_tag") or row.get("channel") or "")
             target = baseline.get(tag)
-            current = str(row.get("colo") or (tag.split("-")[2] if tag.startswith("WARP-H2-") else "")).upper()
+            current = _h2_policy_row_colo(row)
             if not tag or not target or current == str(target).upper():
                 continue
             pending.append(tag)
@@ -5561,7 +5611,7 @@ def _run_h2_colo_rebalance() -> bool:
             if not node:
                 continue
             row = next((r for r in rows if (r.get("member_tag") or r.get("channel")) == tag), {})
-            old_colo = str(row.get("colo") or tag.split("-")[2]).upper()
+            old_colo = _h2_policy_row_colo(row)
             if _h2_policy_apply_move(
                     tag, baseline[tag], baseline[tag], node, target_pool,
                     old_node, now, daily_reset=True):
@@ -5574,7 +5624,7 @@ def _run_h2_colo_rebalance() -> bool:
             str(r.get("member_tag") or r.get("channel") or "")
             for r in rows
             if (r.get("member_tag") or r.get("channel"))
-            and str(r.get("colo") or "").upper() != str(baseline.get(r.get("member_tag") or r.get("channel"), "")).upper()
+            and _h2_policy_row_colo(r) != str(baseline.get(r.get("member_tag") or r.get("channel"), "")).upper()
         ]
         if not remaining:
             state["quota_day_start_ts"] = day_start
@@ -5585,13 +5635,35 @@ def _run_h2_colo_rebalance() -> bool:
             log(f"🕗 H2 colo 08:00 回归仍有 {len(remaining)} 条待排空/待预载渠道；下轮继续，本轮完成 {moved} 条")
         return bool(moved)
 
-    if not pressure_ok:
+    # Daily baseline maintenance above must not depend on model-log availability.
+    now_logs = _h2_policy_model_evidence(now, recent_hours)
+    if not now_logs:
         return False
+    meta = _build_h2_channel_meta(rows, [], {})
+    domains = _analyze_h2_log_quality(
+        meta, now_logs["evidence"], active_units,
+        conflicted_units=conflicted_units,
+        per_tunnel_min_recent_events=int(cfg.get("h2_colo_rebalance_channel_min_events", 6)),
+        per_tunnel_low_ok_rate=float(cfg.get("h2_colo_rebalance_channel_low_ok_rate", 0.10)),
+        probe_degraded_tags=degraded_tags,
+    )
 
+    ok_events = sum(int(group.get("recent_ok_events") or 0) for group in domains.values())
+    quota_events = sum(int(group.get("recent_quota_events") or 0) for group in domains.values())
+    global_events = ok_events + quota_events
+    global_rate = ok_events / global_events if global_events else None
+    cooldown_rate = global_rate if global_events >= global_min_events else None
+    effective_cooldown = _h2_rebalance_cooldown(
+        int(cfg.get("h2_colo_rebalance_cooldown_sec", 1800)),
+        cooldown_rate,
+        global_low_ok_rate,
+        minimum_factor=float(cfg.get("h2_colo_rebalance_global_min_cooldown_factor", 0.25)),
+    )
     plan = _plan_h2_log_rebalance(
         domains, now, float(state.get("last_move_ts") or 0.0),
-        cooldown_sec=int(cfg.get("h2_colo_rebalance_cooldown_sec", 1800)),
-        underprovisioned_factor=float(cfg.get("h2_colo_rebalance_underprovisioned_factor", 0.5)),
+        cooldown_sec=effective_cooldown,
+        global_min_events=global_min_events,
+        global_low_ok_rate=global_low_ok_rate,
     )
     if not plan:
         if now - float(state.get("last_status_log_ts") or 0.0) >= 1800:
@@ -5602,9 +5674,17 @@ def _run_h2_colo_rebalance() -> bool:
                     f"稳定OK隧道={group['stable_ok_tunnels']},quota-only隧道={group['low_quality_tunnels']},"
                     f"配置冲突排除={group['config_excluded_tunnels']}"
                 )
+            pressure_summary = (
+                f"429={pressure['rate429']:.1%} "
+                f"(最近{pressure['total']}条请求、覆盖{pressure['span_sec']:.0f}s)"
+                if pressure else "429请求压力数据不可用"
+            )
+            ok_events = sum(int(group.get("recent_ok_events") or 0) for group in domains.values())
+            quota_events = sum(int(group.get("recent_quota_events") or 0) for group in domains.values())
+            global_rate = ok_events / (ok_events + quota_events) if ok_events + quota_events else None
+            global_summary = f"全局模型OK率={global_rate:.1%}" if global_rate is not None else "全局模型OK率=无证据"
             log(
-                f"🧭 H2 colo 日志策略：429={pressure['rate429']:.1%} "
-                f"(最近{pressure['total']}条请求、覆盖{pressure['span_sec']:.0f}s)；"
+                f"🧭 H2 colo 日志策略：{pressure_summary}；{global_summary}；"
                 + "；".join(summary) + "；无安全迁移计划"
             )
             state["last_status_log_ts"] = now
@@ -5627,20 +5707,23 @@ def _run_h2_colo_rebalance() -> bool:
         selected_tag: selected.get("selected")
         for selected_tag, selected in selectors.items()
     }
-    verified_nodes = set(_verified_h2_target_nodes(
-        domains, plan["to"], selected_nodes, node_colo,
-    ))
-    target_pool = [
-        n for n in target_pools.get(str(plan["to"]).upper(), [])
-        if n in verified_nodes and n in (selector.get("nodes") or set())
-    ]
     selected_counts = _h2_policy_selected_counts(selectors)
-    node = _h2_policy_choose_node(target_pool, selected_counts)
+    verified_nodes = _verified_h2_target_nodes(
+        domains, plan["to"], selected_nodes, node_colo, selected_counts,
+    )
+    target_pool = [
+        n for n in verified_nodes
+        if n in target_pools.get(str(plan["to"]).upper(), [])
+        and n in (selector.get("nodes") or set())
+    ]
+    # verified_nodes is already ranked by smoothed OK yield, stable confidence,
+    # and then current usage; preserve that order for the actual destination.
+    node = target_pool[0] if target_pool else None
     if not node:
         log(
             f"⚠ H2 Colo 计划 {tag} {plan['from']}→{plan['to']} 未执行："
-            "目标 Colo 没有已由稳定 OK 隧道证明、且预载到该 selector 的节点；"
-            "需等待下一次受控 H2 配置安装，不能直接改 JSON 或重启生产隧道"
+            "目标 Colo 没有已由模型层 OK 证据证明（含单次 OK 低置信度种子）、且预载到该 selector 的节点；"
+            "需等待下一次受控 H2 配置安装，不能直接改 JSON 或重启隧道"
         )
         return False
     if _h2_policy_apply_move(tag, plan["to"], baseline.get(tag, plan["from"]), node, target_pool, old_node, now):
@@ -5652,13 +5735,22 @@ def _run_h2_colo_rebalance() -> bool:
             "source_ok_tunnels": plan["source_ok_tunnels"],
             "source_quota_tunnels": plan["source_quota_tunnels"],
             "target_stable_ok_tunnels": plan["target_stable_ok_tunnels"],
+            "target_recent_ok_events": plan.get("target_recent_ok_events", 0),
+            "trigger": plan.get("trigger", plan.get("reason", "")),
+            "global_ok_rate": plan.get("global_ok_rate"),
+            "source_ok_rate": plan.get("source_ok_rate"),
+            "source_channel_ok_rate": plan.get("source_channel_ok_rate"),
+            "target_ok_rate": plan.get("target_ok_rate"),
         })
         state["history"] = history[-100:]
         state["last_status_log_ts"] = now
         _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
         log(
             f"⇄ H2 Colo 动态迁移：{tag} {plan['from']}→{plan['to']}，"
-            f"节点={node}；源 Colo 保留至少一条，selector 热切、不重启 usque"
+            f"触发={plan.get('trigger', plan['reason'])}，"
+            f"源渠道OK率={plan.get('source_channel_ok_rate', 0):.1%}，"
+            f"目标Colo OK率={plan.get('target_ok_rate', 0):.1%}，节点={node}；"
+            "源 Colo 保留至少一条，selector 热切、不重启 usque"
         )
         return True
     return False
