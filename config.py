@@ -348,7 +348,8 @@ CFG = {
         # shared sing-box preload has passed controlled installation/acceptance.
         "h2_colo_rebalance_enabled": False,
         "h2_colo_probe_interval_sec": 900,
-        "h2_colo_probe_workers": 4,
+        "h2_colo_probe_channel_workers": 8,
+        "h2_colo_probe_warp_workers": 4,
         "h2_colo_probe_timeout_sec": 240,
         "h2_colo_rebalance_recent_hours": 1.0,
         "h2_colo_rebalance_interval_sec": 300,

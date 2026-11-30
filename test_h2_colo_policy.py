@@ -330,7 +330,8 @@ def test_policy_state_loader_distinguishes_missing_from_corrupt_state():
     assert validate_policy_state({"baseline_assignments": {"tag": "LAX"}}, exists=True) == {
         "baseline_assignments": {"tag": "LAX"}
     }
-    for invalid in (None, []):
+    for invalid in (None, [], {"quota_day_start_ts": "not-a-timestamp"},
+                    {"last_move_ts": float("nan")}, {"last_status_log_ts": "inf"}):
         try:
             validate_policy_state(invalid, exists=True)
         except ValueError:
@@ -448,6 +449,7 @@ def test_persistent_probe_degradation_is_local_source_trigger():
     assert plan["trigger"] == "local_channel_degradation"
     assert plan["tag"] == "WARP-H2-LAX-1"
     assert plan["to"] == "IST"
+    assert plan["source_channel_ok_rate"] is None
 
 
 def test_global_ok_rate_scales_rebalance_cooldown_with_pressure():

@@ -5360,6 +5360,7 @@ def _h2_policy_apply_move(
     now: float,
     *,
     daily_reset: bool = False,
+    expected_current_colo: str | None = None,
 ) -> bool:
     """Selector-only H2 Colo move + atomic ledger update; no tunnel/unit restart."""
     import copy
@@ -5378,6 +5379,8 @@ def _h2_policy_apply_move(
             row = rows[idx]
             current_colo = str(row.get("colo") or tag.split("-")[2]).upper()
             target_colo = str(target_colo).upper()
+            if expected_current_colo and current_colo != str(expected_current_colo).upper():
+                return False
             if current_colo == target_colo or not target_pool or node not in target_pool:
                 return False
             # Keep at least one ledger channel in every source Colo, including
@@ -5456,7 +5459,8 @@ def _run_native_channel_probe() -> bool:
     probe_output = os.path.join(_PROJECT, ".warp", "channel_latency.json")
     lock_path = os.path.join(_PROJECT, ".warp", "native-channel-probe.lock")
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-    workers = max(1, min(8, int(cfg.get("h2_colo_probe_workers", 4))))
+    channel_workers = max(1, min(8, int(cfg.get("h2_colo_probe_channel_workers", 8))))
+    warp_workers = max(1, min(8, int(cfg.get("h2_colo_probe_warp_workers", 4))))
     timeout_sec = max(60, min(600, int(cfg.get("h2_colo_probe_timeout_sec", 240))))
     started_at = time.time()
 
@@ -5468,7 +5472,9 @@ def _run_native_channel_probe() -> bool:
                 log("· H2 原生渠道探测已有批次运行，本轮跳过")
                 return False
             completed = subprocess.run(
-                [sys.executable, probe_script, "health", "-n", "1", "--workers", str(workers)],
+                [sys.executable, probe_script, "health", "-n", "1",
+                 "--channel-workers", str(channel_workers),
+                 "--warp-workers", str(warp_workers)],
                 capture_output=True, text=True, timeout=timeout_sec,
             )
             if completed.returncode != 0:
@@ -5492,7 +5498,8 @@ def _run_native_channel_probe() -> bool:
             log(
                 "✓ H2 原生渠道探测完成："
                 f"channels={len(data['channels'])}, "
-                f"warp_endpoints={len(data['warp_endpoints'])}, workers={workers}"
+                f"warp_endpoints={len(data['warp_endpoints'])}, "
+                f"channel_workers={channel_workers}, warp_workers={warp_workers}"
             )
             return True
     except subprocess.TimeoutExpired:
@@ -5675,7 +5682,7 @@ def _run_h2_colo_rebalance() -> bool:
             old_colo = _h2_policy_row_colo(row)
             if _h2_policy_apply_move(
                     tag, baseline[tag], baseline[tag], node, target_pool,
-                    old_node, now, daily_reset=True):
+                    old_node, now, daily_reset=True, expected_current_colo=old_colo):
                 selected_counts[old_node] = max(0, selected_counts.get(old_node, 1) - 1)
                 selected_counts[node] = selected_counts.get(node, 0) + 1
                 moved += 1
@@ -5787,7 +5794,10 @@ def _run_h2_colo_rebalance() -> bool:
             "需等待下一次受控 H2 配置安装，不能直接改 JSON 或重启隧道"
         )
         return False
-    if _h2_policy_apply_move(tag, plan["to"], baseline.get(tag, plan["from"]), node, target_pool, old_node, now):
+    if _h2_policy_apply_move(
+        tag, plan["to"], baseline.get(tag, plan["from"]), node,
+        target_pool, old_node, now, expected_current_colo=plan["from"],
+    ):
         state["last_move_ts"] = now
         history = list(state.get("history") or [])
         history.append({
@@ -5806,10 +5816,14 @@ def _run_h2_colo_rebalance() -> bool:
         state["history"] = history[-100:]
         state["last_status_log_ts"] = now
         _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
+        source_channel_rate = plan.get("source_channel_ok_rate")
+        source_channel_rate_text = (
+            f"{source_channel_rate:.1%}" if source_channel_rate is not None else "无模型层样本"
+        )
         log(
             f"⇄ H2 Colo 动态迁移：{tag} {plan['from']}→{plan['to']}，"
             f"触发={plan.get('trigger', plan['reason'])}，"
-            f"源渠道OK率={plan.get('source_channel_ok_rate', 0):.1%}，"
+            f"源渠道OK率={source_channel_rate_text}，"
             f"目标Colo OK率={plan.get('target_ok_rate', 0):.1%}，节点={node}；"
             "源 Colo 保留至少一条，selector 热切、不重启 usque"
         )
@@ -17797,8 +17811,8 @@ def main():
                     last_h2_native_probe = now
 
             # ---- H2 Colo 日志驱动再平衡（每 5 分钟后台评估） ----
-            # 日常迁移要求真实 429 压力 + 模型层 OK/quota 证据；08:00 回归基线
-            # 独立于 429 压力。执行器一轮最多处理少量空闲线，不重启 H2 隧道。
+            # 局部模型层低产出、全局模型层 OK 率下降或持续原生探测劣化可触发评估；
+            # 08:00 回归基线独立执行。执行器一轮最多处理少量空闲线，不重启 H2 隧道。
             if _warp().get("h2_colo_rebalance_enabled", False) and \
                     now - last_h2_colo_rebalance >= float(
                         _warp().get("h2_colo_rebalance_interval_sec", 300)):

@@ -7,6 +7,7 @@ are independent allocation domains (CF:LAX != H2:LAX).
 """
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections import defaultdict
@@ -47,6 +48,19 @@ def validate_policy_state(state: Any, *, exists: bool) -> dict[str, Any]:
         raise ValueError("existing H2 Colo history is not an array")
     if "probe_health" in state and not isinstance(state["probe_health"], dict):
         raise ValueError("existing H2 Colo probe_health is not an object")
+    for key in (
+        "baseline_created_ts", "quota_day_start_ts", "last_daily_reset_ts",
+        "last_move_ts", "last_status_log_ts",
+    ):
+        value = state.get(key)
+        if value is None:
+            continue
+        try:
+            valid_timestamp = math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            valid_timestamp = False
+        if not valid_timestamp:
+            raise ValueError(f"existing H2 Colo state field {key} is not a finite timestamp")
     return state
 
 
@@ -503,12 +517,18 @@ def plan_log_rebalance(
     )
     line_events = int(line.get("recent_ok") or 0) + int(line.get("recent_quota") or 0)
     line_ok_rate = (
-        int(line.get("recent_ok") or 0) / line_events if line_events else -1.0
+        int(line.get("recent_ok") or 0) / line_events if line_events else None
     )
     # Probe degradation is an independent signal; otherwise require the target
     # to outperform the selected source line on model-layer OK yield.
-    if not line.get("probe_degraded") and rate(target) <= line_ok_rate:
+    if not line.get("probe_degraded") and (
+        line_ok_rate is None or rate(target) <= line_ok_rate
+    ):
         return None
+    source_events = int(source.get("recent_ok_events") or 0) + int(
+        source.get("recent_quota_events") or 0
+    )
+    source_ok_rate = rate(source) if source_events else None
     return {
         "action": "move",
         "tag": line["tag"],
@@ -519,7 +539,7 @@ def plan_log_rebalance(
         "reason": trigger,
         "trigger": trigger,
         "global_ok_rate": global_ok_rate,
-        "source_ok_rate": rate(source),
+        "source_ok_rate": source_ok_rate,
         "source_channel_ok_rate": line_ok_rate,
         "target_ok_rate": rate(target),
         "source_ok_tunnels": source.get("recent_ok_tunnels", 0),

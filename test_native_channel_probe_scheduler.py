@@ -20,7 +20,8 @@ def test_native_probe_runs_with_bounded_workers_and_validates_fresh_atomic_outpu
     now = 1_800_000_000.0
     cfg = {
         "h2_colo_rebalance_enabled": True,
-        "h2_colo_probe_workers": 99,
+        "h2_colo_probe_channel_workers": 99,
+        "h2_colo_probe_warp_workers": 3,
         "h2_colo_probe_timeout_sec": 9999,
     }
 
@@ -39,9 +40,37 @@ def test_native_probe_runs_with_bounded_workers_and_validates_fresh_atomic_outpu
         assert daemon._run_native_channel_probe() is True
 
     command = run.call_args.args[0]
-    assert command[2:] == ["health", "-n", "1", "--workers", "8"]
+    assert command[2:] == [
+        "health", "-n", "1", "--channel-workers", "8", "--warp-workers", "3",
+    ]
     assert run.call_args.kwargs["timeout"] == 600
     assert run.call_args.kwargs["capture_output"] is True
+
+
+def test_probe_modes_preserve_independent_default_worker_counts(tmp_path):
+    import importlib.util
+    import sys
+
+    script = Path(daemon._PROJECT) / "tools" / "native_channel_probe.py"
+    spec = importlib.util.spec_from_file_location("native_channel_probe_worker_test", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    output = tmp_path / "channel_latency.json"
+    with (
+        patch.object(module, "OUT", str(output)),
+        patch.object(module, "probe_warp_endpoints", return_value=[]) as endpoints,
+        patch.object(module, "probe_channels", return_value=[]) as channels,
+        patch.object(module, "probe_nodes", return_value=[]) as nodes,
+        patch.object(module, "fmt_table"),
+        patch("builtins.print"),
+    ):
+        with patch.object(sys, "argv", [str(script), "health"]):
+            module.main()
+        endpoints.assert_called_once_with(3, workers=4)
+        channels.assert_called_once_with(1, workers=8)
+        with patch.object(sys, "argv", [str(script), "nodes"]):
+            module.main()
+        nodes.assert_called_once_with(2, workers=12)
 
 
 def test_native_probe_does_not_run_when_rebalance_is_disabled(tmp_path):

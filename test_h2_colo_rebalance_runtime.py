@@ -64,3 +64,22 @@ def test_daily_reset_runs_even_when_model_log_evidence_is_unavailable():
     assert writes[-1]["quota_day_start_ts"] == 100.0
     assert writes[-1]["last_daily_reset_ts"] == 200.0
     assert writes[-1]["daily_reset_remaining"] == []
+
+
+def test_apply_move_rejects_a_stale_plan_when_ledger_source_colo_changed(tmp_path):
+    tag = "WARP-H2-LAX-1"
+    (tmp_path / ".warp" / "h2").mkdir(parents=True)
+    rows = [{"member_tag": tag, "colo": "IST", "unit": "usque-h2-1.service"}]
+    with (
+        patch.object(daemon, "_PROJECT", str(tmp_path)),
+        patch.object(daemon, "_H2_COLO_REBALANCE_FILE_LOCK", str(tmp_path / ".warp" / "h2" / "channels.lock")),
+        patch.object(daemon, "_h2_policy_read_json", return_value=rows),
+        patch.object(daemon, "_h2_policy_write_json") as write_json,
+        patch.object(daemon, "_h2_select") as select,
+    ):
+        assert daemon._h2_policy_apply_move(
+            tag, "SJC", "LAX", "sjc-node", ["sjc-node"], "old-node", 100.0,
+            expected_current_colo="LAX",
+        ) is False
+    write_json.assert_not_called()
+    select.assert_not_called()

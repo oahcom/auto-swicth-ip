@@ -14,7 +14,9 @@
                  IPv6 与 colo。清单来自 .warp/h2/channels.json
 
 输出：.warp/channel_latency.json（含 ts，可增量对比）+ 控制台排行。
-用法：native_channel_probe.py [all|health|nodes|channels|warp-endpoint] [-n 样本数] [--workers 并发数]
+用法：native_channel_probe.py [all|health|nodes|channels|warp-endpoint] [-n 样本数]
+     [--workers 统一兼容参数] [--node-workers N] [--channel-workers N] [--warp-workers N]
+     默认并发：nodes=12、channels=8、warp-endpoints=4；各专项参数独立生效。
 """
 import json
 import re
@@ -142,16 +144,24 @@ def main():
     args = sys.argv[1:]
     mode = "all"
     samples = None
-    workers = 4
+    node_workers = 12
+    channel_workers = 8
+    warp_workers = 4
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("-n", "--workers") and i + 1 < len(args):
-            value = int(args[i + 1])
+        if a in ("-n", "--workers", "--node-workers", "--channel-workers", "--warp-workers") and i + 1 < len(args):
+            value = max(1, min(int(args[i + 1]), 12))
             if a == "-n":
                 samples = max(1, min(value, 5))
+            elif a == "--workers":
+                node_workers = channel_workers = warp_workers = min(value, 8)
+            elif a == "--node-workers":
+                node_workers = value
+            elif a == "--channel-workers":
+                channel_workers = min(value, 8)
             else:
-                workers = max(1, min(value, 8))
+                warp_workers = min(value, 8)
             i += 2
             continue
         if not a.startswith("-") and a in ("all", "health", "nodes", "channels", "warp-endpoint"):
@@ -160,14 +170,14 @@ def main():
 
     result = {"ts": int(time.time())}
     if mode in ("all", "health", "warp-endpoint"):
-        rows = probe_warp_endpoints(samples or 3, workers=workers)
+        rows = probe_warp_endpoints(samples or 3, workers=warp_workers)
         result["warp_endpoints"] = rows
         print("== warp-endpoint TCP/443 (ms, min-of-samples) ==")
         fmt_table(sorted(rows, key=lambda r: (r["tcp_ms"] is None, r["tcp_ms"] or 0)),
                   ["endpoint", "n", "tcp_ms"])
         print()
     if mode in ("all", "nodes"):
-        rows = probe_nodes(samples or 2, workers=workers)
+        rows = probe_nodes(samples or 2, workers=node_workers)
         result["nodes"] = rows
         ok = sorted([r for r in rows if r["tcp_ms"] is not None], key=lambda r: r["tcp_ms"])
         bad = [r for r in rows if r["tcp_ms"] is None]
@@ -177,7 +187,7 @@ def main():
         fmt_table(ok[-10:], ["node", "colo", "tcp_ms", "tls_ms", "probe_ok"])
         print(f"不可达 {len(bad)} 个（详见 JSON）\n")
     if mode in ("all", "health", "channels"):
-        rows = probe_channels(samples or 1, workers=workers)
+        rows = probe_channels(samples or 1, workers=channel_workers)
         result["channels"] = rows
         ok = [r for r in rows if r["result"]]
         ok.sort(key=lambda r: r["result"]["tls_ms"])
