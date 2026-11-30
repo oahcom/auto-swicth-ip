@@ -90,6 +90,27 @@ def _write_raw(data: dict, path: Path = OVERRIDE_PATH) -> None:
             pass
 
 
+def _write_if_unchanged(expected: dict, updated: dict) -> None:
+    """Serialize read-modify-write updates and reject stale snapshots.
+
+    Callers may do expensive preview work before reaching this point. If a
+    concurrent command changed the override file meanwhile, fail closed rather
+    than silently overwriting that command's channel targets.
+    """
+    lock_path = OVERRIDE_PATH.with_suffix(OVERRIDE_PATH.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lock:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            current = _load_raw(OVERRIDE_PATH)
+            if current != expected:
+                raise RuntimeError("渠道目标已被并发修改；本次未覆盖，请重新读取后重试")
+            _write_raw(updated, OVERRIDE_PATH)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def _h2_rows() -> list[dict]:
     path = PROJECT / ".warp" / "h2" / "channels.json"
     try:
@@ -492,13 +513,7 @@ def _mutate(action: str, colo_arg: str, carrier_arg: str,
 
     if os.geteuid() != 0:
         _run(["sudo", "-n", "true"], timeout=15)
-    lock_path = OVERRIDE_PATH.with_suffix(OVERRIDE_PATH.suffix + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+") as lock:
-        os.chmod(lock_path, 0o600)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        _write_raw(updated, OVERRIDE_PATH)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    _write_if_unchanged(raw, updated)
     for c, (before, after) in changes.items():
         print(f"✓ {colo} {c.upper()} 渠道目标: {before} -> {after}")
     try:
@@ -527,6 +542,7 @@ def mutate(action: str, colo: str, carrier: str, count: int = 1) -> int:
     if isinstance(count, bool) or not isinstance(count, int) or count < 0 or count > 512:
         raise ValueError("count 必须在 0..512 之间")
     data = _load_raw(OVERRIDE_PATH)
+    expected = json.loads(json.dumps(data))
     field = FIELDS[carrier]
     existing = (data.get("colos") or {}).get(key) or {}
     if field in existing:
@@ -547,7 +563,7 @@ def mutate(action: str, colo: str, carrier: str, count: int = 1) -> int:
         value = count
     if value > 512: raise ValueError("变更后 count 超过 512 安全上限")
     data.setdefault("colos", {}).setdefault(key, {})[field] = value
-    _write_raw(data, OVERRIDE_PATH)
+    _write_if_unchanged(expected, data)
     return 0
 
 

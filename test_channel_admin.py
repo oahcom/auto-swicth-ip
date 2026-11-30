@@ -69,6 +69,22 @@ def test_channel_admin_add_rm_set_are_atomic_and_independent(tmp_path, monkeypat
     assert json.loads(path.read_text()) == data
 
 
+def test_channel_admin_rejects_stale_read_modify_write(tmp_path, monkeypatch):
+    import pytest
+
+    path = tmp_path / "channel-overrides.json"
+    monkeypatch.setattr(channel_admin, "OVERRIDE_PATH", path)
+    expected = {"version": 1, "colos": {"NRT": {"h2_channels": 2}}}
+    concurrent = {"version": 1, "colos": {"NRT": {"h2_channels": 2, "wg_channels": 3}}}
+    attempted = {"version": 1, "colos": {"NRT": {"h2_channels": 4}}}
+    channel_admin._write_raw(concurrent, path)
+
+    with pytest.raises(RuntimeError, match="并发修改"):
+        channel_admin._write_if_unchanged(expected, attempted)
+
+    assert json.loads(path.read_text()) == concurrent
+
+
 def test_channel_allocator_enablement_is_per_carrier(tmp_path, monkeypatch):
     path = tmp_path / "channel-overrides.json"
     path.write_text(json.dumps({
