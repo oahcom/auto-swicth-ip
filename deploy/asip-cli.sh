@@ -1,4 +1,27 @@
 #!/usr/bin/env bash
+# Channel management is a separate local control path. Load the same project and
+# CLI environment as the daemon before importing config.py (WARP_WG_FAMILIES,
+# ASIP_WARP_BLOCKS, H2 paths, and systemd scope are all environment-driven).
+if [ "${1:-}" = "channel" ] || [ "${1:-}" = "channels" ]; then
+  _ASIP_SCRIPT="$(readlink -f "${BASH_SOURCE[0]}")"
+  _ASIP_ROOT="$(cd "$(dirname "$_ASIP_SCRIPT")/.." && pwd)"
+  if [ -r "$_ASIP_ROOT/.env" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$_ASIP_ROOT/.env"
+    set +a
+  fi
+  ASIP_CLI_ENV="${ASIP_CLI_ENV:-$HOME/.config/asip/cli.env}"
+  if [ -r "$ASIP_CLI_ENV" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$ASIP_CLI_ENV"
+    set +a
+  fi
+  export ASIP_DIR ASIP_PY ASIP_HOME_DIR ASIP_SYSTEMD_SCOPE ASIP_SYSTEM_UNIT_DIR
+  shift
+  exec python3 "$_ASIP_ROOT/tools/channel_admin.py" "$@"
+fi
 # auto-switch-ip 日志快捷命令 —— 用法见 `asip -h`（命令清单只在 _usage 里维护一份）
 #
 # 本脚本不含任何站点设置：日志路径、密钥、Clash API、selector、隧道清单全部来自
@@ -116,6 +139,10 @@ asip — auto-switch-ip 日志与出口诊断
   asip warp status     各隧道状态 + 各自出口 IP + 当前出口
   asip warp ip         出口 IP 使用记录（是否被标记、多久以前）
   asip warp cycles     24h IP 可用周期样本与生效的最小周期
+  asip channel list    列出 CF/H2 与 WG 各 Colo 渠道目标/实测节点
+  asip channel add NRT --carrier cf|wg|both [--count N] [--dry-run]
+  asip channel rm  NRT --carrier cf|wg|both [--count N] [--dry-run]
+  asip channel set NRT --carrier cf|wg|both --count N [--dry-run]
   asip chan            渠道健康：成功率/ban 率/机房/colo/出口段/订阅源（-h 看参数）
   asip chan --html F   同上，输出可直接打开的 HTML
   asip blk             块视图：每个 colo 块有哪些节点、延迟、谁在用

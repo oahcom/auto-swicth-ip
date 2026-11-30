@@ -41,6 +41,9 @@ def isolated(monkeypatch):
     """7 闸沙箱：6 条 WARP 线 + 1 个池闸。"""
     monkeypatch.setattr(daemon.threading, "Thread", _NoopThread)
     monkeypatch.setattr(daemon, "consumer_slots", lambda: list(SLOTS))
+    # The keeper contract is tested with the fallback gate enabled, regardless
+    # of the developer workstation's production feature flag.
+    monkeypatch.setitem(daemon.CFG["warp"], "proxy_fallback_enabled", True)
 
     current = {"slot-%d" % i: ("WARP-%s" % chr(64 + i), "2606:%s::%d" % (chr(97 + i), i))
                for i in range(1, 7)}

@@ -185,7 +185,18 @@ def check_devices(ledger: list[dict]) -> None:
         if not cfg.exists():
             err(f"{r['unit']}: 设备配置缺失 {cfg}")
         held = owner.get(r["device"])
-        if held and held != r["unit"]:
+        # 历史 inactive H2 ledger row 可能保留一个后来交给 active CF 使用的
+        # device。它没有运行进程，不构成设备争用；只有 H2 row 自身 active 时，
+        # 才要求其设备不能被其他 active unit 持有。真实的 active-active 重复
+        # 仍由下面的 device_holders() 全局检查捕获。
+        try:
+            state = subprocess.run(["systemctl", "is-active", r["unit"]],
+                                   capture_output=True, text=True, timeout=5)
+            row_active = state.stdout.strip() == "active"
+        except (OSError, subprocess.TimeoutExpired):
+            # 无法确认 H2 unit 状态时 fail closed，避免把活动争用误判为历史记录。
+            row_active = True
+        if row_active and held and held != r["unit"]:
             err(f"{r['unit']}: 设备 {r['device']} 已被 {held} 占用")
 
     # **设备争用**：一台设备被多个 active 单元持有 = 两个 usque 进程共用

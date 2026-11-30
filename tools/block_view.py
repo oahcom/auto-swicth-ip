@@ -31,13 +31,24 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
-_env = PROJECT / ".env"
-if _env.exists():
-    for _line in _env.read_text().splitlines():
-        _line = _line.strip()
-        if _line and not _line.startswith("#") and "=" in _line:
-            _k, _v = _line.split("=", 1)
-            os.environ.setdefault(_k.strip(), _v.strip())
+def _load_project_env() -> None:
+    """Load the checkout's .env only for direct CLI execution.
+
+    Importing a reporting/probing module must not mutate the caller's process
+    environment; pytest collection and library consumers share that process.
+    """
+    env_file = PROJECT / ".env"
+    if not env_file.exists():
+        return
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+if __name__ == "__main__":
+    _load_project_env()
 
 import warp_blocks  # noqa: E402
 from config import CFG, get_singbox_secret  # noqa: E402

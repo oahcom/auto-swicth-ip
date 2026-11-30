@@ -42,6 +42,9 @@ def _sync_submit_once(key, fn, *a):
 # 不还原的话 `test_daemon_unit.py::test_submit_once_skips_reentry_until_task_
 # finishes` 会红，别的文件的限速断言会静默地跑在「无上限」上。
 _ORIG = {"submit_once": daemon._submit_once,
+         "active_warp_tag": daemon.active_warp_tag,
+         "wait_port_ready": daemon._wait_port_ready,
+         "probe_refresh_egress": daemon._probe_refresh_egress,
          "restart_max_per_minute": W.get("restart_max_per_minute"),
          "restart_max_per_hour_line": W.get("restart_max_per_hour_per_line"),
          "backfill_open": daemon._backfill_open,
@@ -53,6 +56,9 @@ _ORIG = {"submit_once": daemon._submit_once,
 
 def _cleanup_globals():
     daemon._submit_once = _ORIG["submit_once"]
+    daemon.active_warp_tag = _ORIG["active_warp_tag"]
+    daemon._wait_port_ready = _ORIG["wait_port_ready"]
+    daemon._probe_refresh_egress = _ORIG["probe_refresh_egress"]
     W["restart_max_per_minute"] = _ORIG["restart_max_per_minute"]
     W["restart_max_per_hour_line"] = _ORIG["restart_max_per_hour_line"]
     daemon._backfill_open = _ORIG["backfill_open"]
@@ -74,6 +80,10 @@ def _reset():
     W["channel_ban_reset_hour"] = 8
     daemon._WARP_LINE_STATE.clear()
     daemon._NIGHT_LOG_TS.clear()
+    # This suite tests in-memory ban policy, not the live selector API.
+    daemon.active_warp_tag = lambda: None
+    daemon._wait_port_ready = lambda *a, **k: True
+    daemon._probe_refresh_egress = lambda port: "198.51.100.1"
     # `_channel_ban_note` 命中时会 `_submit_once("channel-rehome", ...)` 起一个
     # **后台线程**。测试里不拦它，它就会挑下一个测试跑在半路时才落地，用那个
     # 测试的 stub 写台账 —— 表现为「跑 5 次有 1 次红」。改成同步执行：本文件
@@ -111,12 +121,14 @@ def test_hold_secs_until_next_8am():
     assert abs(daemon._channel_ban_hold_secs(t) - 1800) < 1, "8 点前应只锁 30 分钟"
 
 # ---- 样本与命中 ----
-def test_trim_keeps_today_only():
+def test_trim_keeps_current_quota_day_and_drops_older_samples():
     _reset()
     now = time.mktime((2026, 11, 4, 12, 0, 0, 0, 0, -1))
-    samples = [(now - 60, "quota"), (now - 86400, "quota"), ("bad", "quota")]
+    # The policy retains the current and immediately previous 08:00 quota day;
+    # only the sample two quota days old should be discarded.
+    samples = [(now - 60, "quota"), (now - 2 * 86400, "quota"), ("bad", "quota")]
     kept = daemon._channel_ban_trim(samples, now)
-    assert len(kept) == 1, f"隔天样本与畸形元素都要丢，实际 {kept}"
+    assert len(kept) == 1, f"两天前样本与畸形元素都要丢，实际 {kept}"
     assert kept[0][:3] == [now - 60, now - 60, 1], "裁剪要就地生效且压成一段"
     assert kept[0][3] == "quota"
 

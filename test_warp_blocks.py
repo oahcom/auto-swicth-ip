@@ -134,12 +134,11 @@ def test_v4_block_never_drops_a_node_because_it_failed_once():
     assert v4 == ["ok-v4", "untested", "bad-v4"]
 
 
-def test_h2_carrier_nodes_are_not_wg_channels():
-    """h2 承载的节点不归 WG 线管 —— 它在**排序之前**就该出池。
+def test_h2_proxy_nodes_can_back_native_wg_channels():
+    """carrier 标记代理承载，不等于 WARP 外层隧道类型。
 
-    `apply()` 事后还会按 `carrier != 'h2'` 过滤一遍。若这里先把 h2 节点排进
-    前 `per` 名，过滤后渠道就凭空少几条（实测 NRT 块的前三名全是
-    `bilibili-50037/50041`，过滤后 REG 渠道整个消失）。
+    现网 22 条 native WG 线路均使用 carrier=h2 的代理节点作为 detour；
+    这些节点必须留在 WG 候选池中。
     """
     m = {
         "h1": {"colo": "SJC", "category": "regular", "carrier": "h2"},
@@ -149,7 +148,7 @@ def test_h2_carrier_nodes_are_not_wg_channels():
     }
     chs = wb.channels(cfg(per=2, table=[{"colo": "SJC", "ban_rate": None}]), m,
                       delays={"h1": 1, "h2": 2})
-    assert [c["node"] for c in chs if c["type"] == "v6"] == ["w1", "w2"]
+    assert [c["node"] for c in chs if c["type"] == "v6"] == ["h1", "h2"]
 
 
 def test_channel_tag_is_type_block_index():
@@ -444,22 +443,16 @@ def _ts(hour):
 
 
 # ---------------------------------------------------------------- 两条承载路径
-def test_h2_nodes_are_expanded_as_their_own_channels():
-    """carrier=h2 的节点必须单独展开成 H2 渠道，而不是被 v6 池剔掉。
-
-    实测（2026-11-04）：`deploy/render_h2_lines.py` 只从 `channels()` 里筛
-    `carrier == 'h2'`，而 channels() 的 v6 池把 h2 节点剔得干干净净 —— 于是
-    永远走「块模型未筛出 h2 渠道，改用台账」的兜底，新插进来的订阅节点
-    （哪怕实测能承载 MASQUE）一条也渲染不出去。
-    """
+def test_h2_nodes_can_back_wg_and_h2_channels():
+    """carrier=h2 的代理节点同时进入 WG 候选池与独立 H2 渠道池。"""
     m = nodes_map()
     m["h2a"] = {"colo": "NRT", "category": "regular", "ok": 1, "n": 1,
                 "carrier": "h2"}
     chs = wb.channels(cfg(), m)
     h2 = [c for c in chs if c.get("carrier") == "h2"]
+    wg = [c for c in chs if c["type"] == "v6"]
     assert [c["node"] for c in h2] == ["h2a"]
-    # v6 池仍然不含它（H2 不占 WG 线位）
-    assert "h2a" not in [c["node"] for c in chs if c["type"] == "v6"]
+    assert "h2a" in [c["node"] for c in wg]
 
 
 def test_h2_channel_tag_does_not_collide_with_wg():
@@ -548,3 +541,20 @@ def test_rebind_uses_declared_family_not_stale_state(monkeypatch):
                                             "base_port": 1110})
     ww.rebind(2)
     assert got["f"] == "v6", f"应取声明的 v6，实际 {got}"
+
+
+def test_plan_lines_backfills_after_duplicate_channel():
+    """前 total 个渠道有重复时，继续扫描后续池子补足，不应少建线路。"""
+    chs = [
+        {"colo": "NRT", "family": "v6", "node": "same", "tag": "a",
+         "category": "regular", "nodes": ["same", "backup"]},
+        {"colo": "NRT", "family": "v6", "node": "same", "tag": "b",
+         "category": "regular", "nodes": ["same", "backup"]},
+        {"colo": "SJC", "family": "v6", "node": "other", "tag": "c",
+         "category": "regular", "nodes": ["other", "backup"]},
+    ]
+    plan = wb.plan_lines(chs, total=2, base=7, nodes_map={
+        "same": {}, "backup": {}, "other": {},
+    })
+    assert [row["line"] for row in plan] == [7, 8]
+    assert [row["node"] for row in plan] == ["same", "other"]

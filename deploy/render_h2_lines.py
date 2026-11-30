@@ -22,9 +22,10 @@ WHY 一条线一个 usque 进程：usque 的 SOCKS 出口与设备身份一一�
 不能开两个会话（CF 侧互踢）。所以「渠道数 = usque 进程数 = 设备数」是硬约束，
 不能像 sing-box 那样合并。
 
-块模型里多出来的渠道（新 colo、同 colo 多一条）**自动续号补成员**，设备不够
-时自动调 `deploy/h2-add-devices.sh` 注册（CF 限流约 9 台/窗口，注册到几台用几台，
-下轮再补）。既有成员的编号/顺序一位不动。
+块模型里多出来的渠道（新 colo、同 colo 多一条）按既有最大编号续号。
+生产渲染前必须在 `config.py` 的 `h2_auto_add_approved_channels` 中逐条审批；
+未批准时只允许 `--check`/`--print` 预览，不写文件、不注册设备。
+审批通过后设备不足仍可调 `deploy/h2-add-devices.sh` 注册。既有成员编号/顺序不动。
 
 用法：
     python3 deploy/render_h2_lines.py            # 渲染（会补成员、补设备）
@@ -44,18 +45,20 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
-# 必须先于 `from config import CFG`：config 在 import 时就把环境变量读进 CFG。
-# 生产的 auto-switch-ip.service 用 EnvironmentFile=.env，手跑 python 不经过它，
-# 不补这一步就会用 config.py 的默认值渲染（blocks 关 → 0 条渠道；渠道数 2 而非 3），
-# 产物与生产语义对不上。`.env` 可能不存在（全新 clone）：缺文件就按默认值走，
-# 不能在这里抛 —— 远端第一次部署时 .env 往往还没生成。
-_env_file = PROJECT / ".env"
-if _env_file.exists():
-    for _line in _env_file.read_text().splitlines():
-        _line = _line.strip()
-        if _line and not _line.startswith("#") and "=" in _line:
-            _k, _v = _line.split("=", 1)
-            os.environ.setdefault(_k.strip(), _v.strip())
+def _load_project_env() -> None:
+    """Load .env for direct CLI execution, never as an import side effect."""
+    env_file = PROJECT / ".env"
+    if not env_file.exists():
+        return  # fresh clone: config defaults remain valid
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+if __name__ == "__main__":
+    _load_project_env()
 
 import warp_blocks  # noqa: E402
 from config import CFG, get_singbox_secret  # noqa: E402
@@ -84,10 +87,13 @@ def h2_channels() -> list[dict]:
     当天新发现的块）。轮转保证每个块先各拿一条，再谈第二条。
     """
     nodes_map = warp_blocks.load_map()
-    table = CFG["warp"]["blocks"]["table"]
+    table = warp_blocks.channel_table(CFG, nodes_map)
     blk_pos = {b["colo"]: i for i, b in enumerate(table)}
     out = []
-    for ch in warp_blocks.channels(CFG, nodes_map):
+    # H2 channel targets are managed independently from the WG block allocator.
+    # A manual `asip channel ... --carrier cf` operation must still render H2
+    # members when ASIP_WARP_BLOCKS=0.
+    for ch in warp_blocks.channels(CFG, nodes_map, force=True):
         meta = nodes_map.get(ch["node"]) or {}
         if meta.get("carrier") == "h2":
             ch["carrier"] = "h2"
@@ -97,7 +103,12 @@ def h2_channels() -> list[dict]:
     # 块模型从 block-map 里筛 h2 会随实测表漂移（`merge_h2_blockmap` 只往原有
     # 条目里塞 `h2` 字段，不覆盖 `carrier`），于是同一份台账在某个时点重渲染会
     # 得到 0 条。台账存在时以台账为准 —— 它记录的是线上正在跑的那 19 条。
-    if not out:
+    explicit_h2_targets = {
+        str(colo).upper(): int(row["h2_channels"])
+        for colo, row in warp_blocks.load_channel_overrides().items()
+        if isinstance(row, dict) and "h2_channels" in row
+    }
+    if not out and not explicit_h2_targets:
         ledger_path = PROJECT / ".warp" / "h2" / "channels.json"
         if ledger_path.exists():
             try:
@@ -110,6 +121,13 @@ def h2_channels() -> list[dict]:
                     "node": row.get("node"),
                     "colo": row.get("colo"),
                     "colo_measured": row.get("colo"),
+                    "nodes": list(row.get("pool") or []),
+                    "home_colo": row.get("home_colo"),
+                    "base_colo": row.get("base_colo"),
+                    "base_node": row.get("base_node"),
+                    "base_pool": list(row.get("base_pool") or []),
+                    "colo_rebalanced_at": row.get("colo_rebalanced_at"),
+                    "colo_rebalance_count": row.get("colo_rebalance_count", 0),
                     "carrier": "h2",
                     "index": row.get("index", 0),
                     "family": "v4",
@@ -129,12 +147,13 @@ def h2_channels() -> list[dict]:
     # 从来没被补出来的新 colo。远端 block-map 里有 43 个 h2 节点、8 个 colo，
     # 实际投产的只有块模型那一份。
     have = {c["node"] for c in out}
-    base_cap = int((CFG["warp"].get("blocks") or {}).get("channels_per_block") or 0)
-    # 块表里可以给单个块写 `channels` 覆盖全局值（见 warp_blocks.block_channels）。
-    blk_cap: dict[str, int] = {}
-    for blk in ((CFG["warp"].get("blocks") or {}).get("table") or []):
-        if isinstance(blk, dict) and blk.get("colo") and blk.get("channels") is not None:
-            blk_cap[str(blk["colo"])] = max(0, int(blk["channels"]))
+    base_cap = warp_blocks.channels_per_block(CFG)
+    # 显式 H2 override 是每个 Colo 的总渠道目标；旧静态 `channels` 仍按
+    # regular/irregular 各 N 条兼容。使用合并后的表，支持任意新 Colo。
+    blk_cap: dict[str, int] = {
+        str(blk["colo"]): warp_blocks.block_channels(blk, base_cap, carrier="h2")
+        for blk in table if isinstance(blk, dict) and blk.get("colo")
+    }
     per_colo: dict[str, int] = {}
     for c in out:
         # 台账里的 `colo` 字段是 null（只有 `member_tag` 里有块名），从 tag 兜底，
@@ -158,7 +177,7 @@ def h2_channels() -> list[dict]:
     for colo in sorted(cand):
         cap = blk_cap.get(colo, base_cap)
         for node in sorted(cand[colo]):
-            if cap and per_colo.get(colo, 0) >= cap:
+            if per_colo.get(colo, 0) >= cap:
                 break
             out.append({"tag": f"WARP-H2-{colo}-{nxt}",
                         "node": node, "colo": colo,
@@ -293,7 +312,8 @@ def device_holders(unit_dir: str | Path = "/etc/systemd/system") -> dict[str, li
     return holders
 
 
-def free_devices(unit_dir: str | Path = "/etc/systemd/system") -> list[str]:
+def free_devices(unit_dir: str | Path = "/etc/systemd/system",
+                 repair_links: bool = True) -> list[str]:
     """未被**正在运行**的 systemd 单元占用的设备目录名。
 
     只排除 active 单元：20 个 usque-warp*.service 单元把全部 20 台设备都写进了
@@ -332,12 +352,13 @@ def free_devices(unit_dir: str | Path = "/etc/systemd/system") -> list[str]:
         # 症状与「没有链接」一模一样。断链必须先 unlink 再建，否则 symlink_to
         # 直接抛 FileExistsError。
         link = p / "usque"
-        if not link.exists():
+        if not link.exists() and repair_links:
             try:
                 link.unlink(missing_ok=True)
                 link.symlink_to("../usque/usque")
             except OSError:
                 continue
+        # --print 只预测设备可用性，不修复/创建软链；实际渲染再完成修复。
         all_dev.append(p.name)
     # **多持有者 = 身份已被争用，不可分配**。
     # WHY：`device_holders()` 才能看出「这台设备被两个 active 单元持有」。
@@ -368,27 +389,77 @@ def _member_order(chs: list[dict]) -> tuple[list[tuple[str, str]], list[str]]:
     的话，没有既有成员的 colo 永远渲染不出来（2026-11-05 实测 29 条渠道只有
     19 个成员）。
     """
+    explicit_h2_targets = {
+        str(colo).upper(): int(row["h2_channels"])
+        for colo, row in warp_blocks.load_channel_overrides().items()
+        if isinstance(row, dict) and "h2_channels" in row
+    }
+    # channels.json is the current assignment authority. member_tag/index/port
+    # stay stable, while colo may be temporarily reassigned by the log policy.
+    ledger_colo: dict[str, str] = {}
+    moved = False
+    try:
+        rows = json.loads((PROJECT / ".warp" / "h2" / "channels.json").read_text())
+        for row in rows if isinstance(rows, list) else []:
+            tag = str(row.get("member_tag") or row.get("channel") or "")
+            colo = str(row.get("colo") or "").upper()
+            if tag and colo:
+                ledger_colo[tag] = colo
+            if row.get("base_colo") and colo and str(row.get("base_colo")).upper() != colo:
+                moved = True
+    except (OSError, ValueError, TypeError):
+        pass
+
     order: list[tuple[str, str]] = []
     try:
         wo = json.load(open(PROJECT / ".warp" / "warp-outbound.json"))
         for o in wo:
             t = str(o.get("tag") or "")
             if t.startswith("WARP-H2-"):
-                order.append((t, t.split("-")[2]))
+                tag_colo = t.split("-")[2]
+                order.append((t, ledger_colo.get(t, tag_colo)))
     except (OSError, ValueError, KeyError):
         pass
+    original_order = list(order)
     have: dict[str, int] = {}
     for _, colo in order:
         have[colo] = have.get(colo, 0) + 1
-    want: dict[str, int] = {}
+
+    # Default rendering is non-destructive: keep existing member counts. A
+    # deliberate `asip channel ... --carrier cf` override is authoritative and
+    # may add or remove members. Temporary log-driven moves are preserved for
+    # every Colo without an explicit manual target.
+    want = dict(have)
+    discovered: dict[str, int] = {}
     for ch in chs:
-        want[ch["colo"]] = want.get(ch["colo"], 0) + 1
-    nums = [int(t.rsplit("-", 1)[1]) for t, _ in order
+        colo = str(ch.get("colo") or ch.get("colo_measured") or "").upper()
+        if colo:
+            discovered[colo] = discovered.get(colo, 0) + 1
+            # A newly measured Colo is not an implicit production add. It enters
+            # the member set only after an explicit `asip channel add/set` target.
+            if colo not in have and colo in explicit_h2_targets:
+                want[colo] = min(explicit_h2_targets[colo], discovered[colo])
+    for colo, target in explicit_h2_targets.items():
+        want[colo] = min(max(0, target), discovered.get(colo, 0))
+
+    # Shrink from the tail so stable low-numbered member tags/ports remain fixed.
+    remaining = dict(want)
+    filtered: list[tuple[str, str]] = []
+    for tag, colo in order:
+        if remaining.get(colo, 0) > 0:
+            filtered.append((tag, colo))
+            remaining[colo] -= 1
+    order = filtered
+    have_after: dict[str, int] = {}
+    for _, colo in order:
+        have_after[colo] = have_after.get(colo, 0) + 1
+
+    nums = [int(t.rsplit("-", 1)[1]) for t, _ in original_order
             if t.rsplit("-", 1)[1].isdigit()]
     nxt = max(nums, default=-1) + 1
     added: list[str] = []
     for colo, cnt in want.items():
-        for _ in range(cnt - have.get(colo, 0)):
+        for _ in range(cnt - have_after.get(colo, 0)):
             tag = f"WARP-H2-{colo}-{nxt}"
             nxt += 1
             order.append((tag, colo))
@@ -417,10 +488,46 @@ def node_outbound(tag: str) -> dict:
     return warp_wg.prepare_node(dorm[tag])
 
 
-def render(print_only: bool = False) -> int:
+def _h2_addition_approval(added: list[str], approved: object) -> tuple[bool, list[str]]:
+    """Fail closed unless every new H2 tag is in the explicit config allowlist.
+
+    Environment variables are deliberately not an approval channel: callers
+    must not be able to turn an unreviewed discovery into implicit approval.
+    """
+    allowed = {x.strip() for x in approved if isinstance(x, str) and x.strip()} \
+        if isinstance(approved, (list, tuple, set)) else set()
+    pending = sorted(set(added) - allowed)
+    return not pending, pending
+
+
+def _render_unlocked(print_only: bool = False) -> int:
     chs = h2_channels()
+    if not chs:
+        print("没有 carrier=h2 的渠道（先跑 tools/merge_h2_blockmap.py）",
+              file=sys.stderr)
+        return 1
+
+    # 审批检查必须先于 free_devices()：后者会修复设备软链，属于文件写操作。
+    # 未批准的新渠道在任何设备修复、注册、渲染或生产配置写入前就退出。
+    fixed_order, added_members = _member_order(chs)
+    if added_members:
+        print(f"＋ 新增 {len(added_members)} 条 H2 成员（块模型有、成员表没有）: "
+              f"{' '.join(added_members)}", file=sys.stderr)
+        if not print_only:
+            approved = CFG.get("warp", {}).get("h2_auto_add_approved_channels", [])
+            permitted, pending = _h2_addition_approval(added_members, approved)
+            if not permitted:
+                print(
+                    f"⏸ 拒绝生产渲染：{len(pending)} 条 H2 新渠道尚未逐条审批 "
+                    f"（{' '.join(pending[:12])}{' …' if len(pending) > 12 else ''}）。\n"
+                    "  未写入台账/配置，未注册设备；请先审查节点与模型层证据，\n"
+                    "  再将精确 tag 加入 config.py 的 warp.h2_auto_add_approved_channels。",
+                    file=sys.stderr,
+                )
+                return 1
+
     unit_dir = os.environ.get("ASIP_SYSTEM_UNIT_DIR") or "/etc/systemd/system"
-    free_devs = free_devices(unit_dir)
+    free_devs = free_devices(unit_dir, repair_links=not print_only)
     # 主配置可能还没生成（全新 clone / 远端首次部署）。H2 出站经机场节点，
     # 节点域名只有机场 DoH 解析得了，所以缺主配置时用一个最小 DNS 段兜底，
     # 而不是在这里 FileNotFoundError 把整次渲染打断。
@@ -434,11 +541,6 @@ def render(print_only: bool = False) -> int:
              "path": "/inst", "domain_resolver": "dns-default"},
             {"type": "local", "tag": "dns-default"},
         ]}
-
-    if not chs:
-        print("没有 carrier=h2 的渠道（先跑 tools/merge_h2_blockmap.py）",
-              file=sys.stderr)
-        return 1
 
     # **台账里的设备本来就属于这批线**：原地重渲染换的是节点，不是设备。
     # 只按 `free_devices()` 算容量会得出「空闲 1 台」，n=1，然后被下面的护栏
@@ -468,15 +570,6 @@ def render(print_only: bool = False) -> int:
     devs = list(dict.fromkeys([*saved_dev.values(), *free_devs]))
     free_pool = [d for d in devs if d not in set(saved_dev.values())]
 
-    live_nodes = {}
-    try:
-        _cfg = json.load(open(PROJECT / "singbox-config.json"))
-        live_nodes = {o["tag"]: o for o in _cfg.get("outbounds", [])
-                      if o.get("server") and o.get("server_port")}
-    except (OSError, ValueError, KeyError):
-        pass
-    reach = _alive_many(live_nodes) if live_nodes else {}
-
     # **编号（=端口偏移）是既有部署的一部分，不能重算**。
     # `WARP-H2-<COLO>-<N>` ↔ SOCKS 1180+N，这套映射写进了
     # `.warp/warp-outbound.json` 和主 `opencode-out` 的成员表，daemon 台账
@@ -485,16 +578,34 @@ def render(print_only: bool = False) -> int:
     # 所以：**顺序取既有成员的顺序，只有节点按 colo 池子重选**。
     # 详见 docs/established-facts.md 第 13c 条。
     # 既有成员原序 + 块模型里多出来的渠道自动续号（新 colo 靠这条进线）。
-    fixed_order, added_members = _member_order(chs)
-    if added_members:
-        print(f"＋ 新增 {len(added_members)} 条 H2 成员（块模型有、成员表没有）: "
-              f"{' '.join(added_members)}", file=sys.stderr)
+    # `fixed_order` 已在副作用前确定；既有编号保持不动。
 
-    # 按 colo 建池：该 colo 下所有 h2 渠道的候选节点并集，按可达性排序。
+    live_nodes = {}
+    dormant_nodes = {}
+    try:
+        _cfg = json.load(open(PROJECT / "singbox-config.json"))
+        live_nodes = {o["tag"]: o for o in _cfg.get("outbounds", [])
+                      if o.get("server") and o.get("server_port")}
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        dormant_nodes = {n["tag"]: n for n in json.load(open(PROJECT / "dormant-outbounds.json"))}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    available_nodes = set(live_nodes) | set(dormant_nodes)
+    # Minimal test/development trees may intentionally supply node_outbound via
+    # an injected resolver and have no catalogue files; in that case defer the
+    # existence check to the resolver. Production trees always have one source.
+    filter_to_catalogue = bool(available_nodes)
+    reach = _alive_many(live_nodes) if live_nodes else {}
+
+    # 按 colo 建池：只保留主配置/沉睡池中有真实定义的节点。block-map 可能先于
+    # 订阅配置更新；不能让不存在的节点占用渠道名额或导致整条线被跳过。
     pools_by_colo: dict[str, list[str]] = {}
     for ch in chs:
         pool = _reachable_order(
-            [t for t in (ch.get("nodes") or [ch["node"]]) if t],
+            [t for t in (ch.get("nodes") or [ch["node"]])
+             if t and (not filter_to_catalogue or t in available_nodes)],
             live_nodes, bool(live_nodes), reach)
         if not pool:
             continue
@@ -507,6 +618,23 @@ def render(print_only: bool = False) -> int:
         pools_by_colo[colo] = _reachable_order(
             pools_by_colo[colo], live_nodes, bool(live_nodes), reach)
 
+    # Cross-Colo moves are selector-only at runtime. sing-box cannot append a
+    # new outbound to an existing selector, so every H2 selector must preload
+    # the global H2 node set. The per-member `pool` below intentionally remains
+    # scoped to the assigned Colo; normal same-Colo repair filters to that pool.
+    global_pool: list[str] = []
+    global_selector_pool_enabled = bool(
+        CFG.get("warp", {}).get("h2_colo_global_selector_pool_enabled", False)
+    )
+    if global_selector_pool_enabled:
+        for colo in sorted(pools_by_colo):
+            for node in pools_by_colo[colo]:
+                if node not in global_pool:
+                    global_pool.append(node)
+        # `h2_channels()` supplies configured H2 pools; do not add raw block-map
+        # nodes intentionally excluded from the active channel set.
+        global_pool = _reachable_order(global_pool, live_nodes, bool(live_nodes), reach)
+
     # 想渲染多少条 = 每个 colo「成员数」与「池子大小」取小后求和。
     # 不能拿「块模型渠道去重后的节点数」当上限：同一 colo 的多条线是从
     # 该块**整个池子**里轮转取节点的（`nodes` 是整块池，`per` 只决定渠道数），
@@ -514,8 +642,13 @@ def render(print_only: bool = False) -> int:
     demand: dict[str, int] = {}
     for _, colo in fixed_order:
         demand[colo] = demand.get(colo, 0) + 1
-    want_n = sum(min(cnt, len(pools_by_colo.get(colo) or []))
-                 for colo, cnt in demand.items())
+    missing_pools = sorted({colo for _, colo in fixed_order if not pools_by_colo.get(colo)})
+    if missing_pools and not print_only:
+        print("✗ 拒绝部分渲染：以下 H2 Colo 没有可解析/可用节点池："
+              + ", ".join(missing_pools), file=sys.stderr)
+        return 1
+    want_n = sum(cnt for colo, cnt in demand.items()
+                 if pools_by_colo.get(colo))
     if want_n == 0:
         print(f"⚠ 没有可渲染的渠道（渠道 {len(chs)} 条，成员 {len(fixed_order)} 条）；"
               f"先跑 tools/merge_h2_blockmap.py", file=sys.stderr)
@@ -544,12 +677,16 @@ def render(print_only: bool = False) -> int:
         free_pool = [d for d in devs if d not in set(saved_dev.values())]
 
     n = min(want_n, len(devs))
+    if n < want_n and not print_only:
+        print(f"✗ 拒绝部分渲染：计划 {want_n} 条，但只有 {len(devs)} 台唯一可用设备；"
+              "不会覆盖台账或生成不完整配置。", file=sys.stderr)
+        return 1
     # **不许因为设备不够而缩小线上规模**。设备数 < 台账条数时，n 会变小，
     # 渲染出来的单元是 0..n-1 —— 与线上 0..18 的编号重叠，`h2-install.sh`
     # 一装就把后 16 条停掉（单元文件不在了），而台账/daemon 成员仍以为它们
     # 在跑。实测：加 3 台空闲设备后 n=3，正好会砍掉 16 条生产线路。
     # 正确做法是扩容设备（h2-add-devices.sh），不是降级渲染。
-    if live_n and n < live_n and not print_only:
+    if live_n and n < live_n and not print_only and os.environ.get("ASIP_H2_ALLOW_SHRINK") != "1":
         print(f"✗ 拒绝渲染：线上已有 {live_n} 条 H2，本次只能渲染 {n} 条"
               f"（可用设备 {len(devs)} 台）。直接安装会停掉其余 "
               f"{live_n - n} 条线路。\n"
@@ -561,27 +698,42 @@ def render(print_only: bool = False) -> int:
               f"成员 {len(fixed_order)} 条，可用设备 {len(devs)} 台 —— "
               f"只渲染前 {n} 条；其余等设备释放", file=sys.stderr)
 
-    seen_node, picked = set(), []
-    # 每个 colo 已分出去几条：同块多条线各自从池子不同位置起步。
+    saved_meta_by_tag = {
+        str(row.get("member_tag") or row.get("channel") or ""): row
+        for row in ledger_rows if isinstance(row, dict)
+    }
+    picked = []
+    # 每个 colo 的新线优先轮转；既有线尽量保持台账中的当前节点。多个 CF
+    # 设备共享同一落地节点是合法拓扑，不能因为候选节点少于设备数而丢线。
     per_colo: dict[str, int] = {}
     for member, colo in fixed_order:
         pool = pools_by_colo.get(colo) or []
         if not pool:
             print(f"⚠ {member}: colo={colo} 没有可用节点，跳过", file=sys.stderr)
             continue
+        saved_meta = saved_meta_by_tag.get(member) or {}
+        saved_node = str(saved_meta.get("node") or "")
         k = per_colo.get(colo, 0)
         per_colo[colo] = k + 1
         rot = pool[k % len(pool):] + pool[:k % len(pool)]
-        node = next((t for t in rot if t not in seen_node), None)
-        if node is None:
-            continue
-        seen_node.add(node)
-        picked.append({"tag": member, "member_tag": member, "colo": colo,
-                       "node": node, "nodes": pool})
+        node = saved_node if saved_node in pool else rot[0]
+        picked.append({
+            "tag": member, "member_tag": member, "colo": colo,
+            "node": node, "nodes": pool,
+            "home_colo": saved_meta.get("home_colo"),
+            "base_colo": saved_meta.get("base_colo"),
+            "base_node": saved_meta.get("base_node"),
+            "base_pool": list(saved_meta.get("base_pool") or []),
+            "colo_rebalanced_at": saved_meta.get("colo_rebalanced_at"),
+            "colo_rebalance_count": int(saved_meta.get("colo_rebalance_count") or 0),
+        })
         if len(picked) == n:
             break
     if len(picked) < n:
         print(f"⚠ 只排到 {len(picked)} 条（{n} 台设备）", file=sys.stderr)
+        if not print_only:
+            print("✗ 拒绝部分渲染：成员缺少完整节点池。", file=sys.stderr)
+            return 1
 
     inbounds, outbounds, rules, ledger = [], [], [], []
     written: set[str] = set()           # 已写过的节点（出站全局去重）
@@ -608,7 +760,8 @@ def render(print_only: bool = False) -> int:
         # 出站按**节点**全局只写一份，多条线的 selector 共用：anytls 出站是
         # 无状态的，复制 N 份只是把配置撑大 3 倍（实测 224 份 → 71 份）。
         cands: list[str] = []
-        for t in [tag, *(ch.get("nodes") or [])]:
+        selector_nodes = [tag, *(ch.get("nodes") or []), *global_pool]
+        for t in selector_nodes:
             ob_tag = f"h2-{t}"[:120] if t else ""
             if not ob_tag or ob_tag in cands:
                 continue
@@ -646,7 +799,8 @@ def render(print_only: bool = False) -> int:
                       "override_port": int(H2_DST.split(":")[1]),
                       "outbound": sel})
         ledger.append({
-            "index": i, "channel": ch["tag"], "colo": ch.get("colo_measured"),
+            "index": i, "channel": ch["tag"],
+            "colo": ch.get("colo") or ch.get("colo_measured"),
             "node": tag, "device": dev,
             "inbound_port": inbound_port,
             "socks_port": socks_port,
@@ -658,11 +812,39 @@ def render(print_only: bool = False) -> int:
             # 池子写进台账：这条线节点失效时该换到谁。同块多条渠道共用同一个
             # 候选序列（块内池子通用），各自从不同起点开始。
             "pool": [t for t in (ch.get("nodes") or []) if t],
+            "home_colo": ch.get("home_colo"),
+            "base_colo": ch.get("base_colo"),
+            "base_node": ch.get("base_node"),
+            "base_pool": list(ch.get("base_pool") or []),
+            "colo_rebalanced_at": ch.get("colo_rebalanced_at"),
+            "colo_rebalance_count": int(ch.get("colo_rebalance_count") or 0),
             # 换节点时 daemon 只 PUT 这个 selector（节点 → 出站 tag 加 `h2-`
             # 前缀），不重启任何进程。
             "selector": sel,
             "candidates": cands,
         })
+
+    if not print_only:
+        if len(ledger) != want_n:
+            print(f"✗ 拒绝部分渲染：计划 {want_n} 条，节点/配置校验后仅剩 {len(ledger)} 条。",
+                  file=sys.stderr)
+            return 1
+        ledger_devices = [str(row.get("device") or "") for row in ledger]
+        if not all(ledger_devices) or len(set(ledger_devices)) != len(ledger_devices):
+            print("✗ 拒绝渲染：H2 台账存在空设备或重复设备身份。", file=sys.stderr)
+            return 1
+        holders = device_holders(unit_dir)
+        conflicts = []
+        for row in ledger:
+            expected = str(row.get("unit") or "")
+            owners = holders.get(str(row.get("device") or ""), [])
+            other_owners = sorted(owner for owner in owners if owner != expected)
+            if other_owners:
+                conflicts.append(f"{row['device']}({','.join(other_owners)})")
+        if conflicts:
+            print("✗ 拒绝渲染：设备身份被其他 active unit 占用："
+                  + "; ".join(conflicts[:12]), file=sys.stderr)
+            return 1
 
     cfg = {
         "log": {"level": "warn"},
@@ -770,6 +952,19 @@ WantedBy=multi-user.target
     print(f"  出口 socks 端口 {BASE_DEVICE_PORT}…{BASE_DEVICE_PORT+len(ledger)-1}")
     print(f"  **未启用任何单元**；启用：deploy/h2-install.sh")
     return 0
+
+
+def render(print_only: bool = False) -> int:
+    """Serialize H2 rendering with live Colo ledger updates from the daemon."""
+    import fcntl
+    lock_path = PROJECT / ".warp" / "h2" / "channels.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            return _render_unlocked(print_only=print_only)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def check_gap() -> int:

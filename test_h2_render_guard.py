@@ -59,6 +59,22 @@ def test_device_without_usque_gets_the_symlink_not_dropped(tmp_path, monkeypatch
     assert (warp / "usque-new" / "usque").is_symlink(), "没补链接"
 
 
+def test_preview_does_not_repair_missing_usque_symlink(tmp_path, monkeypatch):
+    """--print 只预览；不得因 free_devices 顺手创建 usque 软链。"""
+    mod = _render_mod()
+    warp = tmp_path / ".warp"
+    device = warp / "usque-preview"
+    device.mkdir(parents=True)
+    (device / "config.json").write_text("{}")
+    monkeypatch.setattr(mod, "PROJECT", tmp_path)
+
+    free = mod.free_devices(tmp_path / "units", repair_links=False)
+
+    assert free == ["usque-preview"]
+    assert not (device / "usque").exists()
+    assert not (device / "usque").is_symlink()
+
+
 def test_broken_usque_symlink_is_rebuilt_not_passed_through(tmp_path, monkeypatch):
     """断链（软链在、目标不在）必须重建，不能当成「已经有链接」跳过。
 
@@ -125,6 +141,9 @@ def test_new_colo_gets_a_member_and_old_ones_keep_their_numbers(tmp_path,
         {"tag": "WARP-H2-LAX-15"},
     ]))
     monkeypatch.setattr(mod, "PROJECT", tmp_path)
+    # 新测 colo 不再隐式扩成生产成员；显式渠道目标才授权新增。
+    monkeypatch.setattr(mod.warp_blocks, "load_channel_overrides",
+                        lambda: {"BOM": {"h2_channels": 1}})
     chs = [{"colo": c} for c in ("NRT", "NRT", "LAX", "BOM")]
     order, added = mod._member_order(chs)
     assert [t for t, _ in order[:3]] == ["WARP-H2-NRT-0", "WARP-H2-NRT-13",
@@ -151,7 +170,7 @@ def test_expansion_runs_even_when_block_map_yields_channels(tmp_path,
     })
     # 块模型只筛出 NRT 那一条；BOM 不在它返回的列表里。
     monkeypatch.setattr(mod.warp_blocks, "channels",
-                        lambda cfg, nodes: [{"tag": "WARP-H2-NRT-0",
+                        lambda cfg, nodes, **kwargs: [{"tag": "WARP-H2-NRT-0",
                                              "node": "a.nrt:443-any",
                                              "index": 0, "family": "v4"}])
     monkeypatch.setitem(mod.CFG["warp"].setdefault("blocks", {}),
@@ -198,7 +217,13 @@ def test_missing_node_skips_one_line_not_the_whole_batch(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "node_outbound", _ob)
     monkeypatch.setattr(mod, "_alive_many", lambda *a, **k: {})
     rc = mod.render(print_only=True)
-    assert rc == 0, f"一条线缺节点不该让整批失败 (rc={rc})"
+    assert rc == 0, f"只读预览应显示可用部分 (rc={rc})"
+
+    # 实际渲染不能把不完整结果写成新台账/配置。
+    rc = mod.render()
+    assert rc == 1, "生产渲染必须拒绝缺少当前节点定义的部分结果"
+    assert not (warp / "h2" / "singbox.json").exists()
+    assert not (warp / "h2" / "channels.json").exists()
 
 
 def _render_full(tmp_path, monkeypatch, mod, nodes):
@@ -457,3 +482,219 @@ def test_ledger_devices_count_as_capacity(tmp_path, monkeypatch):
     # 护栏本身必须仍然拦得住：这里要的是「不触发」，不是「绕过」。
     rc = mod.render(print_only=True)
     assert rc == 0, f"台账设备没被算进容量，渲染被拒 (rc={rc})"
+
+
+def test_selectors_preload_cross_colo_nodes_but_ledger_pool_stays_local(tmp_path, monkeypatch):
+    """跨 Colo 调整必须先预载全局候选，但普通修复池仍绑定当前 Colo。"""
+    mod = _render_mod()
+    warp = tmp_path / ".warp"
+    (warp / "h2").mkdir(parents=True)
+    for name in ("usque10", "usque11"):
+        (warp / name).mkdir()
+        (warp / name / "config.json").write_text("{}")
+    (warp / "warp-outbound.json").write_text(json.dumps([
+        {"tag": "WARP-H2-NRT-0"}, {"tag": "WARP-H2-IST-1"},
+    ]))
+    units = tmp_path / "units"
+    units.mkdir()
+    monkeypatch.setattr(mod, "PROJECT", tmp_path)
+    monkeypatch.setattr(mod, "free_devices", lambda *a, **k: ["usque10", "usque11"])
+    monkeypatch.setitem(mod.CFG["warp"], "h2_colo_global_selector_pool_enabled", True)
+    monkeypatch.setattr(mod, "get_singbox_secret", lambda: "test-secret")
+    monkeypatch.setattr(mod, "_alive_many", lambda *a, **k: {})
+    monkeypatch.setattr(mod, "h2_channels", lambda: [
+        {"tag": "WARP-H2-NRT-0", "member_tag": "WARP-H2-NRT-0", "colo": "NRT",
+         "node": "nrt-a", "nodes": ["nrt-a", "nrt-b"]},
+        {"tag": "WARP-H2-IST-1", "member_tag": "WARP-H2-IST-1", "colo": "IST",
+         "node": "ist-a", "nodes": ["ist-a"]},
+    ])
+    monkeypatch.setattr(mod, "node_outbound",
+                        lambda t: {"type": "socks", "tag": t})
+    monkeypatch.setenv("ASIP_SYSTEM_UNIT_DIR", str(units))
+
+    assert mod.render() == 0
+    cfg = json.loads((warp / "h2" / "singbox.json").read_text())
+    ledger = json.loads((warp / "h2" / "channels.json").read_text())
+    selectors = {o["tag"]: o for o in cfg["outbounds"] if o.get("type") == "selector"}
+    nrt_selector = selectors["h2-sel-0"]
+    assert "h2-ist-a" in nrt_selector["outbounds"]
+    assert nrt_selector["default"] == "h2-nrt-a"
+    nrt_row = next(r for r in ledger if r["member_tag"] == "WARP-H2-NRT-0")
+    assert nrt_row["pool"] == ["nrt-a", "nrt-b"]
+    assert "h2-ist-a" in nrt_row["candidates"]
+
+
+def test_global_selector_pool_is_preloaded_but_rebalance_stays_off(tmp_path, monkeypatch):
+    """Cross-Colo candidates persist without enabling automatic traffic moves."""
+    mod = _render_mod()
+    warp = tmp_path / ".warp"
+    (warp / "h2").mkdir(parents=True)
+    for name in ("usque10", "usque11"):
+        (warp / name).mkdir()
+        (warp / name / "config.json").write_text("{}")
+    (warp / "warp-outbound.json").write_text(json.dumps([
+        {"tag": "WARP-H2-NRT-0"}, {"tag": "WARP-H2-IST-1"},
+    ]))
+    units = tmp_path / "units"
+    units.mkdir()
+    monkeypatch.setattr(mod, "PROJECT", tmp_path)
+    monkeypatch.setattr(mod, "free_devices", lambda *a, **k: ["usque10", "usque11"])
+    monkeypatch.setattr(mod, "get_singbox_secret", lambda: "test-secret")
+    monkeypatch.setattr(mod, "_alive_many", lambda *a, **k: {})
+    monkeypatch.setattr(mod, "h2_channels", lambda: [
+        {"tag": "WARP-H2-NRT-0", "member_tag": "WARP-H2-NRT-0", "colo": "NRT",
+         "node": "nrt-a", "nodes": ["nrt-a", "nrt-b"]},
+        {"tag": "WARP-H2-IST-1", "member_tag": "WARP-H2-IST-1", "colo": "IST",
+         "node": "ist-a", "nodes": ["ist-a"]},
+    ])
+    monkeypatch.setattr(mod, "node_outbound",
+                        lambda t: {"type": "socks", "tag": t})
+    monkeypatch.setenv("ASIP_SYSTEM_UNIT_DIR", str(units))
+
+    assert mod.CFG["warp"].get("h2_colo_global_selector_pool_enabled", False)
+    assert mod.CFG["warp"].get("h2_colo_rebalance_enabled", False) is False
+    assert mod.render() == 0
+    cfg = json.loads((warp / "h2" / "singbox.json").read_text())
+    selectors = {o["tag"]: o for o in cfg["outbounds"] if o.get("type") == "selector"}
+    assert selectors["h2-sel-0"]["outbounds"] == ["h2-nrt-a", "h2-nrt-b", "h2-ist-a"]
+
+
+def test_renderer_blocks_unapproved_additions_before_any_write_or_registration(
+        tmp_path, monkeypatch):
+    """生产渲染器本身必须拦截，不能只依赖 daemon 调用链的审批闸门。
+
+    remote-deploy.sh、h2-install.sh 和人工 CLI 都会直接调用 renderer；
+    此处证明未审批的新 tag 在写台账/注册设备之前就 fail closed。
+    """
+    mod = _render_mod()
+    warp = tmp_path / ".warp"
+    (warp / "h2").mkdir(parents=True)
+    (warp / "h2" / "channels.json").write_text("[]")
+    (warp / "warp-outbound.json").write_text("[]")
+    (tmp_path / "singbox-config.json").write_text(
+        json.dumps({"dns": {"servers": []}, "outbounds": []}))
+    monkeypatch.setattr(mod, "PROJECT", tmp_path)
+    monkeypatch.setattr(mod, "h2_channels", lambda: [
+        {"colo": "GIG", "node": "gig.example:443", "nodes": ["gig.example:443"]}
+    ])
+    free_calls = []
+    monkeypatch.setattr(mod, "free_devices",
+                        lambda unit_dir: free_calls.append(unit_dir) or [])
+    monkeypatch.setattr(mod, "_alive_many", lambda nodes: {})
+    monkeypatch.setattr(mod, "_member_order", lambda chs: (
+        [("WARP-H2-GIG-169", "GIG")], ["WARP-H2-GIG-169"]))
+    monkeypatch.setitem(mod.CFG["warp"], "h2_auto_add_approved_channels", [])
+    calls = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: calls.append(a) or None)
+
+    rc = mod._render_unlocked(print_only=False)
+
+    assert rc == 1
+    assert free_calls == [], "审批失败前不得触发设备扫描/软链修复"
+    assert calls == [], "审批失败前不得注册设备或调用外部命令"
+    assert (warp / "h2" / "channels.json").read_text() == "[]"
+    assert not (warp / "h2" / "singbox.json").exists()
+
+
+def test_renderer_approval_requires_every_exact_tag():
+    mod = _render_mod()
+    added = ["WARP-H2-GIG-169", "WARP-H2-SYD-170"]
+    assert mod._h2_addition_approval(added, ["WARP-H2-GIG-169"]) == (
+        False, ["WARP-H2-SYD-170"])
+    assert mod._h2_addition_approval(added, added) == (True, [])
+    assert mod._h2_addition_approval(added, "*") == (
+        False, added)
+
+
+
+def test_renderer_refuses_partial_device_capacity_even_when_shrink_is_allowed(
+        tmp_path, monkeypatch):
+    """显式 rm 可缩容，但不能把设备不足误当成授权部分渲染。"""
+    mod = _render_mod()
+    warp = tmp_path / ".warp"
+    (warp / "h2").mkdir(parents=True)
+    device = warp / "usque10"
+    device.mkdir()
+    (device / "config.json").write_text("{}")
+    original_ledger = [
+        {"index": 0, "member_tag": "WARP-H2-NRT-0", "channel": "WARP-H2-NRT-0",
+         "colo": "NRT", "device": "usque10", "unit": "usque-h2-0.service"},
+        {"index": 1, "member_tag": "WARP-H2-NRT-1", "channel": "WARP-H2-NRT-1",
+         "colo": "NRT", "device": "usque11", "unit": "usque-h2-1.service"},
+    ]
+    ledger_path = warp / "h2" / "channels.json"
+    ledger_path.write_text(json.dumps(original_ledger))
+    (warp / "warp-outbound.json").write_text(json.dumps([
+        {"tag": "WARP-H2-NRT-0"}, {"tag": "WARP-H2-NRT-1"},
+    ]))
+    (tmp_path / "singbox-config.json").write_text(
+        json.dumps({"dns": {"servers": []}, "outbounds": []}))
+    units = tmp_path / "units"
+    units.mkdir()
+    monkeypatch.setattr(mod, "PROJECT", tmp_path)
+    monkeypatch.setattr(mod, "free_devices", lambda *a, **k: [])
+    monkeypatch.setattr(mod, "h2_channels", lambda: [
+        {"tag": "WARP-H2-NRT-0", "member_tag": "WARP-H2-NRT-0", "colo": "NRT",
+         "node": "n1", "nodes": ["n1"]},
+        {"tag": "WARP-H2-NRT-1", "member_tag": "WARP-H2-NRT-1", "colo": "NRT",
+         "node": "n2", "nodes": ["n2"]},
+    ])
+    monkeypatch.setattr(mod, "node_outbound", lambda t: {"type": "socks", "tag": t})
+    monkeypatch.setattr(mod, "_alive_many", lambda *a, **k: {})
+    monkeypatch.setattr(mod, "get_singbox_secret", lambda: "test-secret")
+    monkeypatch.setenv("ASIP_SYSTEM_UNIT_DIR", str(units))
+    monkeypatch.setenv("ASIP_H2_ALLOW_SHRINK", "1")
+
+    rc = mod.render()
+
+    assert rc == 1
+    assert json.loads(ledger_path.read_text()) == original_ledger
+    assert not (warp / "h2" / "singbox.json").exists()
+
+
+def test_renderer_refuses_saved_device_owned_by_another_active_unit(tmp_path, monkeypatch):
+    """台账设备不能因为属于旧 H2 记录就绕过 CF/探测 unit 的占用检查。"""
+    mod = _render_mod()
+    warp = tmp_path / ".warp"
+    (warp / "h2").mkdir(parents=True)
+    for name in ("usque10", "usque11"):
+        device = warp / name
+        device.mkdir()
+        (device / "config.json").write_text("{}")
+    original_ledger = [
+        {"index": 0, "member_tag": "WARP-H2-NRT-0", "channel": "WARP-H2-NRT-0",
+         "colo": "NRT", "device": "usque10", "unit": "usque-h2-0.service"},
+        {"index": 1, "member_tag": "WARP-H2-NRT-1", "channel": "WARP-H2-NRT-1",
+         "colo": "NRT", "device": "usque11", "unit": "usque-h2-1.service"},
+    ]
+    ledger_path = warp / "h2" / "channels.json"
+    ledger_path.write_text(json.dumps(original_ledger))
+    (warp / "warp-outbound.json").write_text(json.dumps([
+        {"tag": "WARP-H2-NRT-0"}, {"tag": "WARP-H2-NRT-1"},
+    ]))
+    (tmp_path / "singbox-config.json").write_text(
+        json.dumps({"dns": {"servers": []}, "outbounds": []}))
+    units = tmp_path / "units"
+    units.mkdir()
+    monkeypatch.setattr(mod, "PROJECT", tmp_path)
+    monkeypatch.setattr(mod, "free_devices", lambda *a, **k: [])
+    monkeypatch.setattr(mod, "device_holders", lambda _unit_dir: {
+        "usque10": ["usque-h2-0.service", "usque-warp-4.service"],
+        "usque11": ["usque-h2-1.service"],
+    })
+    monkeypatch.setattr(mod, "h2_channels", lambda: [
+        {"tag": "WARP-H2-NRT-0", "member_tag": "WARP-H2-NRT-0", "colo": "NRT",
+         "node": "n1", "nodes": ["n1"]},
+        {"tag": "WARP-H2-NRT-1", "member_tag": "WARP-H2-NRT-1", "colo": "NRT",
+         "node": "n2", "nodes": ["n2"]},
+    ])
+    monkeypatch.setattr(mod, "node_outbound", lambda t: {"type": "socks", "tag": t})
+    monkeypatch.setattr(mod, "_alive_many", lambda *a, **k: {})
+    monkeypatch.setattr(mod, "get_singbox_secret", lambda: "test-secret")
+    monkeypatch.setenv("ASIP_SYSTEM_UNIT_DIR", str(units))
+
+    rc = mod.render()
+
+    assert rc == 1
+    assert json.loads(ledger_path.read_text()) == original_ledger
+    assert not (warp / "h2" / "singbox.json").exists()

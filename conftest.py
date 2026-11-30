@@ -209,6 +209,16 @@ else:
 
 
 @pytest.fixture(autouse=True)
+def _bypass_outbound_proxy_for_loopback(monkeypatch):
+    """Local HTTP test servers (Clash/API fixtures) must never traverse HTTP_PROXY."""
+    for key in ("NO_PROXY", "no_proxy"):
+        current = os.environ.get(key, "")
+        values = [x for x in current.split(",") if x]
+        values.extend(x for x in ("127.0.0.1", "localhost", "::1") if x not in values)
+        monkeypatch.setenv(key, ",".join(values))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_live_state_files(tmp_path, monkeypatch):
     monkeypatch.setenv("WARP_LINE_STATE_FILE_PATH",
                        str(tmp_path / "line_state.json"))
@@ -443,9 +453,13 @@ def pytest_collection_finish(session):
     影响），只清已知漂移目录，不动其他路径。
     """
     stale = os.path.realpath("/home/administrator/auto-swicth-ip")
+    # The checkout currently running pytest may itself live at the historical
+    # path. Keep that active root importable so importlib.reload(config) works;
+    # only remove the stale path when it is a different checkout.
+    active_root = os.path.realpath(_REPO_ROOT)
     for p in list(sys.path):
         try:
-            if p and os.path.realpath(p) == stale:
+            if p and os.path.realpath(p) == stale and stale != active_root:
                 sys.path.remove(p)
         except Exception:
             continue

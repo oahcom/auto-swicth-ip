@@ -711,7 +711,9 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
                     f"  已就绪 {done} 条线，可先按 --count {done} 生成配置；"
                     f" 新设备的注册窗口过去后再补齐。") from e
 
-    pool = udp_capable(load_nodes(), probe=probe)
+    all_nodes = load_nodes()
+    all_by_tag = {n["tag"]: n for n in all_nodes}
+    pool = udp_capable(all_nodes, probe=probe)
     by_tag = {n["tag"]: n for n in pool}
     # 实测判定不可用的节点不参与落地选择：拿死节点当 home，这条线就永远
     # 连不上（16 个 unamecf 系节点此前一直占着 WARP-WG-1~4 的 home）。
@@ -726,36 +728,30 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
         usable = pool
     rot_size = max(1, int(wg.get("rotation_size") or 8))
     plan = None
-    if blocks.enabled(CFG) and not nodes:
+    if blocks.enabled(CFG, "wg") and not nodes:
         # 渠道清单已按块排好序，这里只截断到线路数：多出来的渠道是备选池，
         # 不是「该多开几条线」—— 线路数由 WARP_WG_COUNT 决定，不由块数决定。
-        # 块表里混了两种承载：WG（UDP 经节点）和 H2（TCP 经节点）。`udp_capable`
-        # 对后者必然判 False，而 H2 线由 deploy/render_h2_lines.py 渲染，不归这里。
-        # 不把 H2 渠道剔出去，整次 apply 会直接 SystemExit（实测：udp 缓存一刷新，
-        # 29 条线一条也铺不出来）。远端首次部署时缓存一定是刚测的，这不是边角情况。
-        # 同理剔掉「块表里有、但本次 UDP 池里没有」的节点：那是缓存与实测表
-        # 不同步，不该让整次部署失败。
-        nodes_map = blocks.load_map()
-        chans = blocks.channels(CFG, delays=delays)
-        wg_chans = [c for c in chans
-                    if (nodes_map.get(c["node"]) or {}).get("carrier") != "h2"
-                    and c["node"] in by_tag]
-        h2_n = sum(1 for c in chans
-                   if (nodes_map.get(c["node"]) or {}).get("carrier") == "h2")
-        if h2_n:
-            print(f"  跳过 {h2_n} 条 H2 渠道（不占 WG 线位，见 deploy/render_h2_lines.py）",
-                  file=sys.stderr)
+        # carrier=h2 描述代理节点，不代表它不能承载 native WG。现网 WG
+        # 线路本身就经 H2 标记的代理节点 detour；STUN(3478) 也不是
+        # WARP(2408) 的有效能力判据，最终由真实握手/出口探测验收。
+        # block-map 是测量事实，sing-box 配置是当前可实际引用的 outbound 集合。
+        # 两者取交集，防止旧 map 节点生成出不存在的 outbound；但不再用 STUN
+        # udp_capable 缓存过滤，避免把 WARP(2408) 可用节点误删。
+        nodes_map = {tag: meta for tag, meta in blocks.load_map().items()
+                     if tag in all_by_tag}
+        chans = blocks.channels(CFG, nodes_map=nodes_map, delays=delays)
+        wg_chans = [c for c in chans if c.get("type") == "v6"]
         # 先展开，再按**实际**条数建线：`plan_lines` 会因「同一节点不当两条线的
         # home」而少给几条（pin 让同一节点出现在两个块里），拿旧的 total 建线
         # 会 IndexError。线路数是结果，不是输入。
         candidate = blocks.plan_lines(
             wg_chans, min(total, len(wg_chans)), rotation_size=rot_size)
         if len(candidate) < total:
-            print(f"  ⚠ WG 渠道去重后只有 {len(candidate)} 条（要 {total} 条）；"
-                  f"按实际条数建线", file=sys.stderr)
+            raise SystemExit(
+                f"WG 块模型候选不足：去重后 {len(candidate)} 条，配置要求 {total} 条；"
+                "拒绝静默缩减现有线路数量")
         if candidate:
             plan = candidate
-            total = len(plan)
             print(f"  块模型接管分配：{len(plan)} 条渠道 → {total} 条线路",
                   file=sys.stderr)
 
@@ -789,7 +785,7 @@ def apply(count: int | None = None, nodes: list[str] | None = None,
         group = (i - 1) // per
         if plan:
             p = plan[i - 1]
-            home = by_tag[p["node"]]
+            home = all_by_tag[p["node"]]
             family = p["family"]
             rotation = p["rotation"]
         else:

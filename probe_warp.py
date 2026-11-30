@@ -603,8 +603,10 @@ def _bun_probe(bun: str, proxy_url: str, sid: str,
 def classify(status: int | None, head: str) -> str:
     if "abusive traffic" in head or "FreeTierError" in head:
         return "flagged"     # 出口 IP 信誉被拉黑 → 换线有效
+    if "Free usage limit reached" in head:
+        return "provider_quota"  # 模型/账号/工作区额度；跨出口实测仍相同，不标脏 IP
     if "FreeUsageLimitError" in head:
-        return "quota"       # 出口 IP 配额用尽 → 换线有效
+        return "quota"       # 其余明确 rate-limit 文案仍按出口级限流处理
     # 200 但没读到 data: ——本质是可用线，只是首个 chunk 比 read 窗口慢
     if status == 200 or head.startswith("data:"):
         return "OK"

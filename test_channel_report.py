@@ -136,12 +136,15 @@ def test_rates_count_only_ban_verdicts_and_ok(mod, tmp_path):
     assert r["node_name"] == "新加坡-01"
 
 
-def test_window_is_clamped_to_local_midnight(mod, tmp_path):
-    """ban_probes 只留当天，24h 窗不能把凌晨的残留算成整天。"""
+def test_window_is_clamped_to_quota_day_and_24h_cap(mod, tmp_path):
+    """窗口至少覆盖完整配额日，但绝不向前超过 24h。"""
     (tmp_path / "hist.jsonl").write_text("")
     now = 1_800_000_000.0
     r = mod.summarize({}, _chans(), {}, 24, now)[0]
-    assert r["window_from"] == pytest.approx(mod._day_start(now))
+    assert r["window_from"] == pytest.approx(now - 24 * 3600)
+    # 短窗口必须扩展到当前配额日 08:00 起点，不能漏掉当天早些时候的样本。
+    short = mod.summarize({}, _chans(), {}, 6, now)[0]
+    assert short["window_from"] == pytest.approx(max(now - 24 * 3600, mod._day_start(now)))
 
 
 def test_only_registered_channels_are_listed(mod, monkeypatch):
@@ -365,8 +368,8 @@ def test_stale_verdict_is_not_printed_as_current(mod, tmp_path):
     out = tmp_path / "r.html"
     mod.render_html(rows, 6, out)
     text = out.read_text(encoding="utf-8")
-    assert "无样本" in text, "HTML 把旧结论当成了当前状态"
-    assert ">quota<" not in text
+    assert mod._no_sample_reason(rows[0]) in text, "HTML 未显示无样本的真实成因"
+    assert ">quota<" not in text, "HTML 把旧 quota 当成当前结论"
 
 
 def test_disabled_unit_is_primary_reason(mod, tmp_path, monkeypatch, capsys):

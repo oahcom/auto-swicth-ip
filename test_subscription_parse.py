@@ -195,6 +195,12 @@ def test_dead_source_still_writes_config(tmp_path):
         def __init__(self, *a, **k):
             super().__init__(*a, directory=str(tmp_path), **k)
 
+        def do_GET(self):
+            if self.path == "/dead-sub":
+                self.send_error(403, "fixture source intentionally unavailable")
+                return
+            super().do_GET()
+
         def log_message(self, *a):
             pass
 
@@ -207,7 +213,7 @@ def test_dead_source_still_writes_config(tmp_path):
             ["python3", ps.__file__,
              "--out", str(out),
              "--urls",
-             "http://127.0.0.1:1/dead-sub",          # 必然连接失败
+             f"http://127.0.0.1:{port}/dead-sub",   # 本地桩源返回 403
              f"http://127.0.0.1:{port}/sub"],        # 活源
             capture_output=True, text=True, timeout=60)
 
@@ -650,6 +656,10 @@ def test_drop_guard_yields_when_live_config_has_no_warp(monkeypatch, tmp_path):
     monkeypatch.setattr(daemon, "_log_pool_diff", lambda a, b: None)
     monkeypatch.setattr(daemon, "_config_check_error", lambda p: None)
     monkeypatch.setattr(daemon, "restart_singbox", lambda: True)
+    monkeypatch.setattr(daemon, "reload_singbox_config", lambda **kwargs: True)
+    # Refresh follow-up work is unrelated to this drop-guard contract; keep it
+    # synchronous/offline so H2 sync and autodiag cannot touch host services.
+    monkeypatch.setattr(daemon, "_submit_once", lambda name, fn: False)
 
     def fake_run(cmd, **k):
         out = cmd[cmd.index("--out") + 1]

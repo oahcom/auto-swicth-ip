@@ -521,6 +521,11 @@ def test_asip_cli_systemctl_scope_follows_settings(tmp_path):
     """
     env = _cli_env(tmp_path, ASIP_CLASH_API="http://127.0.0.1:1")
     bindir, log = _fake_bin(tmp_path, "systemctl", "echo inactive")
+    # warp status also samples each SOCKS egress with curl; this test only
+    # asserts systemd scope, so never send those probes to real local tunnels.
+    curl = bindir / "curl"
+    curl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    curl.chmod(0o755)
     # system 作用域下 CLI 走 `sudo -n systemctl`（非 root 时），必须桩住 sudo，
     # 否则真实 sudo 会真的打系统总线。桩只剥掉 -n 再转发，argv 照样进 systemctl 日志。
     sudo = bindir / "sudo"

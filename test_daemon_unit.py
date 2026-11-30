@@ -4167,12 +4167,8 @@ def test_refresh_has_no_pool_wide_cap(monkeypatch):
         "已有 19 条在重启时第 20 条仍须放行"
 
 
-def test_classify_egress_error_recognizes_current_429_wording():
-    """429 文案换过版本：现版是 "Free usage limit reached"，旧版是 "Rate limit exceeded"。
-
-    只认旧文案时实测最近 2000 条错误里 1751 条 429 全被判成「非出口级错误」
-    → consec_err 恒 0 → 87% 错误率下也永不换线（生产宕机 2026-10-22 13:45）。
-    """
+def test_classify_egress_error_separates_provider_quota_from_egress_rate_limit():
+    """Free usage limit reached 跨独立代理出口仍返回同一 Retry-After，不是 IP 故障。"""
     new_wording = ('{"type":"error","error":{"type":"FreeUsageLimitError",'
                    '"message":"Free usage limit reached. Subscribe to OpenCode Go '
                    'to keep going: https://opencode.ai/go"}}')
@@ -4180,7 +4176,7 @@ def test_classify_egress_error_recognizes_current_429_wording():
     abuse = '{"error":{"message":"abusive traffic from this IP"}}'
     other = '{"error":{"message":"Your request resulted in more tokens than this model"}}'
 
-    assert daemon._classify_egress_error(new_wording) == "rate429"
+    assert daemon._classify_egress_error(new_wording) is None
     assert daemon._classify_egress_error(old_wording) == "rate429"
     assert daemon._classify_egress_error(abuse) == "abuse403"
     assert daemon._classify_egress_error(other) is None, "请求超长与出口无关"
@@ -5374,3 +5370,15 @@ def test_pool_should_rotate_only_when_pool_is_carrying_live_traffic():
         "池当前节点死了必须换（否则 :7890 的其它 provider 全失败）"
     assert not daemon._pool_should_rotate(on_warp=True, pool_current_dead=False), \
         "opencode 在 WARP、池健康时不该换：池是兜底资源，轮换只是烧配额"
+
+
+def test_provider_quota_does_not_trigger_ip_refresh_or_line_recycle(monkeypatch):
+    import time
+    now = time.time()
+    monkeypatch.setattr(daemon, "_ip_history_is_truth", lambda: True)
+    monkeypatch.setattr(daemon, "_warp_ip_is_blocked", lambda ip, *a, **k: False)
+    monkeypatch.setattr(daemon, "_probe_cache_verdict", lambda tag, ip, *a, **k: "provider_quota")
+    monkeypatch.setattr(daemon, "_warp_ip_recently_used", lambda ip, *a, **k: False)
+    assert daemon._warp_ip_needs_refresh("2001:db8::1", now, "WARP-H2-TEST") is False
+    assert daemon._warp_ip_refresh_reason("2001:db8::1", now, "WARP-H2-TEST") == ""
+    assert daemon._probe_ttl("provider_quota", 43103) >= 43103

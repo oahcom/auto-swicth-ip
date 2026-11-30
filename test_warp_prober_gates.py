@@ -159,6 +159,10 @@ def _stub_restart(monkeypatch, new_ip="9.9.9.9"):
     monkeypatch.setattr(daemon, "_probe_refresh_egress", lambda port: new_ip)
     monkeypatch.setattr(daemon, "_invalidate_warp_line_ip", lambda tag: None)
     monkeypatch.setattr(daemon, "_line_block_remaining", lambda ip, ts: 0.0)
+    # _drain_gate now reads live selector/connection state. This unit fixture
+    # must keep the test offline and deterministic instead of querying Clash.
+    monkeypatch.setattr(daemon, "_lines_in_use", lambda: set())
+    monkeypatch.setattr(daemon, "_warp_line_stats", lambda tag: (0, 0, 0))
 
 
 def test_restart_rate_is_capped(monkeypatch):
@@ -212,6 +216,8 @@ def test_restart_fuses_when_ip_never_changes(monkeypatch):
     """
     _stub_restart(monkeypatch)
     m = _member()
+    fuse = int(daemon.CFG["warp"].get("restart_ip_stuck_fuse", 3))
+    monkeypatch.setitem(daemon.CFG["warp"], "restart_ip_stuck_fuse", 3)
     for _ in range(3):
         assert daemon._warp_line_restart(m, "test") is True, (
             "前 3 次必须放行 —— 熔断不能一上来就把重启掐掉"
