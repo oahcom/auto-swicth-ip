@@ -266,6 +266,46 @@ def verified_target_nodes(
     return sorted(verified)
 
 
+def reconcile_baseline_assignments(
+    tags: list[str],
+    colos: list[str],
+    baseline: dict[str, str] | None = None,
+    current_assignment: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Keep only live baseline entries, then allocate new/invalid tags evenly.
+
+    Removed channel tags must not continue consuming a Colo's baseline capacity.
+    Otherwise a stale historical assignment can push a newly-added channel into
+    a different Colo from its current registration, even when that Colo is empty.
+    """
+    ordered_tags = sorted(set(str(tag) for tag in tags if tag))
+    ordered_colos = sorted({str(colo).upper() for colo in colos if colo})
+    if not ordered_colos:
+        return {}
+    valid_colos = set(ordered_colos)
+    baseline = baseline or {}
+    current_assignment = current_assignment or {}
+    result = {
+        tag: str(baseline[tag]).upper()
+        for tag in ordered_tags
+        if tag in baseline and str(baseline[tag] or "").upper() in valid_colos
+    }
+    counts = {
+        colo: sum(1 for assigned in result.values() if assigned == colo)
+        for colo in ordered_colos
+    }
+    for tag in sorted(set(ordered_tags) - set(result)):
+        current = str(current_assignment.get(tag) or "").upper()
+        # Give a newly introduced Colo its first anchor before balancing extras.
+        if current in counts and counts[current] == 0:
+            target = current
+        else:
+            target = min(ordered_colos, key=lambda colo: (counts[colo], colo))
+        result[tag] = target
+        counts[target] += 1
+    return result
+
+
 def plan_log_rebalance(
     domains: dict[str, dict[str, Any]],
     now: float,
@@ -291,7 +331,11 @@ def plan_log_rebalance(
 
     targets = [
         v for v in h2.values()
+        # A mixed domain can satisfy both predicates (one stable OK tunnel
+        # alongside multiple quota-only tunnels). It may be a source, but must
+        # never be selected as its own destination.
         if v.get("high_quality")
+        and not v.get("low_quality")
         and v["active_tunnels"] <= under_limit
     ]
     sources = [

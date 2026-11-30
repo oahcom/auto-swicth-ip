@@ -63,6 +63,7 @@ from asip.h2_colo_policy import (
     parse_model_verdict_lines as _parse_h2_model_verdict_lines,
     plan_log_rebalance as _plan_h2_log_rebalance,
     quota_day_start as _h2_quota_day_start,
+    reconcile_baseline_assignments as _reconcile_h2_baseline_assignments,
     verified_target_nodes as _verified_h2_target_nodes,
 )
 from asip import config_projection
@@ -5509,26 +5510,14 @@ def _run_h2_colo_rebalance() -> bool:
         _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
         log(f"🧭 H2 colo 已建立 08:00 平衡基线：{len(tags)} 条渠道 / {len(colos)} 个 H2 Colo；CF 独立，不参与 H2 平均")
         return False
-    # Include channels registered after the baseline was created, allocating
-    # each new tag to the least-populated baseline Colo deterministically.
-    counts = {colo: sum(1 for value in baseline.values() if value == colo) for colo in colos}
+    # Removed tags and retired Colo pools must not keep consuming baseline
+    # capacity; reconcile live entries before assigning newly registered tags.
     current_by_tag = {
         str(row.get("member_tag") or row.get("channel")):
         str(row.get("colo") or str(row.get("member_tag") or row.get("channel") or "").split("-")[2]).upper()
         for row in rows if row.get("member_tag") or row.get("channel")
     }
-    for tag in sorted(set(tags) - set(baseline)):
-        if not colos:
-            break
-        current = current_by_tag.get(tag)
-        # A newly-added Colo gets one anchor before additional new channels
-        # are spread over the least-populated baseline groups.
-        if current in counts and counts[current] == 0:
-            target = current
-        else:
-            target = min(colos, key=lambda colo: (counts.get(colo, 0), colo))
-        baseline[tag] = target
-        counts[target] = counts.get(target, 0) + 1
+    baseline = _reconcile_h2_baseline_assignments(tags, colos, baseline, current_by_tag)
     state["baseline_assignments"] = baseline
 
     day_start = _h2_quota_day_start(now)

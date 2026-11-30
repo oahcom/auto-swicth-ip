@@ -8,6 +8,7 @@ from asip.h2_colo_policy import (
     parse_model_verdict_lines,
     plan_log_rebalance,
     quota_day_start,
+    reconcile_baseline_assignments,
     verified_target_nodes,
 )
 
@@ -150,6 +151,24 @@ class H2ColoLogPolicyTests(unittest.TestCase):
         self.assertEqual(plan["tag"], "WARP-H2-LAX-1")
         self.assertEqual(domains["H2:LAX"]["active_tunnels"] - 1, 2)
 
+    def test_mixed_quality_domain_cannot_be_its_own_rebalance_target(self):
+        rows = [
+            self._row("WARP-H2-LAX-1", 1, "LAX"),
+            self._row("WARP-H2-LAX-2", 2, "LAX"),
+            self._row("WARP-H2-LAX-3", 3, "LAX"),
+            *[self._row(f"WARP-H2-IST-{i}", i, "IST") for i in range(4, 24)],
+        ]
+        meta = build_channel_meta(rows, [], {})
+        evidence = {
+            "WARP-H2-LAX-1": {"recent_ok": 2, "recent_quota": 0, "day_ok": 20, "day_quota": 2},
+            "WARP-H2-LAX-2": {"recent_ok": 0, "recent_quota": 4, "day_ok": 0, "day_quota": 20},
+            "WARP-H2-LAX-3": {"recent_ok": 0, "recent_quota": 4, "day_ok": 0, "day_quota": 20},
+        }
+        domains = analyze_log_quality(meta, evidence, {r["unit"] for r in rows})
+        self.assertTrue(domains["H2:LAX"]["high_quality"])
+        self.assertTrue(domains["H2:LAX"]["low_quality"])
+        self.assertIsNone(plan_log_rebalance(domains, time.time(), 0))
+
     def test_source_with_one_tunnel_is_never_emptied(self):
         rows = [
             self._row("WARP-H2-LAX-1", 1, "LAX"),
@@ -185,6 +204,22 @@ class H2ColoLogPolicyTests(unittest.TestCase):
             ["ist-good"],
         )
         self.assertEqual(verified_target_nodes(domains, "LAX", selected, node_colos), [])
+
+    def test_reconcile_baseline_ignores_removed_tags_when_allocating_new_channels(self):
+        stale = {f"WARP-H2-LAX-{i}": "LAX" for i in range(20)}
+        assigned = reconcile_baseline_assignments(
+            ["WARP-H2-LAX-NEW"], ["LAX", "IST"], stale,
+            {"WARP-H2-LAX-NEW": "LAX"},
+        )
+        self.assertEqual(assigned, {"WARP-H2-LAX-NEW": "LAX"})
+
+    def test_reconcile_baseline_drops_retired_colos_and_removed_tags(self):
+        assigned = reconcile_baseline_assignments(
+            ["WARP-H2-IST-1", "WARP-H2-LAX-2"], ["LAX", "IST"],
+            {"WARP-H2-IST-1": "SJC", "WARP-H2-REMOVED-9": "LAX"},
+            {"WARP-H2-IST-1": "IST", "WARP-H2-LAX-2": "LAX"},
+        )
+        self.assertEqual(assigned, {"WARP-H2-IST-1": "IST", "WARP-H2-LAX-2": "LAX"})
 
     def test_balanced_assignment_is_even_and_deterministic(self):
         tags = [
