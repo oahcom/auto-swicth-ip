@@ -5441,6 +5441,67 @@ def _h2_policy_apply_move(
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def _run_native_channel_probe() -> bool:
+    """Refresh native H2 channel latency evidence with bounded concurrency.
+
+    The probe is only scheduled while dynamic H2 rebalancing is enabled. A
+    non-blocking process lock prevents duplicate probe batches across daemon
+    workers/processes; the probe script publishes its JSON atomically.
+    """
+    cfg = _warp()
+    if not cfg.get("h2_colo_rebalance_enabled", False):
+        return False
+
+    probe_script = os.path.join(_PROJECT, "tools", "native_channel_probe.py")
+    probe_output = os.path.join(_PROJECT, ".warp", "channel_latency.json")
+    lock_path = os.path.join(_PROJECT, ".warp", "native-channel-probe.lock")
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    workers = max(1, min(8, int(cfg.get("h2_colo_probe_workers", 4))))
+    timeout_sec = max(60, min(600, int(cfg.get("h2_colo_probe_timeout_sec", 240))))
+    started_at = time.time()
+
+    try:
+        with open(lock_path, "a", encoding="ascii") as lock_file:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log("· H2 原生渠道探测已有批次运行，本轮跳过")
+                return False
+            completed = subprocess.run(
+                [sys.executable, probe_script, "health", "-n", "1", "--workers", str(workers)],
+                capture_output=True, text=True, timeout=timeout_sec,
+            )
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout or "").strip()[-800:]
+                log(f"⚠ H2 原生渠道探测失败 (rc={completed.returncode}): {detail}")
+                return False
+            data = _h2_policy_read_json(probe_output, None)
+            if not isinstance(data, dict):
+                log("⚠ H2 原生渠道探测未生成有效 JSON，本轮不更新健康证据")
+                return False
+            try:
+                probe_ts = float(data.get("ts") or 0)
+            except (TypeError, ValueError):
+                probe_ts = 0.0
+            channels = data.get("channels")
+            endpoints = data.get("warp_endpoints")
+            if probe_ts < started_at - 5 or not isinstance(channels, list) or not channels \
+                    or not isinstance(endpoints, list) or not endpoints:
+                log("⚠ H2 原生渠道探测结果缺少本轮时间戳/渠道/全局端点数据")
+                return False
+            log(
+                "✓ H2 原生渠道探测完成："
+                f"channels={len(data['channels'])}, "
+                f"warp_endpoints={len(data['warp_endpoints'])}, workers={workers}"
+            )
+            return True
+    except subprocess.TimeoutExpired:
+        log(f"⚠ H2 原生渠道探测超过 {timeout_sec}s，本轮终止且不更新健康证据")
+    except (OSError, ValueError, TypeError) as exc:
+        log(f"⚠ H2 原生渠道探测调度异常：{exc}")
+    return False
+
+
 def _run_h2_colo_rebalance() -> bool:
     """Run guarded H2 channel reallocation from local/global quality evidence."""
     cfg = _warp()
@@ -17679,6 +17740,7 @@ def main():
     last_watermark = -1
     next_error_eval = 0.0
     last_h2_colo_rebalance = 0.0
+    last_h2_native_probe = 0.0
     total = errors = consecutive_errors = 0
     transport_errors = 0
     reject_ratio = 0.0
@@ -17724,6 +17786,15 @@ def main():
             if observe and now - last_proxy_check > CFG["intervals"]["proxy_check_sec"]:
                 last_proxy_check = now
                 _submit_once("proxy-config", check_9router_outbound_proxy)
+
+            # ---- H2 原生渠道探测（默认每 15 分钟，限并发后台执行） ----
+            # 仅在动态调整开关开启时刷新证据；探测脚本使用原子文件发布，
+            # 同名后台任务与跨进程 flock 双重防重入，不阻塞主循环。
+            if _warp().get("h2_colo_rebalance_enabled", False) and \
+                    now - last_h2_native_probe >= float(
+                        _warp().get("h2_colo_probe_interval_sec", 900)):
+                if _submit_once("h2-native-channel-probe", _run_native_channel_probe):
+                    last_h2_native_probe = now
 
             # ---- H2 Colo 日志驱动再平衡（每 5 分钟后台评估） ----
             # 日常迁移要求真实 429 压力 + 模型层 OK/quota 证据；08:00 回归基线

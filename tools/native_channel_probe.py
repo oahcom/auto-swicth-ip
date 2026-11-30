@@ -14,7 +14,7 @@
                  IPv6 与 colo。清单来自 .warp/h2/channels.json
 
 输出：.warp/channel_latency.json（含 ts，可增量对比）+ 控制台排行。
-用法：native_channel_probe.py [all|nodes|channels|warp-endpoint] [-n 样本数]
+用法：native_channel_probe.py [all|health|nodes|channels|warp-endpoint] [-n 样本数] [--workers 并发数]
 """
 import json
 import re
@@ -57,13 +57,14 @@ def tls_handshake(host, port, timeout=6.0):
         return None
 
 
-def probe_warp_endpoints(samples=3):
-    rows = []
-    for ip in WARP_ENDPOINTS:
+def probe_warp_endpoints(samples=3, workers=4):
+    def one(ip):
         vals = [v for v in (tcp_connect(ip, 443) for _ in range(samples)) if v is not None]
-        rows.append({"endpoint": ip, "n": len(vals),
-                     "tcp_ms": round(min(vals), 1) if vals else None})
-    return rows
+        return {"endpoint": ip, "n": len(vals),
+                "tcp_ms": round(min(vals), 1) if vals else None}
+
+    with ThreadPoolExecutor(max_workers=max(1, min(int(workers), 8))) as ex:
+        return list(ex.map(one, WARP_ENDPOINTS))
 
 
 def probe_nodes(samples=2, workers=12):
@@ -141,22 +142,32 @@ def main():
     args = sys.argv[1:]
     mode = "all"
     samples = None
-    for i, a in enumerate(args):
-        if a == "-n" and i + 1 < len(args):
-            samples = int(args[i + 1])
-        elif not a.startswith("-") and a in ("all", "nodes", "channels", "warp-endpoint"):
+    workers = 4
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-n", "--workers") and i + 1 < len(args):
+            value = int(args[i + 1])
+            if a == "-n":
+                samples = max(1, min(value, 5))
+            else:
+                workers = max(1, min(value, 8))
+            i += 2
+            continue
+        if not a.startswith("-") and a in ("all", "health", "nodes", "channels", "warp-endpoint"):
             mode = a
+        i += 1
 
     result = {"ts": int(time.time())}
-    if mode in ("all", "warp-endpoint"):
-        rows = probe_warp_endpoints(samples or 3)
+    if mode in ("all", "health", "warp-endpoint"):
+        rows = probe_warp_endpoints(samples or 3, workers=workers)
         result["warp_endpoints"] = rows
         print("== warp-endpoint TCP/443 (ms, min-of-samples) ==")
         fmt_table(sorted(rows, key=lambda r: (r["tcp_ms"] is None, r["tcp_ms"] or 0)),
                   ["endpoint", "n", "tcp_ms"])
         print()
     if mode in ("all", "nodes"):
-        rows = probe_nodes(samples or 2)
+        rows = probe_nodes(samples or 2, workers=workers)
         result["nodes"] = rows
         ok = sorted([r for r in rows if r["tcp_ms"] is not None], key=lambda r: r["tcp_ms"])
         bad = [r for r in rows if r["tcp_ms"] is None]
@@ -165,8 +176,8 @@ def main():
         print(f"（最差 10：）")
         fmt_table(ok[-10:], ["node", "colo", "tcp_ms", "tls_ms", "probe_ok"])
         print(f"不可达 {len(bad)} 个（详见 JSON）\n")
-    if mode in ("all", "channels"):
-        rows = probe_channels(samples or 1)
+    if mode in ("all", "health", "channels"):
+        rows = probe_channels(samples or 1, workers=workers)
         result["channels"] = rows
         ok = [r for r in rows if r["result"]]
         ok.sort(key=lambda r: r["result"]["tls_ms"])
@@ -181,8 +192,12 @@ def main():
         fmt_table(flat[-10:], ["channel", "colo", "tls_ms", "ttfb_ms", "egress_ip"])
         print(f"失败 {len(bad)} 条（详见 JSON）")
 
-    with open(OUT, "w") as f:
+    tmp_out = OUT + ".tmp"
+    with open(tmp_out, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=1)
+        f.flush()
+        _os.fsync(f.fileno())
+    _os.replace(tmp_out, OUT)
     print(f"\n结果已写入 {OUT}")
 
 
