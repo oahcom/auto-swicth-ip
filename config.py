@@ -346,7 +346,7 @@ CFG = {
         "h2_colo_global_selector_pool_enabled": True,
         # Actual production channel allocation remains disabled until the
         # shared sing-box preload has passed controlled installation/acceptance.
-        "h2_colo_rebalance_enabled": False,
+        "h2_colo_rebalance_enabled": True,
         "h2_colo_probe_interval_sec": 900,
         "h2_colo_probe_channel_workers": 8,
         "h2_colo_probe_warp_workers": 4,
