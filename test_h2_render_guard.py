@@ -457,3 +457,40 @@ def test_ledger_devices_count_as_capacity(tmp_path, monkeypatch):
     # 护栏本身必须仍然拦得住：这里要的是「不触发」，不是「绕过」。
     rc = mod.render(print_only=True)
     assert rc == 0, f"台账设备没被算进容量，渲染被拒 (rc={rc})"
+
+
+def test_member_order_applies_per_colo_shrink_without_renumbering(tmp_path, monkeypatch):
+    """缩容只删超额 colo 成员，保留成员的 tag/index/端口契约不变。"""
+    mod = _render_mod()
+    warp = tmp_path / ".warp"
+    warp.mkdir()
+    (warp / "warp-outbound.json").write_text(json.dumps([
+        {"tag": "WARP-H2-NRT-1"}, {"tag": "WARP-H2-SJC-2"},
+        {"tag": "WARP-H2-NRT-3"}, {"tag": "WARP-H2-NRT-4"},
+    ]))
+    monkeypatch.setattr(mod, "PROJECT", tmp_path)
+
+    order, added = mod._member_order([
+        {"colo": "NRT"}, {"colo": "SJC"}, {"colo": "LHR"},
+    ])
+
+    assert order == [("WARP-H2-NRT-1", "NRT"),
+                    ("WARP-H2-SJC-2", "SJC"),
+                    ("WARP-H2-LHR-5", "LHR")]
+    assert added == ["WARP-H2-LHR-5"]
+
+
+def test_member_order_zero_cap_removes_all_members_for_colo(tmp_path, monkeypatch):
+    """某 colo 配额归零时，其旧成员不再被无条件保留。"""
+    mod = _render_mod()
+    warp = tmp_path / ".warp"
+    warp.mkdir()
+    (warp / "warp-outbound.json").write_text(json.dumps([
+        {"tag": "WARP-H2-NRT-1"}, {"tag": "WARP-H2-SJC-2"},
+    ]))
+    monkeypatch.setattr(mod, "PROJECT", tmp_path)
+
+    order, added = mod._member_order([{"colo": "SJC"}])
+
+    assert order == [("WARP-H2-SJC-2", "SJC")]
+    assert added == []

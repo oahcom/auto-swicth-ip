@@ -84,7 +84,7 @@ def h2_channels() -> list[dict]:
     当天新发现的块）。轮转保证每个块先各拿一条，再谈第二条。
     """
     nodes_map = warp_blocks.load_map()
-    table = CFG["warp"]["blocks"]["table"]
+    table = warp_blocks._table(CFG)
     blk_pos = {b["colo"]: i for i, b in enumerate(table)}
     out = []
     for ch in warp_blocks.channels(CFG, nodes_map):
@@ -104,17 +104,36 @@ def h2_channels() -> list[dict]:
                 saved = json.loads(ledger_path.read_text())
             except (OSError, ValueError):
                 saved = []
+            # The old ledger is a compatibility fallback, not permission to
+            # resurrect a colo that an operator explicitly set to zero.
+            base_cap = warp_blocks.channels_per_block(CFG)
+            caps = {str(b["colo"]): warp_blocks.block_carrier_channels(
+                b, base_cap, "h2") for b in table if b.get("colo")}
+            kept: dict[tuple[str, str], int] = {}
             for row in saved:
+                channel = str(row.get("channel") or "")
+                parts = channel.split("-")
+                colo = row.get("colo") or (parts[2] if len(parts) > 3 else None)
+                category = parts[3] if len(parts) > 4 else "REG"
+                if not colo:
+                    continue
+                cap = caps.get(str(colo), base_cap)
+                key = (str(colo), category)
+                if cap <= 0 or kept.get(key, 0) >= cap:
+                    continue
                 out.append({
                     "tag": row.get("channel"),
                     "node": row.get("node"),
-                    "colo": row.get("colo"),
-                    "colo_measured": row.get("colo"),
+                    "colo": colo,
+                    "colo_measured": colo,
+                    "category": {"REG": "regular", "IRR": "irregular"}.get(
+                        category, "regular"),
                     "carrier": "h2",
                     "index": row.get("index", 0),
                     "family": "v4",
                     "_saved_device": row.get("device"),
                 })
+                kept[key] = kept.get(key, 0) + 1
             print(f"块模型未筛出 h2 渠道，改用台账 {len(out)} 条"
                   f"（.warp/h2/channels.json）", file=sys.stderr)
     # **台账/块模型都只是起点，不是天花板**：设备够的时候（远端实测 16 台空闲
@@ -129,13 +148,15 @@ def h2_channels() -> list[dict]:
     # 从来没被补出来的新 colo。远端 block-map 里有 43 个 h2 节点、8 个 colo，
     # 实际投产的只有块模型那一份。
     have = {c["node"] for c in out}
-    base_cap = int((CFG["warp"].get("blocks") or {}).get("channels_per_block") or 0)
-    # 块表里可以给单个块写 `channels` 覆盖全局值（见 warp_blocks.block_channels）。
+    base_cap = warp_blocks.channels_per_block(CFG)
+    # H2/CF has an independent per-colo cap (`h2_channels`); legacy `channels`
+    # remains the fallback when no carrier-specific value is configured.
     blk_cap: dict[str, int] = {}
-    for blk in ((CFG["warp"].get("blocks") or {}).get("table") or []):
-        if isinstance(blk, dict) and blk.get("colo") and blk.get("channels") is not None:
-            blk_cap[str(blk["colo"])] = max(0, int(blk["channels"]))
-    per_colo: dict[str, int] = {}
+    for blk in table:
+        if isinstance(blk, dict) and blk.get("colo"):
+            blk_cap[str(blk["colo"])] = warp_blocks.block_carrier_channels(
+                blk, base_cap, "h2")
+    per_colo_category: dict[tuple[str, str], int] = {}
     for c in out:
         # 台账里的 `colo` 字段是 null（只有 `member_tag` 里有块名），从 tag 兜底，
         # 否则 per_colo 恒空、上限永远不生效（同一 colo 会被补出任意多条）。
@@ -145,7 +166,9 @@ def h2_channels() -> list[dict]:
             colo = parts[2] if len(parts) > 3 else None
         if colo:
             c["colo"] = c["colo_measured"] = colo
-            per_colo[colo] = per_colo.get(colo, 0) + 1
+            category = str(c.get("category") or "regular")
+            key = (str(colo), category)
+            per_colo_category[key] = per_colo_category.get(key, 0) + 1
     # 按 colo 分组、组内按名字排序：同一批新增在两次渲染间保持稳定。
     cand: dict[str, list[str]] = {}
     for node, meta in nodes_map.items():
@@ -157,15 +180,19 @@ def h2_channels() -> list[dict]:
     added = 0
     for colo in sorted(cand):
         cap = blk_cap.get(colo, base_cap)
+        if cap <= 0:
+            continue
         for node in sorted(cand[colo]):
-            if cap and per_colo.get(colo, 0) >= cap:
-                break
+            category = str((nodes_map.get(node) or {}).get("category") or "regular")
+            key = (colo, category)
+            if per_colo_category.get(key, 0) >= cap:
+                continue
             out.append({"tag": f"WARP-H2-{colo}-{nxt}",
                         "node": node, "colo": colo,
-                        "colo_measured": colo, "carrier": "h2",
+                        "colo_measured": colo, "category": category, "carrier": "h2",
                         "index": nxt, "family": "v4",
                         "_saved_device": None})
-            per_colo[colo] = per_colo.get(colo, 0) + 1
+            per_colo_category[key] = per_colo_category.get(key, 0) + 1
             nxt += 1
             added += 1
     if added:
@@ -279,7 +306,20 @@ def device_holders(unit_dir: str | Path = "/etc/systemd/system") -> dict[str, li
             continue
         if r.stdout.strip() != "active":
             continue
-        for line in svc.read_text(errors="ignore").splitlines():
+        try:
+            unit_text = svc.read_text(errors="ignore")
+        except PermissionError:
+            # Production unit files may be root-readable only. systemd exposes
+            # the effective property to an unprivileged caller, so do not make
+            # channel rendering depend on direct filesystem read permission.
+            try:
+                prop = subprocess.run(
+                    ["systemctl", "show", svc.name, "-p", "WorkingDirectory", "--value"],
+                    capture_output=True, text=True, timeout=5)
+                unit_text = "WorkingDirectory=" + (prop.stdout or "").strip()
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+        for line in unit_text.splitlines():
             if line.startswith("WorkingDirectory="):
                 wd = Path(line.split("=", 1)[1].strip())
                 # 只把 .warp/ 下的设备目录算作「持有设备」。项目根目录
@@ -357,13 +397,13 @@ def free_devices(unit_dir: str | Path = "/etc/systemd/system") -> list[str]:
 
 
 def _member_order(chs: list[dict]) -> tuple[list[tuple[str, str]], list[str]]:
-    """既有成员顺序 + 块模型里还没成线的新渠道。
+    """按当前块模型配额收敛成员，同时保持保留成员的 tag/端口不变。
 
     返回 `([(member_tag, colo)], [新增的 member_tag])`。
 
-    既有成员一律原样保留 —— 顺序、编号都不动（docs/established-facts.md 13c：
-    `WARP-H2-<COLO>-<N>` ↔ SOCKS 1180+N 是写进 selector 的契约）。块模型里某个
-    colo 的渠道数多于既有成员数时，多出来的按「既有最大编号 + 1」续号补成员。
+    既有成员按 colo 原顺序保留到目标数量，超额成员从成员表中退出；保留成员
+    的编号绝不重排（docs/established-facts.md 13c：`WARP-H2-<COLO>-<N>` ↔
+    SOCKS 1180+N 是 selector 契约）。扩容时按「既有最大编号 + 1」续号。
     新测出的 colo（BOM/FRA/GIG/LHR…）就是靠这一步进来的：只读 warp-outbound
     的话，没有既有成员的 colo 永远渲染不出来（2026-11-05 实测 29 条渠道只有
     19 个成员）。
@@ -377,13 +417,18 @@ def _member_order(chs: list[dict]) -> tuple[list[tuple[str, str]], list[str]]:
                 order.append((t, t.split("-")[2]))
     except (OSError, ValueError, KeyError):
         pass
-    have: dict[str, int] = {}
-    for _, colo in order:
-        have[colo] = have.get(colo, 0) + 1
+    historical_order = list(order)
     want: dict[str, int] = {}
     for ch in chs:
         want[ch["colo"]] = want.get(ch["colo"], 0) + 1
-    nums = [int(t.rsplit("-", 1)[1]) for t, _ in order
+    kept: list[tuple[str, str]] = []
+    have: dict[str, int] = {}
+    for tag, colo in order:
+        if have.get(colo, 0) < want.get(colo, 0):
+            kept.append((tag, colo))
+            have[colo] = have.get(colo, 0) + 1
+    order = kept
+    nums = [int(t.rsplit("-", 1)[1]) for t, _ in historical_order
             if t.rsplit("-", 1)[1].isdigit()]
     nxt = max(nums, default=-1) + 1
     added: list[str] = []
@@ -544,17 +589,11 @@ def render(print_only: bool = False) -> int:
         free_pool = [d for d in devs if d not in set(saved_dev.values())]
 
     n = min(want_n, len(devs))
-    # **不许因为设备不够而缩小线上规模**。设备数 < 台账条数时，n 会变小，
-    # 渲染出来的单元是 0..n-1 —— 与线上 0..18 的编号重叠，`h2-install.sh`
-    # 一装就把后 16 条停掉（单元文件不在了），而台账/daemon 成员仍以为它们
-    # 在跑。实测：加 3 台空闲设备后 n=3，正好会砍掉 16 条生产线路。
-    # 正确做法是扩容设备（h2-add-devices.sh），不是降级渲染。
-    if live_n and n < live_n and not print_only:
-        print(f"✗ 拒绝渲染：线上已有 {live_n} 条 H2，本次只能渲染 {n} 条"
-              f"（可用设备 {len(devs)} 台）。直接安装会停掉其余 "
-              f"{live_n - n} 条线路。\n"
-              f"  扩容设备：./deploy/h2-add-devices.sh {live_n - n}\n"
-              f"  只预览：加 --print（不写文件）", file=sys.stderr)
+    # 配额缩容已在 fixed_order 中按 colo 明确裁剪；此处只阻止因设备缺失
+    # 导致的意外截断，不能再用 live_n 阻止有意缩容。
+    if n < want_n and not print_only:
+        print(f"✗ 拒绝渲染：目标需要 {want_n} 台设备，当前可用 {len(devs)} 台；"
+              "为避免意外缩容，先补设备再执行", file=sys.stderr)
         return 1
     if n < want_n:
         print(f"⚠ 渠道 {len(chs)} 条（去重 {len({c['node'] for c in chs})} 个节点），"

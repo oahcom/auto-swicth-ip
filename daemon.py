@@ -4275,7 +4275,7 @@ def _save_warp_line_state(force: bool = False) -> None:
     global _WARP_LINE_LAST_SAVE
     now = time.time()
     with _WARP_LINE_SAVE_LOCK:
-        if not force and now - _WARP_LINE_LAST_SAVE < 5.0:
+        if not force and now - _WARP_LINE_LAST_SAVE < 15.0:
             return
         _WARP_LINE_LAST_SAVE = now
     with _WARP_LINE_CV:
@@ -6760,21 +6760,28 @@ def _warp_line_restart(member: dict, reason: str,
                 # 落地节点只发这一个出口，重启换 IP 对它无效，必须熔断 ——
                 # 否则就是每 8~10 秒重启一次、每次掐断在途连接的死循环。
                 fuse = max(2, int(_warp().get("restart_ip_stuck_fuse", 3)))
-                hist = [x for x in (st.get("restart_ip_hist") or [])
-                        if isinstance(x, str)]
-                hist.append(ip)
-                st["restart_ip_hist"] = hist[-fuse:]
-                if (len(st["restart_ip_hist"]) >= fuse
-                        and len(set(st["restart_ip_hist"])) == 1):
-                    stuck_until_new = now + float(
-                        _warp().get("restart_ip_stuck_hold_sec", 900))
-                    st["ip_stuck_until"] = stuck_until_new
+                if fuse >= 1000:
+                    # 999999 表示禁用熔断，不再无限累积 restart_ip_hist
+                    st["restart_ip_hist"] = []
+                else:
+                    hist = [x for x in (st.get("restart_ip_hist") or [])
+                            if isinstance(x, str)]
+                    hist.append(ip)
+                    st["restart_ip_hist"] = hist[-fuse:]
+                    if (len(st["restart_ip_hist"]) >= fuse
+                            and len(set(st["restart_ip_hist"])) == 1):
+                        stuck_until_new = now + float(
+                            _warp().get("restart_ip_stuck_hold_sec", 900))
+                        st["ip_stuck_until"] = stuck_until_new
             else:
                 # 取不到地址时不推进历史：那不是「换地址失败」，是隧道坏了。
-                hist = [x for x in (st.get("restart_ip_hist") or [])
-                        if isinstance(x, str)]
-                st["restart_ip_hist"] = hist[-(max(2, int(_warp().get(
-                    "restart_ip_stuck_fuse", 3))) - 1):] or []
+                fuse = max(2, int(_warp().get("restart_ip_stuck_fuse", 3)))
+                if fuse >= 1000:
+                    st["restart_ip_hist"] = []
+                else:
+                    hist = [x for x in (st.get("restart_ip_hist") or [])
+                            if isinstance(x, str)]
+                    st["restart_ip_hist"] = hist[-(fuse - 1):] or []
                 # 落盘失败原因，让 `asip chan` 能显示「为什么拿不到出口」，
                 # 而不是只印一个 `无地址`。值是人话，已过 `_EGRESS_HINT`。
                 st["egress_error"] = _egress_error_hint(member["port"]) or "unknown"

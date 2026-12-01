@@ -476,6 +476,37 @@ def test_h2_channel_tag_does_not_collide_with_wg():
     assert len(tags) == len(set(tags)), "渠道 tag 撞名"
 
 
+def test_wg_and_cf_channel_caps_are_independent():
+    """一个 colo 可以只增 CF/H2 渠道，不被 WG 配额牵连。"""
+    m = nodes_map()
+    m["cf1"] = {"colo": "SJC", "category": "regular", "ok": 1, "n": 1,
+                 "carrier": "h2"}
+    m["cf2"] = {"colo": "SJC", "category": "regular", "ok": 1, "n": 1,
+                 "carrier": "h2"}
+    c = cfg(per=2, table=[{"colo": "SJC", "wg_channels": 1,
+                           "h2_channels": 2}])
+    chs = wb.channels(c, m)
+    wg = [x for x in chs if x["colo"] == "SJC" and x.get("carrier") != "h2"]
+    cf = [x for x in chs if x["colo"] == "SJC" and x.get("carrier") == "h2"]
+    assert len([x for x in wg if x["category"] == "regular"]) == 1
+    assert len([x for x in cf if x["category"] == "regular"]) == 2
+
+
+def test_operator_override_can_create_cf_only_colo(tmp_path, monkeypatch):
+    """任意新 colo 可由 override 建块，CF 节点能展开为 H2 渠道。"""
+    override = tmp_path / "channel-overrides.json"
+    override.write_text(json.dumps({"version": 1, "colos": {
+        "XYZ": {"wg_channels": 0, "h2_channels": 1}
+    }}))
+    monkeypatch.setattr(wb, "channel_overrides_path", lambda: override)
+    m = {"cf-xyz": {"colo": "XYZ", "category": "regular", "ok": 2,
+                    "n": 2, "carrier": "h2"}}
+    chs = wb.channels(cfg(per=2, table=[]), m)
+    assert [(x["tag"], x["node"]) for x in chs if x.get("carrier") == "h2"] == [
+        ("WARP-H2-XYZ-REG-0", "cf-xyz")]
+    assert not [x for x in chs if x["colo"] == "XYZ" and x.get("carrier") != "h2"]
+
+
 # ---------------------------------------------------------- 自动补块（新 colo）
 
 def test_discovered_colo_becomes_a_block():

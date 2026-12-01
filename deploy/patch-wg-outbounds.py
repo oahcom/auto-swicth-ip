@@ -42,12 +42,15 @@ def main() -> int:
 
     cfg = json.loads(CFG.read_text())
     want = [w for w in json.loads(WARP.read_text()) if w["tag"].startswith(PREFIX)]
-    if not want:
-        print("UNCHANGED")
-        return 0
-
-    have = {o.get("tag") for o in cfg.get("outbounds", [])}
+    wanted_by_tag = {w["tag"]: w for w in want}
+    current_outbounds = list(cfg.get("outbounds", []))
+    managed = lambda tag: str(tag or "").startswith(PREFIX)
+    removed = [o.get("tag") for o in current_outbounds
+               if managed(o.get("tag")) and o.get("tag") not in wanted_by_tag]
+    have = {o.get("tag") for o in current_outbounds}
     added = [w for w in want if w["tag"] not in have]
+    changed = [w for w in want if w["tag"] in have and
+               next((o for o in current_outbounds if o.get("tag") == w["tag"]), None) != w]
 
     sel = next((o for o in cfg.get("outbounds", [])
                 if o.get("tag") == "opencode-out"), None)
@@ -58,24 +61,32 @@ def main() -> int:
 
     cur = list(sel.get("outbounds") or [])
     new = [w["tag"] for w in want if w["tag"] not in cur]
-    if not added and not new:
+    stale = [t for t in cur if managed(t) and t not in wanted_by_tag]
+    if not added and not new and not removed and not stale and not changed:
         print("UNCHANGED")
         return 0
 
     if check_only:
-        print(f"CHANGED 待并入出口 {len(added)} 条、selector 缺 {len(new)} 项")
+        print(f"CHANGED 新增 {len(added)}、更新 {len(changed)}、删除 {len(removed)} 条；"
+              f"selector 新增 {len(new)}、删除 {len(stale)} 项")
         return 1
 
-    cfg["outbounds"].extend(added)
+    cfg["outbounds"] = [o for o in current_outbounds
+                         if not (managed(o.get("tag")) and o.get("tag") not in wanted_by_tag)]
+    cfg["outbounds"] = [o for o in cfg["outbounds"] if o.get("tag") not in wanted_by_tag]
+    cfg["outbounds"].extend(want)
     # proxy 垫底：WARP 全挂时仍有直连兜底，这是原配置的既有约定。
+    cur = [t for t in cur if not managed(t)]
+    ordered_warp = [w["tag"] for w in want]
     if "proxy" in cur:
-        cur = [t for t in cur if t != "proxy"] + new + ["proxy"]
+        cur = [t for t in cur if t != "proxy"] + ordered_warp + ["proxy"]
     else:
-        cur = cur + new
+        cur = cur + ordered_warp
     sel["outbounds"] = cur
 
     CFG.write_text(json.dumps(cfg, indent=2))
-    print(f"CHANGED 新增出口 {len(added)} 条，selector 现有 {len(cur)} 项")
+    print(f"CHANGED 新增 {len(added)}、更新 {len(changed)}、删除 {len(removed)} 条；"
+          f"selector 现有 {len(cur)} 项")
     return 0
 
 

@@ -53,8 +53,44 @@ def _blocks(cfg: dict) -> dict:
     return (cfg.get("warp") or {}).get("blocks") or {}
 
 
+def channel_overrides_path() -> Path:
+    """Runtime channel-count overrides, separate from the static config table."""
+    import os
+    return Path(os.environ.get(
+        "ASIP_CHANNEL_OVERRIDES_FILE",
+        str(PROJECT / ".warp" / "channel-overrides.json")))
+
+
+def _channel_overrides() -> dict[str, dict]:
+    try:
+        data = json.loads(channel_overrides_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"渠道覆盖文件不可读或 JSON 损坏: {channel_overrides_path()}: {exc}") from exc
+    rows = data.get("colos") if isinstance(data, dict) else None
+    if not isinstance(rows, dict):
+        raise ValueError(f"渠道覆盖文件缺少 colos 对象: {channel_overrides_path()}")
+    return rows
+
+
 def _table(cfg: dict) -> list[dict]:
-    return list(_blocks(cfg).get("table") or [])
+    """Static config plus operator-managed per-colo channel overrides."""
+    rows = [dict(x) for x in (_blocks(cfg).get("table") or [])
+            if isinstance(x, dict)]
+    by_colo = {str(x.get("colo")): x for x in rows if x.get("colo")}
+    for colo, override in sorted(_channel_overrides().items()):
+        if not isinstance(override, dict):
+            continue
+        row = by_colo.get(str(colo))
+        if row is None:
+            row = {"colo": str(colo), "loc": COLO_LOC.get(str(colo), str(colo)),
+                   "carrier": "both", "auto": True}
+            rows.append(row)
+            by_colo[str(colo)] = row
+        row.update({k: v for k, v in override.items()
+                    if k in ("wg_channels", "h2_channels", "channels")})
+    return rows
 
 
 def channels_per_block(cfg: dict) -> int:
@@ -76,6 +112,17 @@ def block_channels(blk: dict, default: int) -> int:
     if n is None:
         return default
     return max(0, min(int(n), default * 8))   # 上限护栏：块表抄错别把设备烧光
+
+
+def block_carrier_channels(blk: dict, default: int, carrier: str) -> int:
+    """Per-carrier cap; legacy `channels` remains the fallback."""
+    key = "h2_channels" if carrier == "h2" else "wg_channels"
+    if blk.get(key) is None:
+        return block_channels(blk, default)
+    try:
+        return max(0, min(int(blk[key]), default * 8))
+    except (TypeError, ValueError):
+        raise ValueError(f"{blk.get('colo')}: {key} 必须是非负整数")
 
 
 def enabled(cfg: dict) -> bool:
@@ -281,7 +328,7 @@ def channels(cfg: dict, nodes_map: dict | None = None,
         # 在另一个块里再挂一台设备 —— 所以这类块的块名是「预期落点」，实测
         # 落点以 trace 为准，`build_map` 会把漂移记进 `drift`。
         pin = [t for t in (blk.get("pin") or []) if t in nodes_map]
-        per_blk = block_channels(blk, per)
+        per_blk = block_carrier_channels(blk, per, "wg")
         for cat in CATEGORIES:
             pool = ([t for t in pin
                      if (nodes_map.get(t) or {}).get("category") == cat]
@@ -316,7 +363,7 @@ def channels(cfg: dict, nodes_map: dict | None = None,
         if colo in skip:
             continue
         pin = [t for t in (blk.get("pin") or []) if t in nodes_map]
-        per_blk = block_channels(blk, per)
+        per_blk = block_carrier_channels(blk, per, "h2")
         for cat in CATEGORIES:
             pool = ([t for t in pin
                      if (nodes_map.get(t) or {}).get("category") == cat]

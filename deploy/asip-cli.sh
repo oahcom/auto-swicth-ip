@@ -4,6 +4,15 @@
 # 本脚本不含任何站点设置：日志路径、密钥、Clash API、selector、隧道清单全部来自
 # deploy/asip-cli-conf.sh 在部署时生成的设置文件。写死过一份的下场是换目录/改端口
 # 后仍指向旧位置，而症状（日志不动、隧道全「不可达」）看起来像服务故障。
+# `asip channel` 是独立的 colo 渠道管理命令：必须在加载日志/隧道诊断配置之前
+# 分流，否则 cli.env 缺失或成员表校验会让本来只依赖项目配置的渠道管理无法启动。
+if [ "${1:-}" = "channel" ] || [ "${1:-}" = "channels" ] || [ "${1:-}" = "ch" ]; then
+  _ASIP_SCRIPT="$(readlink -f "${BASH_SOURCE[0]}")"
+  _ASIP_ROOT="$(cd "$(dirname "$_ASIP_SCRIPT")/.." && pwd)"
+  shift
+  exec "${ASIP_PY:-python3}" "$_ASIP_ROOT/tools/channel_admin.py" "$@"
+fi
+
 ASIP_CLI_ENV="${ASIP_CLI_ENV:-$HOME/.config/asip/cli.env}"
 if [ ! -r "$ASIP_CLI_ENV" ]; then
   echo "✗ 缺少 asip 设置: $ASIP_CLI_ENV" >&2
@@ -118,6 +127,12 @@ asip — auto-switch-ip 日志与出口诊断
   asip warp cycles     24h IP 可用周期样本与生效的最小周期
   asip chan            渠道健康：成功率/ban 率/机房/colo/出口段/订阅源（-h 看参数）
   asip chan --html F   同上，输出可直接打开的 HTML
+  asip channel list    列出每个 colo 的 WG/CF(H2) 渠道数与实测节点数
+  asip channel add NRT --carrier cf   给 NRT 增加 1 条 CF/H2 渠道
+  asip channel rm SJC --carrier wg    从 SJC 减少 1 条 WG 渠道
+  asip channel set BOM --carrier both --count 2   两种承载各设为 2 条
+  asip channels add NRT --carrier cf  同一功能的 asip 复数别名（不覆盖 asip channel 报表）
+                       carrier: wg / cf / both；--count 对 add/rm 是增减数，对 set 是目标数
   asip blk             块视图：每个 colo 块有哪些节点、延迟、谁在用
   asip blk --blocks    块池视角：块内**全部**节点，标出哪几个排成线位、哪些是候补
   asip blk --colo NRT  只看一个块；加 --delay 现测延迟（慢，并发会打满出口）
@@ -1414,7 +1429,7 @@ case "${1:-}" in
   # 用 exec 而不是调用后返回：退出码要原样透出去（2 = 有 relay 不可用）。
   vercel) shift; exec "$ASIP_PY" "$ASIP_DIR/vercel_relay_cli.py" "$@" ;;
   # 渠道健康报表：参数全在 python 里（argparse 管，别在 bash 里再抄一份）。
-  chan|channel) shift; exec "$ASIP_PY" "$ASIP_DIR/tools/channel_report.py" "$@" ;;
+  chan) shift; exec "$ASIP_PY" "$ASIP_DIR/tools/channel_report.py" "$@" ;;
   # 块视图：块内节点清单 / 延迟 / 当前绑定，参数全在 python 里。
   blk|block) shift; exec "$ASIP_PY" "$ASIP_DIR/tools/block_view.py" "$@" ;;
   st|status)

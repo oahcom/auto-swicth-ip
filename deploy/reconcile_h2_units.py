@@ -191,6 +191,8 @@ def main() -> int:
                     help="真执行剪除；默认只报告")
     ap.add_argument("--keep-files", action="store_true",
                     help="只停用不删单元文件（需要回滚时用）")
+    ap.add_argument("--allow-active", action="store_true",
+                    help="允许停止已从新成员表移除的 active 线路；仅用于显式渠道缩容")
     ap.add_argument("--unit-dir", default=os.environ.get("ASIP_SYSTEM_UNIT_DIR")
                     or DEFAULT_UNIT_DIR)
     args = ap.parse_args()
@@ -236,7 +238,7 @@ def main() -> int:
             print(f"  ⊘ {name}: 在保护名单（{PROTECT_ENV}），跳过")
             continue
         st = unit_state(name)
-        if st == "active":
+        if st == "active" and not args.allow_active:
             # 闸二：正在服务流量。台账缺它不等于它没用 —— 可能是台账没跟上。
             print(f"  ⊘ {name}: 状态 {st}，正在服务流量，跳过")
             continue
