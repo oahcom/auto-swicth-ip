@@ -136,11 +136,14 @@ def verdict(res: dict) -> str:
         return "ERR"
     status = res.get("status")
     head = res.get("head") or ""
+    # Error type and HTTP status are separate: FreeTierError is an egress-IP
+    # rate-limit signal even when the upstream wraps it in HTTP 403.
+    if "FreeTierError" in head or "FreeUsageLimitError" in head \
+            or "Free usage limit reached" in head or "Rate limit exceeded" in head:
+        return "EGRESS_RATE_LIMIT"
+    if "abusive traffic" in head:
+        return "ABUSE_403"
     if status == 429:
-        if "FreeTierError" in head or "abusive traffic" in head:
-            return "429_FLAGGED"
-        if "FreeUsageLimitError" in head:
-            return "429_QUOTA"
         return "429_OTHER"
     if status == 200:
         return "PASS" if head.startswith("data:") else "200_NO_DATA"

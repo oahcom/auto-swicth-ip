@@ -77,14 +77,20 @@ def check_file(path: Path) -> list[tuple[str, str]]:
     seen: set[tuple[str, str]] = set()
 
     def walk(table: symtable.SymbolTable, prefix: str,
-             outer_defined: set[str]) -> None:
+             outer_defined: set[str], in_class_scope: bool = False) -> None:
         # 本作用域自己定义的名字（参数、局部赋值、import…）
         local = {s.get_name() for s in table.get_symbols()
                  if s.is_assigned() or s.is_imported() or s.is_parameter()
                  or s.is_namespace()}
         for sym in table.get_symbols():
             name = sym.get_name()
-            if name in BUILTINS or name in PEP649_INTERNALS or name in module_defined or name in local:
+            if (name in BUILTINS or name in PEP649_INTERNALS
+                    or name in module_defined or name in local):
+                continue
+            # Methods (and nested functions inside methods) receive the implicit
+            # __class__ closure cell from their enclosing class body. symtable
+            # reports it as free, but it is not an unresolved global name.
+            if name == "__class__" and in_class_scope:
                 continue
             if name in outer_defined:
                 continue
@@ -95,8 +101,10 @@ def check_file(path: Path) -> list[tuple[str, str]]:
                     seen.add(key)
                     missing.append(key)
         child_defined = set(local)
+        child_in_class = in_class_scope or table.get_type() == "class"
         for child in table.get_children():
-            walk(child, prefix + child.get_name() + ".", child_defined)
+            walk(child, prefix + child.get_name() + ".", child_defined,
+                 child_in_class)
 
     walk(top, "", set())
     return missing

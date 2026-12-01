@@ -14,10 +14,15 @@ def test_http_200_classified_ok():
     assert classify_response(200, "data: {...}") == ProbeClass.OK
 
 
-def test_free_usage_limit_not_ip_blocked():
+def test_free_usage_limit_is_exit_ip_rate_limit():
     got = classify_response(429, '{"error":{"type":"FreeUsageLimitError"}}')
-    assert got == ProbeClass.ACCOUNT_QUOTA
+    assert got == ProbeClass.EXIT_IP_RATE_LIMITED
     assert got != ProbeClass.IP_BLOCKED
+
+
+def test_free_usage_limit_message_without_type_is_exit_ip_rate_limit():
+    got = classify_response(429, "Free usage limit reached")
+    assert got == ProbeClass.EXIT_IP_RATE_LIMITED
 
 
 def test_http_429_without_body_is_unknown():
@@ -63,20 +68,20 @@ def test_ip_blocked_requires_independent_evidence():
     assert should_retire_exit(e2)
 
 
-def test_account_domain_never_retires():
-    e = FailureEvent("r3", "slot-1", "::1", FailureDomain.ACCOUNT,
-                     "quota", 0.0, "ev-1")
+def test_request_domain_never_retires():
+    e = FailureEvent("r3", "slot-1", "::1", FailureDomain.REQUEST,
+                     "rate429", 0.0, "ev-1")
     assert not should_retire_exit(e)
 
 
-def test_rotate_request_long_retry_is_account():
-    req = {"reason": "rate429", "retry_after_ms": 3600 * 1000}
-    assert classify_rotate_request(req) == FailureDomain.ACCOUNT
+def test_rotate_request_long_retry_remains_exit_ip():
+    req = {"reason": "rate429", "retry_after_ms": 18 * 3600 * 1000}
+    assert classify_rotate_request(req) == FailureDomain.EXIT_IP
 
 
-def test_rotate_request_short_retry_is_request():
+def test_rotate_request_short_retry_remains_exit_ip():
     req = {"reason": "rate429", "retry_after_ms": 1500}
-    assert classify_rotate_request(req) == FailureDomain.REQUEST
+    assert classify_rotate_request(req) == FailureDomain.EXIT_IP
 
 
 def test_rotate_request_transport():

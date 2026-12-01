@@ -1,9 +1,9 @@
-"""Log-evidence policy for temporary WARP Colo allocation.
+"""Evidence policy for temporary WARP Colo allocation.
 
-Quality is derived exclusively from explicit production log verdicts:
-    "模型层: OK" and "模型层: quota"
-Transport, port, DNS, tunnel startup, and configuration errors are not quality
-signals. CF and H2 are independent allocation domains (CF:LAX != H2:LAX).
+Model-layer OK/quota yield is derived only from explicit production log verdicts.
+Persistent native-probe latency/unreachability is an independent local health
+signal and is never mixed into the model-layer OK-rate denominator. CF and H2
+are independent allocation domains (CF:LAX != H2:LAX).
 """
 from __future__ import annotations
 
@@ -21,6 +21,47 @@ _MODEL_LINE = re.compile(
 )
 _H2_TAG = re.compile(r"^WARP-H2-(?P<colo>[A-Z]+)-\d+$")
 _CF_TAG = re.compile(r"^WARP-CF(?:[46])?(?:-[A-Z])?$")
+
+
+def channel_row_colo(row: dict | None) -> str:
+    # Fall back to the canonical H2 tag for legacy ledger rows.
+    colo = ""
+    try:
+        row = row if isinstance(row, dict) else {}
+        colo = str(row.get("colo") or "").strip().upper()
+        tag = str(row.get("member_tag") or row.get("channel") or "")
+        match = _H2_TAG.fullmatch(tag)
+        return colo or match.group("colo")
+    except (AttributeError, TypeError):
+        return colo
+
+
+def validate_policy_state(state: Any, *, exists: bool) -> dict[str, Any]:
+    # Do not replace a corrupt persisted policy state with a new baseline.
+    if not exists:
+        return {}
+    if not isinstance(state, dict):
+        raise ValueError("existing H2 Colo policy state is not a JSON object")
+    if "baseline_assignments" in state and not isinstance(state["baseline_assignments"], dict):
+        raise ValueError("existing H2 Colo baseline_assignments is not an object")
+    if "history" in state and not isinstance(state["history"], list):
+        raise ValueError("existing H2 Colo history is not an array")
+    if "probe_health" in state and not isinstance(state["probe_health"], dict):
+        raise ValueError("existing H2 Colo probe_health is not an object")
+    for key in (
+        "baseline_created_ts", "quota_day_start_ts", "last_daily_reset_ts",
+        "last_move_ts", "last_status_log_ts",
+    ):
+        value = state.get(key)
+        if value is None:
+            continue
+        try:
+            valid_timestamp = math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            valid_timestamp = False
+        if not valid_timestamp:
+            raise ValueError(f"existing H2 Colo state field {key} is not a finite timestamp")
+    return state
 
 
 def quota_day_start(now: float) -> float:
@@ -133,21 +174,20 @@ def analyze_log_quality(
     low_min_quota_tunnels: int = 2,
     low_min_quota_events: int = 6,
     per_tunnel_repeat_quota: int = 2,
-    stable_min_ok_events: int = 2,
+    per_tunnel_min_recent_events: int = 6,
+    per_tunnel_low_ok_rate: float = 0.10,
+    probe_degraded_tags: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Aggregate evidence by separate CF/H2 Colo domains.
 
-    Low quality is a current-window condition: few distinct tunnels produced an
-    OK while several others repeatedly produced explicit quota. No percentages
-    are used. A tunnel with any recent OK is never chosen as a low-quality line.
-
-    High quality is intentionally stricter: the tunnel must have a recent OK,
-    no recent quota, and a strong quota-day history (at least ten OK verdicts
-    and at least twice as many OK as quota). This gives previously proven stable
-    tunnels more restart opportunities without promoting a one-off OK.
+    Model-layer quota evidence identifies low-yield lines; persistent native
+    probe failures/high latency are an independent local degradation signal.
+    Stable OK history contributes destination confidence but is never a hard
+    admission requirement; one recent explicit OK is a valid low-confidence seed.
     """
     domains: dict[str, dict[str, Any]] = {}
     conflicted_units = set(conflicted_units or ())
+    probe_degraded_tags = set(probe_degraded_tags or ())
     for tag, meta in channel_meta.items():
         unit = meta.get("unit") or ""
         if not unit or unit not in active_units:
@@ -158,8 +198,8 @@ def analyze_log_quality(
             "active_tunnels": 0, "quality_eligible_tunnels": 0,
             "config_excluded_tunnels": 0, "recent_ok_tunnels": 0,
             "stable_ok_tunnels": 0, "day_ok_tunnels": 0,
-            "low_quality_tunnels": 0, "recent_ok_events": 0,
-            "recent_quota_events": 0, "day_ok_events": 0,
+            "low_quality_tunnels": 0, "probe_degraded_tunnels": 0,
+            "recent_ok_events": 0, "recent_quota_events": 0, "day_ok_events": 0,
             "day_quota_events": 0, "lines": {},
         })
         group["active_tunnels"] += 1
@@ -214,9 +254,23 @@ def analyze_log_quality(
                 and day_ok >= 10
                 and day_ok >= max(1, day_quota * 2)
             ),
-            "low_quality": recent_ok == 0 and recent_quota >= per_tunnel_repeat_quota,
+            "probe_degraded": tag in probe_degraded_tags,
+            "recent_model_events": recent_ok + recent_quota,
+            "recent_ok_rate": (
+                recent_ok / (recent_ok + recent_quota)
+                if recent_ok + recent_quota else None
+            ),
+            "low_quality": (
+                (recent_ok == 0 and recent_quota >= per_tunnel_repeat_quota)
+                or (
+                    recent_ok + recent_quota >= per_tunnel_min_recent_events
+                    and recent_ok / max(1, recent_ok + recent_quota) <= per_tunnel_low_ok_rate
+                )
+                or tag in probe_degraded_tags
+            ),
         }
         group["recent_ok_tunnels"] += int(recent_ok > 0)
+        group["probe_degraded_tunnels"] += int(tag in probe_degraded_tags)
         group["stable_ok_tunnels"] += int(line["stable_ok"])
         group["day_ok_tunnels"] += int(day_ok > 0)
         group["low_quality_tunnels"] += int(line["low_quality"])
@@ -227,14 +281,29 @@ def analyze_log_quality(
         group["lines"][tag] = line
 
     for group in domains.values():
+        per_channel_low_rate = any(
+            line.get("recent_model_events", 0) >= per_tunnel_min_recent_events
+            and line.get("recent_ok_rate") is not None
+            and line["recent_ok_rate"] <= per_tunnel_low_ok_rate
+            for line in group["lines"].values()
+        )
         group["low_quality"] = bool(
-            group["recent_ok_tunnels"] <= recent_low_ok_tunnel_limit
-            and group["low_quality_tunnels"] >= low_min_quota_tunnels
-            and group["recent_quota_events"] >= low_min_quota_events
+            group["probe_degraded_tunnels"] > 0
+            or per_channel_low_rate
+            or (
+                group["recent_ok_tunnels"] <= recent_low_ok_tunnel_limit
+                and group["low_quality_tunnels"] >= low_min_quota_tunnels
+                and group["recent_quota_events"] >= low_min_quota_events
+            )
         )
         group["high_quality"] = bool(
             group["stable_ok_tunnels"] >= 1
             and group["recent_ok_tunnels"] >= 1
+        )
+        total_recent = group["recent_ok_events"] + group["recent_quota_events"]
+        group["recent_model_events"] = total_recent
+        group["recent_ok_rate"] = (
+            group["recent_ok_events"] / total_recent if total_recent else None
         )
         group["recent_quality_gap"] = (
             group["low_quality_tunnels"] - group["recent_ok_tunnels"]
@@ -247,23 +316,80 @@ def verified_target_nodes(
     target_colo: str,
     selected_nodes: dict[str, str | None],
     node_colos: dict[str, str],
+    selected_counts: dict[str, int] | None = None,
 ) -> list[str]:
-    """Return only nodes actually selected by stable OK tunnels in target H2 Colo.
+    """Rank target-Colo nodes by recent model yield and confidence.
 
-    Candidate nodes from the block map are not quality evidence. A node is
-    eligible for dynamic allocation only after a currently selected tunnel on
-    that exact node has met the stable model-layer OK rule.
+    One real OK admits a low-confidence seed. Stable history improves ranking
+    but never becomes a hard eligibility gate. Usage count breaks quality ties.
     """
     colo = str(target_colo or "").upper()
     group = domains.get(f"H2:{colo}") or {}
-    verified = set()
+    scores: dict[str, dict[str, int]] = {}
     for tag, line in (group.get("lines") or {}).items():
-        if not line.get("stable_ok"):
+        ok = int(line.get("recent_ok") or 0)
+        quota = int(line.get("recent_quota") or 0)
+        if ok <= 0:
             continue
         node = selected_nodes.get(tag)
-        if node and str(node_colos.get(node) or "").upper() == colo:
-            verified.add(node)
-    return sorted(verified)
+        if not node or str(node_colos.get(node) or "").upper() != colo:
+            continue
+        score = scores.setdefault(node, {"ok": 0, "quota": 0, "stable": 0, "events": 0})
+        score["ok"] += ok
+        score["quota"] += quota
+        score["stable"] += int(bool(line.get("stable_ok")))
+        score["events"] += ok + quota
+    usage = selected_counts or {}
+    return sorted(
+        scores,
+        key=lambda node: (
+            -(scores[node]["ok"] / (scores[node]["events"] + 1)),
+            -scores[node]["stable"],
+            -scores[node]["events"],
+            int(usage.get(node, 0)),
+            node,
+        ),
+    )
+
+
+def reconcile_baseline_assignments(
+    tags: list[str],
+    colos: list[str],
+    baseline: dict[str, str] | None = None,
+    current_assignment: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Keep only live baseline entries, then allocate new/invalid tags evenly.
+
+    Removed channel tags must not continue consuming a Colo's baseline capacity.
+    Otherwise a stale historical assignment can push a newly-added channel into
+    a different Colo from its current registration, even when that Colo is empty.
+    """
+    ordered_tags = sorted(set(str(tag) for tag in tags if tag))
+    ordered_colos = sorted({str(colo).upper() for colo in colos if colo})
+    if not ordered_colos:
+        return {}
+    valid_colos = set(ordered_colos)
+    baseline = baseline or {}
+    current_assignment = current_assignment or {}
+    result = {
+        tag: str(baseline[tag]).upper()
+        for tag in ordered_tags
+        if tag in baseline and str(baseline[tag] or "").upper() in valid_colos
+    }
+    counts = {
+        colo: sum(1 for assigned in result.values() if assigned == colo)
+        for colo in ordered_colos
+    }
+    for tag in sorted(set(ordered_tags) - set(result)):
+        current = str(current_assignment.get(tag) or "").upper()
+        # Give a newly introduced Colo its first anchor before balancing extras.
+        if current in counts and counts[current] == 0:
+            target = current
+        else:
+            target = min(ordered_colos, key=lambda colo: (counts[colo], colo))
+        result[tag] = target
+        counts[target] += 1
+    return result
 
 
 def plan_log_rebalance(
@@ -272,61 +398,137 @@ def plan_log_rebalance(
     last_move_ts: float,
     *,
     cooldown_sec: int = 1800,
-    underprovisioned_factor: float = 0.5,
+    global_ok_rate: float | None = None,
+    global_min_events: int = 10,
+    global_low_ok_rate: float = 0.20,
 ) -> dict | None:
-    """Plan one H2-only move, keeping at least one tunnel in every source Colo.
+    """Plan one conservative H2 move from a weaker to a stronger Colo.
 
-    CF groups are calculated separately and never inflate H2 tunnel counts.
+    Local trigger: a quota-dominated source Colo.
+    Global trigger: low aggregate model-layer OK rate, even when no single
+    Colo meets the local poor-quality threshold. Destination ranking is
+    relative; one recent explicit OK seeds a low-confidence candidate.
+    A source always retains at least one tunnel.
     """
     if now - float(last_move_ts or 0.0) < cooldown_sec:
         return None
     h2 = {k: v for k, v in domains.items() if v.get("domain") == "H2"}
-    if not h2:
-        return None
-    counts = [v["active_tunnels"] for v in h2.values() if v["active_tunnels"] > 0]
-    if not counts:
-        return None
-    average = sum(counts) / len(counts)
-    under_limit = max(1, math.floor(average * underprovisioned_factor))
-
-    targets = [
-        v for v in h2.values()
-        if v.get("high_quality")
-        and v["active_tunnels"] <= under_limit
-    ]
-    sources = [
-        v for v in h2.values()
-        if v.get("low_quality") and v["active_tunnels"] > 1
-    ]
-    if not targets or not sources:
+    active = [v for v in h2.values() if int(v.get("active_tunnels") or 0) > 0]
+    if len(active) < 2:
         return None
 
-    source = max(
-        sources,
-        key=lambda v: (
-            v["low_quality_tunnels"],
-            v["recent_quota_events"],
-            -v["recent_ok_tunnels"],
-            v["active_tunnels"],
-        ),
+    total_ok = sum(int(v.get("recent_ok_events") or 0) for v in active)
+    total_quota = sum(int(v.get("recent_quota_events") or 0) for v in active)
+    total_events = total_ok + total_quota
+    if global_ok_rate is None:
+        global_ok_rate = total_ok / total_events if total_events else None
+    global_trigger = bool(
+        global_ok_rate is not None
+        and total_events >= global_min_events
+        and global_ok_rate <= global_low_ok_rate
     )
+
+    def rate(group: dict[str, Any]) -> float:
+        value = group.get("recent_ok_rate")
+        if value is not None:
+            return float(value)
+        ok = int(group.get("recent_ok_events") or 0)
+        quota = int(group.get("recent_quota_events") or 0)
+        return ok / (ok + quota) if ok + quota else -1.0
+
+    # A recent real OK is enough to seed a destination. Stable history is
+    # confidence metadata, not an admission requirement.
+    targets = [v for v in active if int(v.get("recent_ok_events") or 0) > 0]
+    if not targets:
+        return None
+
+    local_sources = [
+        v for v in active
+        if bool(v.get("low_quality")) and int(v.get("active_tunnels") or 0) > 1
+    ]
+    if local_sources:
+        source = min(
+            local_sources,
+            key=lambda v: (rate(v), -int(v.get("low_quality_tunnels") or 0), v["domain_key"]),
+        )
+        trigger = "local_channel_degradation"
+    elif global_trigger:
+        # Independent global trigger: local low_quality need not have fired.
+        sources = [
+            v for v in active
+            if int(v.get("active_tunnels") or 0) > 1
+            and int(v.get("recent_quota_events") or 0) > 0
+            and rate(v) >= 0
+        ]
+        if not sources:
+            return None
+        source = min(
+            sources,
+            key=lambda v: (rate(v), -int(v.get("recent_quota_events") or 0), v["domain_key"]),
+        )
+        trigger = "global_ok_rate_pressure"
+    else:
+        return None
+
+    destinations = [v for v in targets if v["domain_key"] != source["domain_key"]]
+    if not destinations:
+        return None
     target = max(
-        targets,
+        destinations,
         key=lambda v: (
-            v["stable_ok_tunnels"],
-            v["recent_ok_events"],
-            -v["active_tunnels"],
+            rate(v),
+            int(v.get("stable_ok_tunnels") or 0),
+            int(v.get("recent_ok_events") or 0),
+            -int(v.get("active_tunnels") or 0),
+            v["domain_key"],
         ),
     )
+    # Pick the weakest individual line, not the source Colo average: a bad
+    # line must remain actionable even when sibling lines keep the Colo average up.
     candidates = [
-        line for line in source["lines"].values()
-        if line["low_quality"]
-        and line["recent_ok"] == 0
-        and line["recent_quota"] >= 2
+        line for line in (source.get("lines") or {}).values()
+        if not line.get("quality_excluded")
+        and (
+            bool(line.get("probe_degraded"))
+            or (
+                int(line.get("recent_quota") or 0) > 0
+                and (
+                    int(line.get("recent_ok") or 0) == 0
+                    or (
+                        int(line.get("recent_ok") or 0) + int(line.get("recent_quota") or 0) >= 3
+                        and int(line.get("recent_ok") or 0)
+                            / max(1, int(line.get("recent_ok") or 0) + int(line.get("recent_quota") or 0))
+                            <= rate(source)
+                    )
+                )
+            )
+        )
     ]
     if not candidates:
         return None
-    line = max(candidates, key=lambda v: (v["recent_quota"], -v["day_ok"], v["tag"]))
+    line = min(
+        candidates,
+        key=lambda v: (
+            int(v.get("recent_ok") or 0)
+            / max(1, int(v.get("recent_ok") or 0) + int(v.get("recent_quota") or 0)),
+            -int(v.get("recent_quota") or 0),
+            v.get("tag", ""),
+        ),
+    )
+    line_events = int(line.get("recent_ok") or 0) + int(line.get("recent_quota") or 0)
+    line_ok_rate = (
+        int(line.get("recent_ok") or 0) / line_events if line_events else None
+    )
+    # Probe degradation is an independent signal; otherwise require the target
+    # to outperform the selected source line on model-layer OK yield.
+    if not line.get("probe_degraded") and (
+        line_ok_rate is None or rate(target) <= line_ok_rate
+    ):
+        return None
+    source_events = int(source.get("recent_ok_events") or 0) + int(
+        source.get("recent_quota_events") or 0
+    )
+    source_ok_rate = rate(source) if source_events else None
     return {
         "action": "move",
         "tag": line["tag"],
@@ -334,10 +536,16 @@ def plan_log_rebalance(
         "to": target["colo"],
         "from_domain": source["domain_key"],
         "to_domain": target["domain_key"],
-        "reason": "recent_model_quota_without_recent_ok",
-        "source_ok_tunnels": source["recent_ok_tunnels"],
-        "source_quota_tunnels": source["low_quality_tunnels"],
-        "target_stable_ok_tunnels": target["stable_ok_tunnels"],
+        "reason": trigger,
+        "trigger": trigger,
+        "global_ok_rate": global_ok_rate,
+        "source_ok_rate": source_ok_rate,
+        "source_channel_ok_rate": line_ok_rate,
+        "target_ok_rate": rate(target),
+        "source_ok_tunnels": source.get("recent_ok_tunnels", 0),
+        "source_quota_tunnels": source.get("low_quality_tunnels", 0),
+        "target_stable_ok_tunnels": target.get("stable_ok_tunnels", 0),
+        "target_recent_ok_events": target.get("recent_ok_events", 0),
     }
 
 
@@ -376,3 +584,142 @@ def balanced_assignment(
         result[tag] = target
         counts[target] += 1
     return result
+
+
+def merge_channel_probe_health(
+    previous: dict[str, Any] | None,
+    probe_data: dict[str, Any] | None,
+    now: float,
+    *,
+    max_age_sec: int = 7200,
+    high_latency_ms: float = 1500.0,
+    required_bad_samples: int = 3,
+    minimum_bad_span_sec: int = 600,
+) -> tuple[dict[str, Any], set[str], bool]:
+    """Accumulate fresh native-probe samples with hysteresis.
+
+    A single timeout or slow sample is not enough to degrade a channel. Three
+    consecutive bad probe snapshots spanning the minimum interval are required.
+    If a probe snapshot includes warp-endpoint checks and all endpoints fail,
+    report a device/network-wide fault so callers can pause policy decisions.
+    """
+    state = dict(previous) if isinstance(previous, dict) else {}
+    required_bad_samples = max(2, int(required_bad_samples))
+    if not isinstance(probe_data, dict):
+        return state, set(), False
+    try:
+        probe_ts = float(probe_data.get("ts") or 0)
+    except (TypeError, ValueError):
+        return state, set(), False
+    if probe_ts <= 0 or now - probe_ts > max_age_sec or probe_ts > now + 60:
+        return state, set(), False
+
+    endpoints = probe_data.get("warp_endpoints")
+    if isinstance(endpoints, list) and endpoints:
+        endpoint_ok = False
+        for endpoint in endpoints:
+            try:
+                if isinstance(endpoint, dict) and float(endpoint.get("tcp_ms")) < high_latency_ms:
+                    endpoint_ok = True
+                    break
+            except (TypeError, ValueError):
+                continue
+        if not endpoint_ok:
+            return state, set(), True
+
+    channel_rows = [
+        row for row in (probe_data.get("channels") or [])
+        if isinstance(row, dict) and row.get("channel")
+    ]
+    successful_channels = 0
+    for row in channel_rows:
+        result = row.get("result")
+        try:
+            if isinstance(result, dict) and float(result.get("tls_ms")) < high_latency_ms:
+                successful_channels += 1
+        except (TypeError, ValueError):
+            continue
+    # If the entire probe batch fails, the probe host/network is suspect. Do
+    # not attribute a fleet-wide failure to individual Colo channels.
+    if channel_rows and successful_channels == 0:
+        return state, set(), True
+
+    raw_observations = state.get("observations")
+    observations = dict(raw_observations) if isinstance(raw_observations, dict) else {}
+    changed = False
+    for row in channel_rows:
+        if not isinstance(row, dict):
+            continue
+        tag = str(row.get("channel") or "")
+        if not tag:
+            continue
+        raw_old = observations.get(tag)
+        old = [item for item in raw_old if isinstance(item, dict)] if isinstance(raw_old, list) else []
+        try:
+            last_ts = float(old[-1].get("ts") or 0) if old else 0.0
+        except (TypeError, ValueError):
+            last_ts = 0.0
+        if probe_ts <= last_ts:
+            continue
+        result = row.get("result")
+        bad = not isinstance(result, dict)
+        if not bad:
+            try:
+                bad = float(result.get("tls_ms")) >= high_latency_ms
+            except (TypeError, ValueError):
+                bad = True
+        old.append({"ts": probe_ts, "bad": bool(bad)})
+        observations[tag] = old[-max(5, required_bad_samples):]
+        changed = True
+
+    if changed:
+        state["observations"] = observations
+        state["last_probe_ts"] = probe_ts
+
+    degraded = set()
+    for tag, rows in observations.items():
+        recent = rows[-required_bad_samples:]
+        if len(recent) != required_bad_samples:
+            continue
+        if all(bool(item.get("bad")) for item in recent):
+            span = float(recent[-1].get("ts") or 0) - float(recent[0].get("ts") or 0)
+            if span >= minimum_bad_span_sec:
+                degraded.add(tag)
+    return state, degraded, False
+
+
+def rebalance_cooldown(
+    base_cooldown_sec: int,
+    global_ok_rate: float | None,
+    low_ok_rate: float,
+    *,
+    minimum_factor: float = 0.25,
+    minimum_cooldown_sec: int = 60,
+) -> int:
+    """Shorten cooldown proportionally as global model-layer OK rate collapses."""
+    base = max(minimum_cooldown_sec, int(base_cooldown_sec))
+    if global_ok_rate is None or global_ok_rate > low_ok_rate:
+        return base
+    threshold = max(float(low_ok_rate), 0.01)
+    factor = max(float(minimum_factor), min(1.0, float(global_ok_rate) / threshold))
+    return max(minimum_cooldown_sec, int(base * factor))
+
+
+def device_resource_pressure(
+    load1: float | None,
+    cpu_count: int | None,
+    mem_available_kb: int | None,
+    disk_free_bytes: int | None,
+    *,
+    minimum_memory_kb: int = 256 * 1024,
+    minimum_disk_bytes: int = 256 * 1024 * 1024,
+) -> bool:
+    """Fail closed on clear host-wide resource exhaustion, not ordinary load."""
+    cpus = max(1, int(cpu_count or 1))
+    if load1 is not None and float(load1) > max(8.0, cpus * 4.0):
+        return True
+    if mem_available_kb is not None and int(mem_available_kb) < minimum_memory_kb:
+        return True
+    if disk_free_bytes is not None and int(disk_free_bytes) < minimum_disk_bytes:
+        return True
+    return False

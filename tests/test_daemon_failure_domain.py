@@ -42,14 +42,6 @@ def _run_policy(mark_dirty, fast_switch, domain=None, enforcement=True, order=No
 
 # ---- §4.2 ---------------------------------------------------------------
 
-def test_account_quota_never_retires_exit():
-    mark = Mock()
-    switch = Mock()
-    _run_policy(mark, switch, FailureDomain.ACCOUNT)
-    assert mark.call_count == 0
-    assert switch.call_count == 0
-
-
 def test_model_quota_never_retires_exit():
     mark = Mock()
     switch = Mock()
@@ -119,7 +111,6 @@ def test_request_failure_does_not_poison_slot_health():
 
 def test_slot_switch_requires_exit_domain():
     for domain in (
-        FailureDomain.ACCOUNT,
         FailureDomain.MODEL,
         FailureDomain.REQUEST,
         FailureDomain.CONTEXT_REJECTED,
@@ -208,16 +199,16 @@ def test_non_idempotent_request_never_replayed():
     assert replay({"method": "GET", "req_id": "r2"}) is True
 
 
-def test_18h_retry_after_is_account_quota_with_no_action():
-    """实测证据：全量 quota 904 条，Retry-After 为 18 小时级 → 账号配额域。"""
+def test_18h_retry_after_rate429_is_exit_ip_and_switches():
+    """Retry-After 长度不改变 rate429 的出口 IP 故障归属。"""
     req = {"reason": "rate429", "retry_after_ms": 18 * 3600 * 1000}
     domain = classify_rotate_request(req)
-    assert domain is FailureDomain.ACCOUNT
+    assert domain is FailureDomain.EXIT_IP
     mark = Mock()
     switch = Mock()
     _run_policy(mark, switch, domain)
-    assert mark.call_count == 0
-    assert switch.call_count == 0
+    assert mark.call_count == 1
+    assert switch.call_count == 1
 
 
 def test_abuse403_returns_context_rejected_without_exception():
@@ -233,8 +224,9 @@ def test_probe_warp_and_failure_domain_classification_agree():
     cases = [
         (200, "data: {...}", "OK"),
         (429, '{"error":{"type":"FreeUsageLimitError"}}', "quota"),
+        (429, "Free usage limit reached", "quota"),
         (429, "abusive traffic", "flagged"),
-        (429, "FreeTierError", "flagged"),
+        (429, "FreeTierError", "quota"),
         (403, "forbidden", "err"),
         (503, "Service Unavailable", "err"),
         (429, "rate limit exceeded", "err"),
@@ -244,7 +236,7 @@ def test_probe_warp_and_failure_domain_classification_agree():
         assert probe_warp.classify(status, head) == legacy, (status, head)
         pc = classify_response(status, head)
         expected_pc = {
-            "OK": "ok", "quota": "account_quota", "flagged": "ip_blocked",
+            "OK": "ok", "quota": "exit_ip_rate_limited", "flagged": "ip_blocked",
             "err": None,
         }[legacy]
         if expected_pc:
@@ -257,9 +249,9 @@ def _event(domain):
 
 
 def test_domain_trace_fields_keep_reason_contract():
-    pol = rotation_policy(FailureDomain.ACCOUNT, enforcement=True)
-    fields = domain_trace_fields(FailureDomain.ACCOUNT, pol)
-    assert fields == {"domain": "account", "domain_note": "non_exit_domain_blocked"}
+    pol = rotation_policy(FailureDomain.REQUEST, enforcement=True)
+    fields = domain_trace_fields(FailureDomain.REQUEST, pol)
+    assert fields == {"domain": "request", "domain_note": "non_exit_domain_blocked"}
     assert "reason" not in fields
 
 

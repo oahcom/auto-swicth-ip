@@ -62,7 +62,7 @@ def rotation_policy(domain=None, enforcement=False) -> RotationPolicy:
     if not enforcement:
         return _LEGACY
 
-    # 未分类不等于已确认的账号/模型/请求故障。
+    # 未分类不等于已确认的模型/请求故障。
     # 尤其 confirm_exit_domain() 会把缺少独立证据的 EXIT_IP 降级为 UNKNOWN。
     if domain is None:
         return _LEGACY

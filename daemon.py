@@ -61,10 +61,16 @@ from asip.h2_colo_policy import (
     analyze_log_quality as _analyze_h2_log_quality,
     balanced_assignment as _balanced_h2_assignment,
     build_channel_meta as _build_h2_channel_meta,
+    channel_row_colo as _h2_policy_row_colo,
+    device_resource_pressure as _h2_device_resource_pressure,
     parse_model_verdict_lines as _parse_h2_model_verdict_lines,
+    merge_channel_probe_health as _merge_h2_probe_health,
     plan_log_rebalance as _plan_h2_log_rebalance,
+    rebalance_cooldown as _h2_rebalance_cooldown,
     quota_day_start as _h2_quota_day_start,
+    reconcile_baseline_assignments as _reconcile_h2_baseline_assignments,
     verified_target_nodes as _verified_h2_target_nodes,
+    validate_policy_state as _validate_h2_policy_state,
 )
 from asip import config_projection
 from asip.redact import redact_secrets as _redact_secrets
@@ -1184,6 +1190,7 @@ _WARP_PROBE_ADDRESS_SCOPED = _WARP_PROBE_OK | _WARP_PROBE_PERSISTENT
 _PROBING_IP: dict[str, str] = {}
 
 # 模型探测结论 → 生产侧惩罚类型。quota 对应出口级 rate429，flagged 对应 abuse403。
+
 _MODEL_VERDICT_BLOCK_KIND = {"quota": "rate429", "flagged": "abuse403"}
 
 
@@ -1197,6 +1204,7 @@ def _probe_ttl(verdict: str, retry_after: float | None = None) -> float:
     w = _warp()
     if verdict in _WARP_PROBE_CACHED:
         # Retry-After 延长出口级 quota 缓存，避免反复探测同一被限流地址。
+
         fallback = float(w.get("probe_persistent_ttl_sec", 21600))
         return max(fallback, float(retry_after or 0.0)) if verdict == "quota" else fallback
     if verdict in _WARP_PROBE_OK:
@@ -2060,7 +2068,7 @@ if _STATE_STORE is not None:
 # "Free usage limit reached. Subscribe to OpenCode Go..."（type 仍是
 # FreeUsageLimitError）。只认旧文案时实测最近 2000 条错误里 1751 条 429 全被
 # 判成「非出口级错误」→ consec_err 恒 0 → 87% 错误率下也永不换线。
-# 两个文案都留：免费层可能按账号/时间灰度高版，不是全局切换。
+# 两个文案都留：上游可能按请求/时段灰度展示不同文案；两者均按出口 IP 级限流处理。
 def _classify_egress_error(body: str | None) -> str | None:
     """把一条错误归为出口级拦截，返回 'abuse403' / 'rate429' / None。
 
@@ -2072,10 +2080,13 @@ def _classify_egress_error(body: str | None) -> str | None:
     """
     if not body:
         return None
+    if "FreeTierError" in body:
+        return "rate429"
     if "abusive traffic" in body:
         return "abuse403"
-    if "Rate limit exceeded" in body or "Free usage limit reached" in body \
-            or "FreeUsageLimitError" in body:
+    # FreeTierError / FreeUsageLimitError 都是出口 IP 级限流，进入 rate429 换线链路。
+    if ("FreeTierError" in body or "Rate limit exceeded" in body
+            or "Free usage limit reached" in body or "FreeUsageLimitError" in body):
         return "rate429"
     return None
 
@@ -2151,8 +2162,8 @@ class ErrorWindow(NamedTuple):
 def get_9router_error_rate(max_backoff_ts: int | None = None) -> ErrorWindow:
     """从 SQLite 读最近 N 个 OpenCode Free 请求，返回 ErrorWindow。
 
-    reject_ratio：最近 REJECT_WINDOW 条中 403 占全部错误的比例。OpenCode 免费层只允许
-    其自家客户端使用，403 FreeTierError 是客户端指纹拒绝，与出口 IP 无关——据此避免无效轮换。
+    reject_ratio：最近 REJECT_WINDOW 条中出口级拒绝占全部错误的比例。FreeTierError
+    即使上游以 HTTP 403 返回，也按 rate429 出口 IP 限流处理；abusive traffic 才是 abuse403。
 
     明确针对 OpenCode Free provider（`requestDetails.provider = "opencode"`）。
     其他免费 provider 不参与切换决策——它们不触发 IP 轮换。
@@ -3094,7 +3105,7 @@ def count_warp_blocked_since(ts: float, limit: int | None = None) -> dict[str, i
     """统计**开始于** ts 之后、opencode 最近 limit 条（默认 RECENT_WINDOW）里的两类出口级拦截。
 
     - abuse403：IP 信誉拦截（"abusive traffic from this IP"）
-    - rate429：IP 级限流（FreeUsageLimitError "Rate limit exceeded"）
+    - rate429：出口 IP 级限流（FreeTierError / FreeUsageLimitError / Rate limit exceeded；HTTP 状态不改变分类）
     - transport：9router Bun 传输悬挂产生的 503（无上游字节）。不是出口级
       证据（sidecar 全局故障也会产生），单独计数供「先探出口再换线」使用，
       不进 consec_err/full_err。
@@ -4319,8 +4330,8 @@ _LINE_DEFAULTS = {
     # 共享对象，`setdefault` 会让所有渠道拿到同一个 list（与 `ban_probes` 同一个坑）。
     "restart_ip_hist": None,
     # 连续「重启后拿不到任何出口地址」的次数（见 `_restart_outcome_note`）。
-    # 与上面的配额熔断分开：那个判地址好坏（已按主人裁定禁用），这个判重启
-    # 这个动作有没有效果。同样必须进本表才活得过分号。
+    # 与上面的惩罚期连续重启熔断分开：那个按 100 次阈值判断重启后仍不可用，
+    # 这个只判断重启动作有没有拿到出口地址。同样必须进本表才活得过分号。
     "futile_restart_streak": 0,
 }
 
@@ -4422,24 +4433,18 @@ def _save_warp_line_state(force: bool = False) -> None:
         alert=_alerting)
 
 
-# IP-stuck 判定只需要「最近 fuse 次重启拿回的地址」，而存储上限必须与判定
-# 阈值分离：fuse 被设成 999999（等于禁用）时 hist[-fuse:] 就是「永不裁剪」，
-# 实测 412 条线攒出 12.86 MB / 每条约 5,500 个地址，状态表每 5s 全量重写
-# 一次（安静期也 ~0.65 MB/s）。超过存储上限的 fuse 一律解释为「该判定禁用」，
-# 配置值本身不动，历史只留上限条供排查。
-_RESTART_IP_HIST_MAX = 64
+# Same-IP history is bounded independently from the penalty-streak fuse.
+# The latter is configured by restart_ip_stuck_fuse (currently 100); it must
+# not silently disable this separate, short-history same-IP detector.
+_RESTART_SAME_IP_HIST_MAX = 64
 
 
-def _restart_ip_fuse_policy() -> tuple[bool, int, int]:
-    """→ (判定是否启用, 生效 fuse, 历史存储上限)。
-
-    fuse <= 上限：原判定完整保留，只留 fuse 条。
-    fuse >  上限：判定禁用（不宣称能执行该阈值），只留上限条。
-    """
-    configured = max(2, int(_warp().get("restart_ip_stuck_fuse", 3)))
-    if configured <= _RESTART_IP_HIST_MAX:
+def _restart_same_ip_fuse_policy() -> tuple[bool, int, int]:
+    """→ (判定是否启用, 生效 fuse, 历史存储上限) for same-IP detection."""
+    configured = max(2, int(_warp().get("restart_same_ip_fuse", 3)))
+    if configured <= _RESTART_SAME_IP_HIST_MAX:
         return True, configured, configured
-    return False, 0, _RESTART_IP_HIST_MAX
+    return False, 0, _RESTART_SAME_IP_HIST_MAX
 
 
 def _clamp_restart_ip_hist(st: dict, cap: int) -> None:
@@ -4516,7 +4521,7 @@ def _load_warp_line_state() -> None:
             # 只裁内存，不主动写盘 —— 下一次正常 _save_warp_line_state 自然
             # 落盘。保存前的「盘上条数 > 内存条数」保护比的是**线数**不是
             # 每线历史条数，所以这次合法收缩不会被误判成数据回退。
-            _clamp_restart_ip_hist(st, _restart_ip_fuse_policy()[2])
+            _clamp_restart_ip_hist(st, _restart_same_ip_fuse_policy()[2])
             if (st.get("last_ok_ip") != st.get("ip")
                     or now - float(st.get("last_ok_ts") or 0) > fresh):
                 st["last_ok_ts"] = 0.0
@@ -5490,6 +5495,7 @@ def _h2_policy_apply_move(
     now: float,
     *,
     daily_reset: bool = False,
+    expected_current_colo: str | None = None,
 ) -> bool:
     """Selector-only H2 Colo move + atomic ledger update; no tunnel/unit restart."""
     import copy
@@ -5508,6 +5514,8 @@ def _h2_policy_apply_move(
             row = rows[idx]
             current_colo = str(row.get("colo") or tag.split("-")[2]).upper()
             target_colo = str(target_colo).upper()
+            if expected_current_colo and current_colo != str(expected_current_colo).upper():
+                return False
             if current_colo == target_colo or not target_pool or node not in target_pool:
                 return False
             # Keep at least one ledger channel in every source Colo, including
@@ -5571,8 +5579,73 @@ def _h2_policy_apply_move(
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def _run_native_channel_probe() -> bool:
+    """Refresh native H2 channel latency evidence with bounded concurrency.
+
+    The probe is only scheduled while dynamic H2 rebalancing is enabled. A
+    non-blocking process lock prevents duplicate probe batches across daemon
+    workers/processes; the probe script publishes its JSON atomically.
+    """
+    cfg = _warp()
+    if not cfg.get("h2_colo_rebalance_enabled", False):
+        return False
+
+    probe_script = os.path.join(_PROJECT, "tools", "native_channel_probe.py")
+    probe_output = os.path.join(_PROJECT, ".warp", "channel_latency.json")
+    lock_path = os.path.join(_PROJECT, ".warp", "native-channel-probe.lock")
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    channel_workers = max(1, min(8, int(cfg.get("h2_colo_probe_channel_workers", 8))))
+    warp_workers = max(1, min(8, int(cfg.get("h2_colo_probe_warp_workers", 4))))
+    timeout_sec = max(60, min(600, int(cfg.get("h2_colo_probe_timeout_sec", 240))))
+    started_at = time.time()
+
+    try:
+        with open(lock_path, "a", encoding="ascii") as lock_file:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log("· H2 原生渠道探测已有批次运行，本轮跳过")
+                return False
+            completed = subprocess.run(
+                [sys.executable, probe_script, "health", "-n", "1",
+                 "--channel-workers", str(channel_workers),
+                 "--warp-workers", str(warp_workers)],
+                capture_output=True, text=True, timeout=timeout_sec,
+            )
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout or "").strip()[-800:]
+                log(f"⚠ H2 原生渠道探测失败 (rc={completed.returncode}): {detail}")
+                return False
+            data = _h2_policy_read_json(probe_output, None)
+            if not isinstance(data, dict):
+                log("⚠ H2 原生渠道探测未生成有效 JSON，本轮不更新健康证据")
+                return False
+            try:
+                probe_ts = float(data.get("ts") or 0)
+            except (TypeError, ValueError):
+                probe_ts = 0.0
+            channels = data.get("channels")
+            endpoints = data.get("warp_endpoints")
+            if probe_ts < started_at - 5 or not isinstance(channels, list) or not channels \
+                    or not isinstance(endpoints, list) or not endpoints:
+                log("⚠ H2 原生渠道探测结果缺少本轮时间戳/渠道/全局端点数据")
+                return False
+            log(
+                "✓ H2 原生渠道探测完成："
+                f"channels={len(data['channels'])}, "
+                f"warp_endpoints={len(data['warp_endpoints'])}, "
+                f"channel_workers={channel_workers}, warp_workers={warp_workers}"
+            )
+            return True
+    except subprocess.TimeoutExpired:
+        log(f"⚠ H2 原生渠道探测超过 {timeout_sec}s，本轮终止且不更新健康证据")
+    except (OSError, ValueError, TypeError) as exc:
+        log(f"⚠ H2 原生渠道探测调度异常：{exc}")
+    return False
+
+
 def _run_h2_colo_rebalance() -> bool:
-    """Log-only quality assessment; move only when a stable target is underused."""
+    """Run guarded H2 channel reallocation from local/global quality evidence."""
     cfg = _warp()
     if not cfg.get("h2_colo_rebalance_enabled", False):
         return False
@@ -5581,14 +5654,8 @@ def _run_h2_colo_rebalance() -> bool:
     pressure = _h2_recent_429_pressure(
         int(cfg.get("h2_colo_rebalance_request_limit", 1000))
     )
-    request_min = int(cfg.get("h2_colo_rebalance_request_min_rows", 100))
-    pressure_min = float(cfg.get("h2_colo_rebalance_min_429_rate", 0.30))
-    pressure_min_span = float(cfg.get("h2_colo_rebalance_min_pressure_span_sec", 300))
-    pressure_ok = bool(
-        pressure and pressure["total"] >= request_min
-        and pressure["rate429"] >= pressure_min
-        and pressure["span_sec"] >= pressure_min_span
-    )
+    global_min_events = int(cfg.get("h2_colo_rebalance_global_min_events", 10))
+    global_low_ok_rate = float(cfg.get("h2_colo_rebalance_global_low_ok_rate", 0.20))
 
     channels_path = os.path.join(_PROJECT, ".warp", "h2", "channels.json")
     rows = _h2_policy_read_json(channels_path, None)
@@ -5609,10 +5676,15 @@ def _run_h2_colo_rebalance() -> bool:
         log(f"⚠ H2 colo 无法确认活跃隧道：{exc}")
         return False
 
-    conflicted_units = _h2_policy_conflicted_units(rows, active_units)
-    now_logs = _h2_policy_model_evidence(now, recent_hours)
-    if not now_logs:
+    active_h2_services = {
+        str(member.get("service") or "")
+        for member in h2_members if member.get("service")
+    }
+    if not active_h2_services.intersection(active_units):
+        log("⚠ H2 colo 暂停动态调整：当前没有活跃 H2 隧道，先排除服务/设备状态异常")
         return False
+
+    conflicted_units = _h2_policy_conflicted_units(rows, active_units)
     target_pools, node_colo = _h2_policy_node_map()
     try:
         selectors = _h2_policy_selector_snapshot(h2_members)
@@ -5620,14 +5692,60 @@ def _run_h2_colo_rebalance() -> bool:
         log(f"⚠ H2 colo 读取 selector 失败，本轮保持原配置：{exc}")
         return False
 
-    meta = _build_h2_channel_meta(rows, [], {})
-    domains = _analyze_h2_log_quality(
-        meta, now_logs["evidence"], active_units,
-        conflicted_units=conflicted_units,
+    state_exists = os.path.exists(_H2_COLO_REBALANCE_STATE)
+    raw_state = _h2_policy_read_json(_H2_COLO_REBALANCE_STATE, None)
+    try:
+        state = _validate_h2_policy_state(raw_state, exists=state_exists)
+    except ValueError as exc:
+        log(f"⚠ H2 colo 状态文件无效，拒绝重建每日基线：{exc}")
+        return False
+
+    # Check host health before interpreting channel quality or moving channels.
+    load1 = None
+    try:
+        load1 = os.getloadavg()[0]
+    except (AttributeError, OSError):
+        pass
+    mem_available_kb = None
+    try:
+        with open("/proc/meminfo", encoding="ascii") as mem_file:
+            for mem_line in mem_file:
+                if mem_line.startswith("MemAvailable:"):
+                    mem_available_kb = int(mem_line.split()[1])
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        disk_free_bytes = shutil.disk_usage(_PROJECT).free
+    except OSError:
+        disk_free_bytes = None
+    if _h2_device_resource_pressure(load1, os.cpu_count(), mem_available_kb, disk_free_bytes):
+        log(
+            f"⚠ H2 colo 暂停动态调整：本机资源压力过高 "
+            f"(load1={load1}, MemAvailable={mem_available_kb}KB, disk_free={disk_free_bytes})"
+        )
+        return False
+
+    probe_path = os.path.join(_PROJECT, ".warp", "channel_latency.json")
+    probe_data = _h2_policy_read_json(probe_path, {})
+    try:
+        previous_probe_ts = float((state.get("probe_health") or {}).get("last_probe_ts") or 0)
+    except (TypeError, ValueError):
+        previous_probe_ts = 0.0
+    probe_health, degraded_tags, device_unhealthy = _merge_h2_probe_health(
+        state.get("probe_health") or {}, probe_data, now,
+        max_age_sec=int(cfg.get("h2_colo_probe_max_age_sec", 7200)),
+        high_latency_ms=float(cfg.get("h2_colo_probe_high_latency_ms", 1500)),
+        required_bad_samples=int(cfg.get("h2_colo_probe_bad_samples", 3)),
+        minimum_bad_span_sec=int(cfg.get("h2_colo_probe_min_bad_span_sec", 600)),
     )
-    state = _h2_policy_read_json(_H2_COLO_REBALANCE_STATE, {})
-    if not isinstance(state, dict):
-        state = {}
+    if device_unhealthy:
+        log("⚠ H2 colo 暂停动态调整：本机/全局探测异常，先排除设备、网卡或探测器故障")
+        return False
+    if float(probe_health.get("last_probe_ts") or 0) > previous_probe_ts:
+        state["probe_health"] = probe_health
+        _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
+
     tags = [str(row.get("member_tag") or row.get("channel") or "")
             for row in rows if row.get("member_tag") or row.get("channel")]
     colos = sorted(target_pools)
@@ -5645,26 +5763,14 @@ def _run_h2_colo_rebalance() -> bool:
         _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
         log(f"🧭 H2 colo 已建立 08:00 平衡基线：{len(tags)} 条渠道 / {len(colos)} 个 H2 Colo；CF 独立，不参与 H2 平均")
         return False
-    # Include channels registered after the baseline was created, allocating
-    # each new tag to the least-populated baseline Colo deterministically.
-    counts = {colo: sum(1 for value in baseline.values() if value == colo) for colo in colos}
+    # Removed tags and retired Colo pools must not keep consuming baseline
+    # capacity; reconcile live entries before assigning newly registered tags.
     current_by_tag = {
         str(row.get("member_tag") or row.get("channel")):
         str(row.get("colo") or str(row.get("member_tag") or row.get("channel") or "").split("-")[2]).upper()
         for row in rows if row.get("member_tag") or row.get("channel")
     }
-    for tag in sorted(set(tags) - set(baseline)):
-        if not colos:
-            break
-        current = current_by_tag.get(tag)
-        # A newly-added Colo gets one anchor before additional new channels
-        # are spread over the least-populated baseline groups.
-        if current in counts and counts[current] == 0:
-            target = current
-        else:
-            target = min(colos, key=lambda colo: (counts.get(colo, 0), colo))
-        baseline[tag] = target
-        counts[target] = counts.get(target, 0) + 1
+    baseline = _reconcile_h2_baseline_assignments(tags, colos, baseline, current_by_tag)
     state["baseline_assignments"] = baseline
 
     day_start = _h2_quota_day_start(now)
@@ -5678,7 +5784,7 @@ def _run_h2_colo_rebalance() -> bool:
         for row in rows:
             tag = str(row.get("member_tag") or row.get("channel") or "")
             target = baseline.get(tag)
-            current = str(row.get("colo") or (tag.split("-")[2] if tag.startswith("WARP-H2-") else "")).upper()
+            current = _h2_policy_row_colo(row)
             if not tag or not target or current == str(target).upper():
                 continue
             pending.append(tag)
@@ -5708,10 +5814,10 @@ def _run_h2_colo_rebalance() -> bool:
             if not node:
                 continue
             row = next((r for r in rows if (r.get("member_tag") or r.get("channel")) == tag), {})
-            old_colo = str(row.get("colo") or tag.split("-")[2]).upper()
+            old_colo = _h2_policy_row_colo(row)
             if _h2_policy_apply_move(
                     tag, baseline[tag], baseline[tag], node, target_pool,
-                    old_node, now, daily_reset=True):
+                    old_node, now, daily_reset=True, expected_current_colo=old_colo):
                 selected_counts[old_node] = max(0, selected_counts.get(old_node, 1) - 1)
                 selected_counts[node] = selected_counts.get(node, 0) + 1
                 moved += 1
@@ -5721,7 +5827,7 @@ def _run_h2_colo_rebalance() -> bool:
             str(r.get("member_tag") or r.get("channel") or "")
             for r in rows
             if (r.get("member_tag") or r.get("channel"))
-            and str(r.get("colo") or "").upper() != str(baseline.get(r.get("member_tag") or r.get("channel"), "")).upper()
+            and _h2_policy_row_colo(r) != str(baseline.get(r.get("member_tag") or r.get("channel"), "")).upper()
         ]
         if not remaining:
             state["quota_day_start_ts"] = day_start
@@ -5732,13 +5838,35 @@ def _run_h2_colo_rebalance() -> bool:
             log(f"🕗 H2 colo 08:00 回归仍有 {len(remaining)} 条待排空/待预载渠道；下轮继续，本轮完成 {moved} 条")
         return bool(moved)
 
-    if not pressure_ok:
+    # Daily baseline maintenance above must not depend on model-log availability.
+    now_logs = _h2_policy_model_evidence(now, recent_hours)
+    if not now_logs:
         return False
+    meta = _build_h2_channel_meta(rows, [], {})
+    domains = _analyze_h2_log_quality(
+        meta, now_logs["evidence"], active_units,
+        conflicted_units=conflicted_units,
+        per_tunnel_min_recent_events=int(cfg.get("h2_colo_rebalance_channel_min_events", 6)),
+        per_tunnel_low_ok_rate=float(cfg.get("h2_colo_rebalance_channel_low_ok_rate", 0.10)),
+        probe_degraded_tags=degraded_tags,
+    )
 
+    ok_events = sum(int(group.get("recent_ok_events") or 0) for group in domains.values())
+    quota_events = sum(int(group.get("recent_quota_events") or 0) for group in domains.values())
+    global_events = ok_events + quota_events
+    global_rate = ok_events / global_events if global_events else None
+    cooldown_rate = global_rate if global_events >= global_min_events else None
+    effective_cooldown = _h2_rebalance_cooldown(
+        int(cfg.get("h2_colo_rebalance_cooldown_sec", 1800)),
+        cooldown_rate,
+        global_low_ok_rate,
+        minimum_factor=float(cfg.get("h2_colo_rebalance_global_min_cooldown_factor", 0.25)),
+    )
     plan = _plan_h2_log_rebalance(
         domains, now, float(state.get("last_move_ts") or 0.0),
-        cooldown_sec=int(cfg.get("h2_colo_rebalance_cooldown_sec", 1800)),
-        underprovisioned_factor=float(cfg.get("h2_colo_rebalance_underprovisioned_factor", 0.5)),
+        cooldown_sec=effective_cooldown,
+        global_min_events=global_min_events,
+        global_low_ok_rate=global_low_ok_rate,
     )
     if not plan:
         if now - float(state.get("last_status_log_ts") or 0.0) >= 1800:
@@ -5749,9 +5877,17 @@ def _run_h2_colo_rebalance() -> bool:
                     f"稳定OK隧道={group['stable_ok_tunnels']},quota-only隧道={group['low_quality_tunnels']},"
                     f"配置冲突排除={group['config_excluded_tunnels']}"
                 )
+            pressure_summary = (
+                f"429={pressure['rate429']:.1%} "
+                f"(最近{pressure['total']}条请求、覆盖{pressure['span_sec']:.0f}s)"
+                if pressure else "429请求压力数据不可用"
+            )
+            ok_events = sum(int(group.get("recent_ok_events") or 0) for group in domains.values())
+            quota_events = sum(int(group.get("recent_quota_events") or 0) for group in domains.values())
+            global_rate = ok_events / (ok_events + quota_events) if ok_events + quota_events else None
+            global_summary = f"全局模型OK率={global_rate:.1%}" if global_rate is not None else "全局模型OK率=无证据"
             log(
-                f"🧭 H2 colo 日志策略：429={pressure['rate429']:.1%} "
-                f"(最近{pressure['total']}条请求、覆盖{pressure['span_sec']:.0f}s)；"
+                f"🧭 H2 colo 日志策略：{pressure_summary}；{global_summary}；"
                 + "；".join(summary) + "；无安全迁移计划"
             )
             state["last_status_log_ts"] = now
@@ -5774,23 +5910,29 @@ def _run_h2_colo_rebalance() -> bool:
         selected_tag: selected.get("selected")
         for selected_tag, selected in selectors.items()
     }
-    verified_nodes = set(_verified_h2_target_nodes(
-        domains, plan["to"], selected_nodes, node_colo,
-    ))
-    target_pool = [
-        n for n in target_pools.get(str(plan["to"]).upper(), [])
-        if n in verified_nodes and n in (selector.get("nodes") or set())
-    ]
     selected_counts = _h2_policy_selected_counts(selectors)
-    node = _h2_policy_choose_node(target_pool, selected_counts)
+    verified_nodes = _verified_h2_target_nodes(
+        domains, plan["to"], selected_nodes, node_colo, selected_counts,
+    )
+    target_pool = [
+        n for n in verified_nodes
+        if n in target_pools.get(str(plan["to"]).upper(), [])
+        and n in (selector.get("nodes") or set())
+    ]
+    # verified_nodes is already ranked by smoothed OK yield, stable confidence,
+    # and then current usage; preserve that order for the actual destination.
+    node = target_pool[0] if target_pool else None
     if not node:
         log(
             f"⚠ H2 Colo 计划 {tag} {plan['from']}→{plan['to']} 未执行："
-            "目标 Colo 没有已由稳定 OK 隧道证明、且预载到该 selector 的节点；"
-            "需等待下一次受控 H2 配置安装，不能直接改 JSON 或重启生产隧道"
+            "目标 Colo 没有已由模型层 OK 证据证明（含单次 OK 低置信度种子）、且预载到该 selector 的节点；"
+            "需等待下一次受控 H2 配置安装，不能直接改 JSON 或重启隧道"
         )
         return False
-    if _h2_policy_apply_move(tag, plan["to"], baseline.get(tag, plan["from"]), node, target_pool, old_node, now):
+    if _h2_policy_apply_move(
+        tag, plan["to"], baseline.get(tag, plan["from"]), node,
+        target_pool, old_node, now, expected_current_colo=plan["from"],
+    ):
         state["last_move_ts"] = now
         history = list(state.get("history") or [])
         history.append({
@@ -5799,13 +5941,26 @@ def _run_h2_colo_rebalance() -> bool:
             "source_ok_tunnels": plan["source_ok_tunnels"],
             "source_quota_tunnels": plan["source_quota_tunnels"],
             "target_stable_ok_tunnels": plan["target_stable_ok_tunnels"],
+            "target_recent_ok_events": plan.get("target_recent_ok_events", 0),
+            "trigger": plan.get("trigger", plan.get("reason", "")),
+            "global_ok_rate": plan.get("global_ok_rate"),
+            "source_ok_rate": plan.get("source_ok_rate"),
+            "source_channel_ok_rate": plan.get("source_channel_ok_rate"),
+            "target_ok_rate": plan.get("target_ok_rate"),
         })
         state["history"] = history[-100:]
         state["last_status_log_ts"] = now
         _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
+        source_channel_rate = plan.get("source_channel_ok_rate")
+        source_channel_rate_text = (
+            f"{source_channel_rate:.1%}" if source_channel_rate is not None else "无模型层样本"
+        )
         log(
             f"⇄ H2 Colo 动态迁移：{tag} {plan['from']}→{plan['to']}，"
-            f"节点={node}；源 Colo 保留至少一条，selector 热切、不重启 usque"
+            f"触发={plan.get('trigger', plan['reason'])}，"
+            f"源渠道OK率={source_channel_rate_text}，"
+            f"目标Colo OK率={plan.get('target_ok_rate', 0):.1%}，节点={node}；"
+            "源 Colo 保留至少一条，selector 热切、不重启 usque"
         )
         return True
     return False
@@ -7237,10 +7392,10 @@ def _restart_outcome_note(tag: str, got_ip: bool, now: float,
       - 连续 N 次都拿不到任何出口地址 → 问题在节点或链路，不在地址。再重启只是
         每 5~15s 掐断一次在途连接。
 
-    WHY 必须与 `_penalty_restart_fuse` 分开记：那个判的是「重启后地址仍被判
-    quota/blocked」，属上游配额结论，2026-11-09 已按主人裁定禁用（夜里会把池子
-    打空）。这个判的是纯粹的本机事实 —— 隧道起得来、端口通、却拿不到出口 ——
-    跟配额无关，禁用配额熔断不该顺带把它一起关掉。
+    WHY 必须与 `_penalty_restart_fuse` 分开记：那个按 restart_ip_stuck_fuse
+    配置（当前阈值 100）判断「重启后地址仍不可用」并在达到阈值后进入熔断；
+    这个判的是纯粹的本机事实 —— 隧道起得来、端口通、却拿不到出口 ——
+    跟上游配额结论无关，不能把两种计数与刹车语义混在一起。
 
     WHY 只推迟 `next_restart_ts`、不写 `ip_stuck_until`、不碰 `stop_probe`：
     刹车不是判决。这条线照旧参与探测与选线，只是不再被打桩重启；等它自己恢复
@@ -7543,7 +7698,7 @@ def _warp_line_restart(member: dict, reason: str,
                 # 记「每次重启换回来的地址」。连续拿回同一个地址 = 这条线的
                 # 落地节点只发这一个出口，重启换 IP 对它无效，必须熔断 ——
                 # 否则就是每 8~10 秒重启一次、每次掐断在途连接的死循环。
-                fuse_enabled, fuse, hist_cap = _restart_ip_fuse_policy()
+                fuse_enabled, fuse, hist_cap = _restart_same_ip_fuse_policy()
                 hist = [x for x in (st.get("restart_ip_hist") or [])
                         if isinstance(x, str)]
                 hist.append(ip)
@@ -7559,7 +7714,7 @@ def _warp_line_restart(member: dict, reason: str,
                 hist = [x for x in (st.get("restart_ip_hist") or [])
                         if isinstance(x, str)]
                 # 不推进历史（这次没拿到地址），但仍要受同一存储上限约束。
-                st["restart_ip_hist"] = hist[-_restart_ip_fuse_policy()[2]:] or []
+                st["restart_ip_hist"] = hist[-_restart_same_ip_fuse_policy()[2]:] or []
                 # 落盘失败原因，让 `asip chan` 能显示「为什么拿不到出口」，
                 # 而不是只印一个 `无地址`。值是人话，已过 `_EGRESS_HINT`。
                 st["egress_error"] = _egress_error_hint(member["port"]) or "unknown"
@@ -9294,8 +9449,8 @@ def _warp_model_usable(member: dict, ip: str) -> bool:
         # 撑过流量的地址同权 —— 实测台账 2945 条里 738 条属于这种「验过没用过」。
         _ledger_mark_probe_ok(ip, now)
     elif verdict in _MODEL_VERDICT_BLOCK_KIND:
-        # 模型层判 quota/flagged 与生产侧 429/403 是同一件事（前者是
-        # FreeUsageLimitError，后者是 abusive traffic），都该落进 blocked 台账：
+        # 模型层判 quota/flagged 与生产侧出口级 rate429/abuse403 对齐：
+        # quota（含 FreeTierError）按出口 IP 限流，flagged（abusive traffic）按 IP 信誉拦截。
         # 光记探测缓存的话，「脏 IP 在探测之前就排除」这条设计对模型模式完全失效。
         # 实测 7 个烧毁段里 648 个 /128 被逐个探测、608 个（94%）判 quota —— 段内
         # 每个新地址都要白烧一格配额才被认出来，而段级静置本可以提前挡住。
@@ -10946,6 +11101,9 @@ def append_transport_evidence(ev, *, req_id=None, slot=None, tag=None,
     return rec
 
 
+OPENCODE_LANE_URL = "https://opencode.ai/inference/v1/chat/completions"
+
+
 def _default_lane_probe(port, timeout_sec=6.0) -> dict:
     """默认影子探针：curl 采 HTTP 状态与连接各阶段耗时。
 
@@ -11041,8 +11199,6 @@ def observe_transport_failure(tag, port, count, *, egress_probe=None,
     append_transport_evidence(ev, req_id=req_id, slot=slot, tag=tag,
                               reason=f"503 x{count}")
     return ev
-
-
 
 
 
@@ -18367,6 +18523,7 @@ def main():
     last_watermark = -1
     next_error_eval = 0.0
     last_h2_colo_rebalance = 0.0
+    last_h2_native_probe = 0.0
     total = errors = consecutive_errors = 0
     transport_errors = 0
     reject_ratio = 0.0
@@ -18413,9 +18570,18 @@ def main():
                 last_proxy_check = now
                 _submit_once("proxy-config", check_9router_outbound_proxy)
 
+            # ---- H2 原生渠道探测（默认每 15 分钟，限并发后台执行） ----
+            # 仅在动态调整开关开启时刷新证据；探测脚本使用原子文件发布，
+            # 同名后台任务与跨进程 flock 双重防重入，不阻塞主循环。
+            if _warp().get("h2_colo_rebalance_enabled", False) and \
+                    now - last_h2_native_probe >= float(
+                        _warp().get("h2_colo_probe_interval_sec", 900)):
+                if _submit_once("h2-native-channel-probe", _run_native_channel_probe):
+                    last_h2_native_probe = now
+
             # ---- H2 Colo 日志驱动再平衡（每 5 分钟后台评估） ----
-            # 日常迁移要求真实 429 压力 + 模型层 OK/quota 证据；08:00 回归基线
-            # 独立于 429 压力。执行器一轮最多处理少量空闲线，不重启 H2 隧道。
+            # 局部模型层低产出、全局模型层 OK 率下降或持续原生探测劣化可触发评估；
+            # 08:00 回归基线独立执行。执行器一轮最多处理少量空闲线，不重启 H2 隧道。
             if _warp().get("h2_colo_rebalance_enabled", False) and \
                     now - last_h2_colo_rebalance >= float(
                         _warp().get("h2_colo_rebalance_interval_sec", 300)):

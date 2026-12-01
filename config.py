@@ -347,14 +347,23 @@ CFG = {
         # Actual production channel allocation remains disabled until the
         # shared sing-box preload has passed controlled installation/acceptance.
         "h2_colo_rebalance_enabled": False,
+        "h2_colo_probe_interval_sec": 900,
+        "h2_colo_probe_channel_workers": 8,
+        "h2_colo_probe_warp_workers": 4,
+        "h2_colo_probe_timeout_sec": 240,
         "h2_colo_rebalance_recent_hours": 1.0,
         "h2_colo_rebalance_interval_sec": 300,
         "h2_colo_rebalance_cooldown_sec": 1800,
-        "h2_colo_rebalance_min_429_rate": 0.30,
-        "h2_colo_rebalance_min_pressure_span_sec": 300,
-        "h2_colo_rebalance_request_min_rows": 100,
         "h2_colo_rebalance_request_limit": 1000,
-        "h2_colo_rebalance_underprovisioned_factor": 0.5,
+        "h2_colo_rebalance_global_min_events": 10,
+        "h2_colo_rebalance_global_low_ok_rate": 0.20,
+        "h2_colo_rebalance_global_min_cooldown_factor": 0.25,
+        "h2_colo_rebalance_channel_min_events": 6,
+        "h2_colo_rebalance_channel_low_ok_rate": 0.10,
+        "h2_colo_probe_max_age_sec": 7200,
+        "h2_colo_probe_high_latency_ms": 1500,
+        "h2_colo_probe_bad_samples": 3,
+        "h2_colo_probe_min_bad_span_sec": 600,
         "h2_colo_reset_batch_size": 6,
         "selector": "opencode-out",
         "socks_host": "127.0.0.1",
@@ -827,15 +836,14 @@ CFG = {
         # 全局重启节流（条/分钟，0=关）。单线上限管不住 19 条线叠加：
         # 2026-10-28 19:36~20:08 实测 10028 次重启 / 125 分钟。
         "restart_max_per_minute": 0,
-        # 「重启后仍处惩罚期」熔断：连续 N 次重启仍 quota 就停 hold 秒。
-        # 2026-11-09 夜里配额普遍耗尽时把一条条线全熔断，池子被打空，
-        # 主人定性「非常愚蠢」。设 ASIP_RESTART_IP_STUCK_FUSE=0 表示禁用
-        # （代码用 max(2,...)，0 仍会变 2，故用极大值 999999 禁用）。
-        "restart_ip_stuck_fuse": _env_int("ASIP_RESTART_IP_STUCK_FUSE", 999999),
+        # 「重启后仍处惩罚期」熔断：连续 100 次重启仍处惩罚期才停 hold 秒。
+        # 阈值 100 是当前明确配置；不要用 999999 将熔断实质禁用。
+        "restart_ip_stuck_fuse": _env_int("ASIP_RESTART_IP_STUCK_FUSE", 100),
+        # Same-IP history threshold is independent of the penalty-streak fuse above.
+        "restart_same_ip_fuse": _env_int("ASIP_RESTART_SAME_IP_FUSE", 3),
         "restart_ip_stuck_hold_sec": _env_int("ASIP_RESTART_IP_STUCK_HOLD_SEC", 900),
-        # 「重启没换出地址」的踩刹车阈值 —— 与上面的配额熔断是**两回事**：
-        # 上面判的是地址好不好（上游配额结论，2026-11-09 已按主人裁定禁用，
-        # 因为夜里会把池子打空）；这里判的是**重启这个动作有没有效果**：
+        # 「重启没换出地址」的踩刹车阈值 —— 与上面的惩罚期连续重启熔断是**两回事**：
+        # 上面按 100 次阈值判断重启后仍不可用；这里判的是**重启动作有没有效果**：
         # 连续 N 次重启都拿不到任何出口地址（隧道起得来、端口通、却无出口），
         # 说明问题在落地节点或链路，再重启只是每 5~15s 掐断一次在途连接。
         # 刹车只推迟下次重启，不写 ip_stuck_until、不碰 stop_probe ——

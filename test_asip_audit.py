@@ -83,6 +83,27 @@ def _run(project: Path, *args) -> subprocess.CompletedProcess:
         capture_output=True, text=True, timeout=180)
 
 
+def _inject_wg_members(monkeypatch, mod, count=22):
+    """给纯逻辑测试注入确定的 WG 探测名单，不依赖部署机 .env。"""
+    members = {
+        f"WARP-WG-{i}": {
+            "tag": f"WARP-WG-{i}", "kind": "wg",
+            "service": f"warp-wg-{i}.service", "port": 1110 + i - 1,
+        }
+        for i in range(1, count + 1)
+    }
+    monkeypatch.setattr(mod, "read_members", lambda: (members, []))
+    return members
+
+
+def _run_main(mod, monkeypatch, capsys, project: Path, *args):
+    """在当前解释器调用 CLI 入口，使测试可注入成员且不依赖真实 .env。"""
+    monkeypatch.setattr(sys, "argv", [str(TOOL), "--project", str(project), *args])
+    code = mod.main()
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
 # ------------------------------------------------------------ ① 只读保证
 
 
@@ -154,7 +175,7 @@ def test_tool_does_not_create_files(mod, tmp_path):
 # ------------------------------------------------------ ② 能报出问题
 
 
-def test_reports_tier_off_with_state_when_conclusion_remains(mod, tmp_path):
+def test_reports_tier_off_with_state_when_conclusion_remains(mod, tmp_path, monkeypatch):
     """档位停用的线若还留着**结论**，必须报出来。
 
     回滚即失败：把判据改回"有台账条目"（旧判据），本测试仍会过 ——
@@ -172,6 +193,7 @@ def test_reports_tier_off_with_state_when_conclusion_remains(mod, tmp_path):
                           "last_probe_ts": 1000.0},
         }}), encoding="utf-8")
 
+    _inject_wg_members(monkeypatch, mod, count=1)
     rep = mod.collect(proj)
     assert "WARP-WG-1" in rep["problems"]["tier_off_with_state"], \
         "档位停用却留着结论 —— 这是档位切换没清干净的证据，必须报"
@@ -257,7 +279,7 @@ def test_exit_code_signals_problems(mod, tmp_path):
     assert "WARP-WG-1" in r.stdout
 
 
-def test_json_output_has_full_lists(mod, tmp_path):
+def test_json_output_has_full_lists(mod, tmp_path, monkeypatch, capsys):
     """JSON 模式必须给**完整列表**，不能截断。
 
     WHY：文本模式给人看，截断到 10 条没问题；JSON 是给机器消费的
@@ -276,13 +298,14 @@ def test_json_output_has_full_lists(mod, tmp_path):
                               "last_probe_ts": 1000.0} for i in range(1, 23)}
     (proj / ".warp_line_state.json").write_text(
         json.dumps({"version": 1, "lines": lines}), encoding="utf-8")
-    r = _run(proj, "--json")
-    data = json.loads(r.stdout)
+    _inject_wg_members(monkeypatch, mod, count=22)
+    code, stdout, stderr = _run_main(mod, monkeypatch, capsys, proj, "--json")
+    data = json.loads(stdout)
     lst = data["problems"]["tier_off_with_state"]
     assert len(lst) == 22, f"JSON 必须给完整列表，实际给了 {len(lst)} 条"
 
 
-def test_text_mode_truncates_but_json_does_not(mod, tmp_path):
+def test_text_mode_truncates_but_json_does_not(mod, tmp_path, monkeypatch, capsys):
     """文本模式可以截断（给人看），JSON 模式必须完整（给机器看）。"""
     proj = tmp_path / "proj"
     (proj / ".warp").mkdir(parents=True)
@@ -293,14 +316,18 @@ def test_text_mode_truncates_but_json_does_not(mod, tmp_path):
                               "last_probe_ts": 1000.0} for i in range(1, 23)}
     (proj / ".warp_line_state.json").write_text(
         json.dumps({"version": 1, "lines": lines}), encoding="utf-8")
-    r = _run(proj, "--max-list", "3")
-    assert "还有" in r.stdout, "文本模式应提示还有更多"
-    rj = _run(proj, "--json")
-    data = json.loads(rj.stdout)
+    _inject_wg_members(monkeypatch, mod, count=22)
+    _code, stdout, _stderr = _run_main(mod, monkeypatch, capsys, proj,
+                                       "--max-list", "3")
+    assert "还有" in stdout, "文本模式应提示还有更多"
+    _code, stdout, _stderr = _run_main(mod, monkeypatch, capsys, proj, "--json")
+    data = json.loads(stdout)
     assert len(data["problems"]["tier_off_with_state"]) == 22
 
 
 def test_reads_wg_members_with_env_injected(mod):
+    if not (PROJECT / ".env").is_file():
+        pytest.skip("需要部署环境 .env；源码检出环境不提供生产成员配置")
     """必须能读到 22 条 WG 线（.env 注入问题）。
 
     WHY 这是我踩过的坑：`config.CFG["warp"]["members"]` 里的 WG 线是**按
@@ -316,6 +343,8 @@ def test_reads_wg_members_with_env_injected(mod):
 
 
 def test_empty_env_value_does_not_win_over_dotenv(mod, monkeypatch):
+    if not (PROJECT / ".env").is_file():
+        pytest.skip("需要部署环境 .env；源码检出环境不提供生产成员配置")
     """外部环境里的**空值**不能让 .env 里的真值失效。
 
     WHY：这是同一个坑的第二个变体。子进程可能继承了
@@ -337,6 +366,8 @@ def test_empty_env_value_does_not_win_over_dotenv(mod, monkeypatch):
 
 
 def test_caller_environment_does_not_change_daemon_view(mod, monkeypatch):
+    if not (PROJECT / ".env").is_file():
+        pytest.skip("需要部署环境 .env；源码检出环境不提供生产成员配置")
     """调用者的临时环境变量**不得**改变巡检看到的 daemon 视角。
 
     WHY：巡检回答的是「daemon 认哪些线」。如果调用者环境里有个
@@ -373,7 +404,17 @@ def test_warns_when_singbox_config_unreadable(mod, tmp_path):
         mod.read_outbound_tags = orig
 
 
-def test_h2_lines_not_reported_missing_when_channel_ledger_exists(mod, tmp_path):
+def _inject_h2_member(monkeypatch, mod):
+    member = {
+        "tag": "WARP-H2-NRT-0",
+        "kind": "h2",
+        "service": "usque-h2-0.service",
+        "port": 1180,
+    }
+    monkeypatch.setattr(mod, "read_members", lambda: ({member["tag"]: member}, []))
+
+
+def test_h2_lines_not_reported_missing_when_channel_ledger_exists(mod, tmp_path, monkeypatch):
     """H2 线的出口判据必须走 `.warp/h2/channels.json`，不能拿 tag 去主配置翻。
 
     WHY（这是本工具最严重的一次假阳性，必须锁住）：
@@ -390,6 +431,7 @@ def test_h2_lines_not_reported_missing_when_channel_ledger_exists(mod, tmp_path)
 
     回滚即失败：把判据改回「tag not in 主配置 outbounds」，本测试失败。
     """
+    _inject_h2_member(monkeypatch, mod)
     proj = tmp_path / "proj"
     (proj / ".warp" / "h2").mkdir(parents=True)
     # H2 台账：一条线，member_tag -> inbound_port
@@ -413,12 +455,13 @@ def test_h2_lines_not_reported_missing_when_channel_ledger_exists(mod, tmp_path)
         f"实际报出了：{missing}")
 
 
-def test_h2_line_reported_when_ledger_missing(mod, tmp_path):
+def test_h2_line_reported_when_ledger_missing(mod, tmp_path, monkeypatch):
     """反向约束：H2 线在探测名单里，台账却根本没这条 —— 这才该报。
 
     WHY 需要反向约束：只有「不误报」的测试，把判据改成永远返回空列表
     也能过 —— 那是假绿。必须同时锁住「真问题要报得出来」。
     """
+    _inject_h2_member(monkeypatch, mod)
     proj = tmp_path / "proj"
     (proj / ".warp" / "h2").mkdir(parents=True)
     # 台账为空：渲染器不认识这条线

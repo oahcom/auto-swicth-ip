@@ -1446,8 +1446,8 @@ def test_count_warp_blocked_since_production_nested_response(monkeypatch):
     monkeypatch.setattr(daemon, "_get_db", lambda: mem)
     got = daemon.count_warp_blocked_since(0)
     assert {k: got[k] for k in ("abuse403", "rate429", "ok")} == \
-        {"abuse403": 1, "rate429": 1, "ok": 1}, \
-        "生产嵌套 JSON 形态必须同样计入两类拦截"
+        {"abuse403": 0, "rate429": 2, "ok": 1}, \
+        "FreeTierError 类型优先于附带文案；只有独立 abusive traffic 才计 abuse403"
 
 
 def test_count_warp_blocked_since_attributes_by_request_start(monkeypatch):
@@ -5408,15 +5408,13 @@ def test_pool_node_dead_uses_fresh_failed_sample(monkeypatch):
     assert not daemon._pool_node_dead("bad"), "过期样本不算死"
 
 
-def test_pool_node_dead_uses_fresh_failed_sample(monkeypatch):
-    """当前池节点只靠 _DEAD_NODES 判不出死；有新鲜但无延迟的样本要判死。"""
+def test_free_usage_limit_quota_triggers_ip_refresh(monkeypatch):
+    import time
     now = time.time()
-    monkeypatch.setattr(daemon, "_DEAD_NODES", set())
-    monkeypatch.setattr(daemon, "_NODE_DELAYS", {"ok": 120})
-    monkeypatch.setattr(daemon, "_NODE_DELAY_TS", {"ok": now, "bad": now})
-    assert not daemon._pool_node_dead(None)
-    assert not daemon._pool_node_dead("ok")
-    assert daemon._pool_node_dead("bad"), "新鲜但无延迟样本 = 刚测失败，应判死"
-    assert not daemon._pool_node_dead("never"), "从没测过不算死"
-    monkeypatch.setattr(daemon, "_NODE_DELAY_TS", {"bad": 0})
-    assert not daemon._pool_node_dead("bad"), "过期样本不算死"
+    monkeypatch.setattr(daemon, "_ip_history_is_truth", lambda: True)
+    monkeypatch.setattr(daemon, "_warp_ip_is_blocked", lambda ip, *a, **k: True)
+    monkeypatch.setattr(daemon, "_probe_cache_verdict", lambda tag, ip, *a, **k: "quota")
+    monkeypatch.setattr(daemon, "_warp_ip_recently_used", lambda ip, *a, **k: False)
+    assert daemon._warp_ip_needs_refresh("2001:db8::1", now, "WARP-H2-TEST") is True
+    assert daemon._warp_ip_refresh_reason("2001:db8::1", now, "WARP-H2-TEST") == "模型层 quota"
+    assert daemon._probe_ttl("quota", 43103) >= 43103

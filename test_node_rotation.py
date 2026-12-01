@@ -316,7 +316,7 @@ with patch.object(_ww.subprocess, "Popen"), \
     try:
         got = _ww.probe_node_tcp({"tag": "x", "type": "socks",
                                   "server": "1.2.3.4", "server_port": 443},
-                                 timeout=0.1)
+                                 timeout=0.1, prod_dns={})
     except Exception as e:                                  # noqa: BLE001
         raise AssertionError(f"探测超时应返回 False，不该抛出：{e!r}") from e
 assert got is False, f"端口接受但不转发时结论应是 False，实际 {got!r}"

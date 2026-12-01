@@ -214,11 +214,9 @@ def test_restart_fuses_when_ip_never_changes(monkeypatch):
     之间来回跳（CF 共享 IPv4），每次重启都掐断在途连接 —— 9router 侧就是每
     8~10 秒一批 aborted/503。重启是为了换 IP，换不到就不该继续重启。
     """
-    monkeypatch.setitem(daemon.CFG["warp"], "restart_ip_stuck_fuse", 3)
+    monkeypatch.setitem(daemon.CFG["warp"], "restart_same_ip_fuse", 3)
     _stub_restart(monkeypatch)
     m = _member()
-    fuse = int(daemon.CFG["warp"].get("restart_ip_stuck_fuse", 3))
-    monkeypatch.setitem(daemon.CFG["warp"], "restart_ip_stuck_fuse", 3)
     for _ in range(3):
         assert daemon._warp_line_restart(m, "test") is True, (
             "前 3 次必须放行 —— 熔断不能一上来就把重启掐掉"
@@ -387,8 +385,8 @@ def test_fuse_state_survives_daemon_restart():
 def test_futile_restart_gets_braked(monkeypatch):
     """连续重启都换不出地址 → 推迟下次重启，但不冻结线路。
 
-    判据是「重启这个动作有没有效果」，与配额无关（配额熔断已被 2026-11-09
-    裁定禁用，不能顺带把它也关掉）。实测 2026-11-10 08:30 前后 12 分钟：
+    判据是「重启这个动作有没有效果」，与惩罚期连续重启熔断（当前阈值 100）
+    独立计数，不能把两种刹车语义混为一谈。实测 2026-11-10 08:30 前后 12 分钟：
     263 次重启里 194 次以「到点无响应」收场，47 条扫描线的 fail_streak 涨到
     188 —— 同一个死节点被反复重启，重启名额全被它们吃掉。
     """

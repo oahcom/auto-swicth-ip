@@ -121,6 +121,7 @@ def test_no_sample_reason_splits_by_cause(mod, tmp_path):
     # ① 从没探过
     state = {"WARP-WG-1": {"ban_probes": []}}
     row = mod.summarize(state, _chans("WARP-WG-1"), {}, 6, now)[0]
+    row["in_members"] = True  # 本用例明确模拟「已声明但从未探测」
     assert "从未探测" in mod._no_sample_reason(row)
 
     # ② 探过，但地址在惩罚期短路（在模型层实测之前就 return 了）

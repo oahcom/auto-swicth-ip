@@ -29,6 +29,7 @@ def harness(monkeypatch):
         "restart_max_per_hour_per_line": 0,
         "restart_futile_limit": 999999,
         "restart_ip_stuck_fuse": 999999,
+        "restart_same_ip_fuse": 999999,
         "probe_unknown_retry_sec": 0,
         "ready_timeout_sec": 1,
         "channel_ban_hold_enabled": False,

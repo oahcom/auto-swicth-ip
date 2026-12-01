@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 try:                      # 直跑（python3 -I）没有 pytest，本文件要能独立运行
     import pytest
@@ -27,7 +28,7 @@ os.environ.setdefault("WARP_LINE_STATE_FILE_PATH", os.path.join(_TMP, "state.jso
 os.environ.setdefault("WARP_IP_USED_FILE_PATH", os.path.join(_TMP, "used.json"))
 os.environ.setdefault("WARP_SEGMENT_FILE_PATH", os.path.join(_TMP, "seg.json"))
 
-sys.path.insert(0, "/home/administrator/auto-swicth-ip")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config
 import daemon
 
@@ -354,6 +355,7 @@ def test_backfill_line_is_never_channel_locked():
     """
     _reset()
     W["channel_noaddr_hold_sec"] = 60
+    rehome_orig = _rehome_env()
     orig = daemon._warp_member
     now = time.time()
     daemon._warp_member = lambda t: (
@@ -373,6 +375,7 @@ def test_backfill_line_is_never_channel_locked():
             "普通线仍要按无地址计时锁定"
     finally:
         daemon._warp_member = orig
+        _rehome_restore(rehome_orig)
 
 
 def test_expiry_sweep_releases_hold_without_home():
@@ -799,7 +802,8 @@ def test_switch_off_releases_existing_holds():
         daemon._channel_ban_note("WARP-WG-4", "quota", now)
         st = daemon._WARP_LINE_STATE["WARP-WG-4"]
         assert daemon._channel_ban_held("WARP-WG-4", now) is False, "开关关了不该还锁着"
-        assert not st["ban_probes"]
+        assert sum(int(e[2]) for e in st["ban_probes"]) == 2, \
+            "关闸只停止写锁，观测样本仍须保留给报表"
         assert st["ban_hold_home"] == "n-old", "home 不能被清掉，否则永远回不去"
         daemon._rehome_held_lines(now)
         assert daemon._ledger["WARP-WG-4"] == "n-old", "关闸后应还原回原节点"

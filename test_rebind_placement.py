@@ -40,6 +40,8 @@ def test_rebind_skips_node_bound_by_sibling(monkeypatch):
     monkeypatch.setattr(warp_wg, "_read_state", lambda: state)
     monkeypatch.setattr(warp_wg, "line_nodes",
                         lambda: {"WARP-WG-1": "n1", "WARP-WG-2": "shared"})
+    monkeypatch.setattr(warp_wg, "load_nodes",
+                        lambda: [{"tag": t} for t in ("n1", "shared", "free")])
     monkeypatch.setattr(warp_wg, "udp_capable",
                         lambda nodes: [{"tag": t} for t in ("n1", "shared", "free")])
     monkeypatch.setattr(warp_wg, "write_line",

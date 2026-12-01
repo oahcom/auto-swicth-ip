@@ -9,6 +9,7 @@
   ③ 换节点走不中断路径（断言没调重启函数）
   ④ 记账落独立账本，公共 node_info 一概不写
 """
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -495,17 +496,35 @@ def test_picker_timeout_falls_back_to_uniform_random(gate_env, monkeypatch):
     _reset_coalesce(monkeypatch, 0)
     monkeypatch.setattr(opencode_gate, "_PICKER_TIMEOUT_SEC", 0.2)
 
+    release = threading.Event()
+
     def hung_picker(cur, all_nodes, fail_set):
-        time.sleep(30)   # 模拟 daemon 忙锁挂死
+        release.wait(timeout=30)   # 模拟 daemon 忙锁挂死；测试结束主动释放
         return "n3"
 
-    t0 = time.time()
-    resp = opencode_gate.handle_rotate(_req(), picker=hung_picker)
-    elapsed = time.time() - t0
-    assert elapsed < 2.0, "超时后必须立即兜底，不许挂死调用方"
-    assert resp["switched"] is True
-    assert resp["switch_to_node"] in ("n2", "n3")
-    assert len(gate_env.world.puts) == 1
+    try:
+        t0 = time.time()
+        resp = opencode_gate.handle_rotate(_req(), picker=hung_picker)
+        elapsed = time.time() - t0
+        assert elapsed < 2.0, "超时后必须立即兜底，不许挂死调用方"
+        assert resp["switched"] is True
+        assert resp["switch_to_node"] in ("n2", "n3")
+        assert len(gate_env.world.puts) == 1
+    finally:
+        # 超时线程在生产中由单 worker 熔断保护；单测必须释放它，不能污染
+        # 后续“picker 正常返回 None / 越界值”的独立语义测试。
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with opencode_gate._PICKER_INFLIGHT_LOCK:
+                idle = opencode_gate._PICKER_INFLIGHT == 0
+            if idle and not any(
+                t.name == "opencode-gate-picker" and t.is_alive()
+                for t in threading.enumerate()
+            ):
+                break
+            time.sleep(0.01)
+        assert idle, "测试 picker worker 未能在清理阶段退出"
 
 
 def test_picker_exception_falls_back_to_uniform_random(gate_env, monkeypatch):

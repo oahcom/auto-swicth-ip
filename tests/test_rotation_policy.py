@@ -16,4 +16,4 @@ def test_enforced_invalid_domain_remains_blocked():
 
 
 def test_enforcement_disabled_always_keeps_legacy():
-    assert rotation_policy(FailureDomain.ACCOUNT, enforcement=False) == _LEGACY
+    assert rotation_policy(FailureDomain.REQUEST, enforcement=False) == _LEGACY

@@ -1,7 +1,9 @@
 """Deterministic tests for asip.proc (no network, no long-running commands)."""
 
+import io
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -75,56 +77,52 @@ def test_run_timeout_reaps_grandchildren(tmp_path):
 
 
 def test_run_timeout_survives_process_exiting_before_kill(monkeypatch):
-    """孙进程在超时判定瞬间退出：getpgid/kill 抛 ProcessLookupError 不得外抛。"""
+    """子进程在超时判定瞬间退出：killpg 不得外抛，结果仍标记超时。"""
     import subprocess
 
     class RacyChild:
         pid = 424242
         returncode = None
-        stdout = None
-        stderr = None
+        stdout = io.BytesIO()
+        stderr = io.BytesIO()
 
-        def communicate(self, timeout=None):
-            if timeout is not None:
+        def __init__(self):
+            self.wait_calls = 0
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
                 raise subprocess.TimeoutExpired(cmd="x", timeout=timeout)
-            return "", ""
+            return 0
 
         def kill(self):
             raise ProcessLookupError
 
-        def wait(self, timeout=None):
-            return 0
-
-    monkeypatch.setattr(proc.subprocess, "Popen",
-                        lambda *a, **k: RacyChild())
+    child = RacyChild()
+    monkeypatch.setattr(proc.subprocess, "Popen", lambda *a, **k: child)
     monkeypatch.setattr(proc.os, "getpgid",
                         lambda pid: (_ for _ in ()).throw(ProcessLookupError))
     result = run(["x"], timeout=1)
     assert result.timed_out is True
     assert result.code is None
+    assert child.wait_calls == 2
 
 
-def test_run_reaps_child_when_communicate_raises(monkeypatch):
-    """communicate 非超时异常：先杀进程组再抛出，不留孤儿。"""
+def test_run_reaps_child_when_wait_raises(monkeypatch):
+    """wait 非超时异常：先杀进程组、回收子进程，再保留原异常。"""
     class BrokenChild:
         pid = 424244
         returncode = None
-        stdout = None
-        stderr = None
+        stdout = io.BytesIO()
+        stderr = io.BytesIO()
 
         def __init__(self):
-            self.calls = 0
-
-        def communicate(self, timeout=None):
-            self.calls += 1
-            if self.calls == 1:
-                raise OSError("pipe broke")
-            return "", ""
-
-        def kill(self):
-            raise AssertionError("应走 killpg")
+            self.wait_calls = 0
 
         def wait(self, timeout=None):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise OSError("wait broke")
             return 0
 
     child = BrokenChild()
@@ -133,45 +131,53 @@ def test_run_reaps_child_when_communicate_raises(monkeypatch):
     killed = []
     monkeypatch.setattr(proc.os, "killpg",
                         lambda pgid, sig: killed.append(pgid))
-    with pytest.raises(OSError, match="pipe broke"):
+    with pytest.raises(OSError, match="wait broke"):
         run(["x"], timeout=1)
     assert killed == [424244]
-    assert child.calls == 2, "异常后必须再回收一次"
+    assert child.wait_calls == 2, "异常后必须回收一次"
 
 
 def test_run_timeout_does_not_block_on_pipe_holding_descendant(monkeypatch):
-    """孙进程逃出进程组仍持有管道时，二次 communicate 必须有上限。"""
+    """后代仍持有管道时，关闭本端 pipe 必须解除 drain reader。"""
     import subprocess
+
+    class BlockingStream:
+        def __init__(self):
+            self.closed = threading.Event()
+
+        def read(self, size=-1):
+            self.closed.wait(timeout=10)
+            return b""
+
+        def close(self):
+            self.closed.set()
 
     class StuckChild:
         pid = 424243
         returncode = None
-        stdout = open(os.devnull, "r")
-        stderr = open(os.devnull, "r")
 
         def __init__(self):
-            self.calls = 0
-
-        def communicate(self, timeout=None):
-            self.calls += 1
-            if self.calls == 1 or timeout is None:
-                raise subprocess.TimeoutExpired(cmd="x", timeout=timeout or 0)
-            return "", ""
+            self.stdout = BlockingStream()
+            self.stderr = BlockingStream()
+            self.wait_calls = 0
 
         def wait(self, timeout=None):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise subprocess.TimeoutExpired(cmd="x", timeout=timeout)
             return 0
 
     child = StuckChild()
     monkeypatch.setattr(proc.subprocess, "Popen", lambda *a, **k: child)
-    monkeypatch.setattr(proc.os, "getpgid", lambda pid: 1)
+    monkeypatch.setattr(proc.os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(proc.os, "killpg", lambda pgid, sig: None)
+    monkeypatch.setattr(proc, "_REAP_GRACE_SEC", 0.05)
     started = time.time()
     result = run(["x"], timeout=0.1)
-    assert time.time() - started < 10
+    assert time.time() - started < 2
     assert result.timed_out is True
     assert result.error == "timeout after 0.1s"
-    child.stdout.close()
-    child.stderr.close()
+    assert child.wait_calls == 2
 
 
 def test_run_accepts_mapping_env():

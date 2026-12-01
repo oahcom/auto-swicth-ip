@@ -177,6 +177,7 @@ def test_tier_reconcile_stop_branch_invokes_cleanup(monkeypatch, tmp_path):
         "R", (), {"stdout": "inactive", "returncode": 0})())
     # 造一个「档位外 + 在 members 里声明的 WG 线」
     monkeypatch.setattr(mod, "_TIER_DISABLED", {"WARP-WG-9"})
+    monkeypatch.setattr(mod.warp_blocks, "tier_spec", lambda: ("h2-only", ""))
     monkeypatch.setattr(mod, "_warp", lambda: {"members": [
         {"tag": "WARP-WG-9", "kind": "wg", "service": "warp-wg-9.service",
          "index": 9}]})
