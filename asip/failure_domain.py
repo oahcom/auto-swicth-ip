@@ -68,14 +68,15 @@ def classify_response(status, body=None, headers=None) -> ProbeClass:
         code = int(status)
     except (TypeError, ValueError):
         code = None
-    # 信誉类拉黑信号：与 probe_warp.classify 的历史字符串语义一致（flagged）。
-    # 这只是分类；IP_BLOCKED 要触发退役仍需独立的 evidence_confirmed。
+    # Explicit free-tier limit types/messages take precedence over incidental
+    # wording in the same payload (including "abusive traffic").
+    if ("freetiererror" in text or "freeusagelimiterror" in text
+            or "free usage limit reached" in text or "daily limit" in text):
+        return ProbeClass.EXIT_IP_RATE_LIMITED
+    # Reputation blocks are distinct from free-tier exhaustion. This is only
+    # classification; retirement still requires independent evidence.
     if "abusive traffic" in text:
         return ProbeClass.IP_BLOCKED
-    # FreeTierError is a free-tier usage/rate limit, not an abuse reputation block.
-    # It is an egress-IP signal even when the upstream returns HTTP 403.
-    if "freetiererror" in text:
-        return ProbeClass.EXIT_IP_RATE_LIMITED
     # 401/403 属请求上下文失效：不自动等于 IP 封锁（保住既有测试契约）。
     if code in (401, 403):
         return ProbeClass.CONTEXT_REJECTED
@@ -89,13 +90,9 @@ def classify_response(status, body=None, headers=None) -> ProbeClass:
     if code == 429:
         if "model quota" in text:
             return ProbeClass.MODEL_QUOTA
-        # Free-tier usage exhaustion is an egress-IP rate limit; rotate the IP.
-        if ("freeusagelimiterror" in text
-                or "free usage limit reached" in text
-                or "daily limit" in text):
-            return ProbeClass.EXIT_IP_RATE_LIMITED
+        # Observed OpenCode rate429 is an egress-IP limit signal.
         if "rate limit" in text:
-            return ProbeClass.RATE_LIMITED
+            return ProbeClass.EXIT_IP_RATE_LIMITED
         return ProbeClass.UNKNOWN
     return ProbeClass.UNKNOWN
 

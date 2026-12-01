@@ -161,3 +161,46 @@ def test_native_probe_rejects_empty_channel_or_global_endpoint_sets(tmp_path):
         patch.object(daemon, "log"),
     ):
         assert daemon._run_native_channel_probe() is False
+
+
+def test_native_probe_removes_previous_output_before_launch(tmp_path):
+    warp_dir = tmp_path / ".warp"
+    warp_dir.mkdir()
+    output = warp_dir / "channel_latency.json"
+    output.write_text(json.dumps(_probe_result(1000.0)), encoding="utf-8")
+    cfg = {"h2_colo_rebalance_enabled": True}
+
+    def run_without_output(command, **kwargs):
+        assert not output.exists(), "previous batch output must be removed before child launch"
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    with (
+        patch.object(daemon, "_PROJECT", str(tmp_path)),
+        patch.object(daemon, "_warp", return_value=cfg),
+        patch.object(daemon.time, "time", return_value=1000.0),
+        patch.object(daemon.subprocess, "run", side_effect=run_without_output),
+        patch.object(daemon, "log"),
+    ):
+        assert daemon._run_native_channel_probe() is False
+    assert not output.exists()
+
+
+def test_native_probe_rejects_nonfinite_and_future_timestamps(tmp_path):
+    warp_dir = tmp_path / ".warp"
+    warp_dir.mkdir()
+    cfg = {"h2_colo_rebalance_enabled": True}
+    for timestamp in (float("nan"), float("inf"), 1061.0):
+        output = warp_dir / "channel_latency.json"
+
+        def run_probe(command, **kwargs):
+            output.write_text(json.dumps(_probe_result(timestamp)), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with (
+            patch.object(daemon, "_PROJECT", str(tmp_path)),
+            patch.object(daemon, "_warp", return_value=cfg),
+            patch.object(daemon.time, "time", return_value=1000.0),
+            patch.object(daemon.subprocess, "run", side_effect=run_probe),
+            patch.object(daemon, "log"),
+        ):
+            assert daemon._run_native_channel_probe() is False

@@ -2070,24 +2070,24 @@ if _STATE_STORE is not None:
 # 判成「非出口级错误」→ consec_err 恒 0 → 87% 错误率下也永不换线。
 # 两个文案都留：上游可能按请求/时段灰度展示不同文案；两者均按出口 IP 级限流处理。
 def _classify_egress_error(body: str | None) -> str | None:
-    """把一条错误归为出口级拦截，返回 'abuse403' / 'rate429' / None。
+    """Compatibility mapping over the shared response classifier.
 
-    WHY 必须区分：只有这两类按出口 IP 判定，换出口即拿到新配额/新信誉。
-    其余错误归因给出口是错的 —— 实测 requestDetails 全表 605 条错误里
-    507 条 429、18 条 "maximum context length"（请求本身太长）、80 条
-    "Endpoint is unavailable"（上游 402，longcat 模型独占 77 条）。后两类
-    与出口无关：108/108 条 402 在 3 秒内由 combo 的下一模型成功兜住。
+    Keep daemon decisions identical to probe_warp and the failure-domain API:
+    FreeTier/free-usage/rate429 => rate429; standalone abuse evidence => abuse403.
     """
     if not body:
         return None
-    if "FreeTierError" in body:
+    from asip.failure_domain import ProbeClass, classify_response
+    status = _response_status(body)
+    # requestDetails occasionally omits status while retaining the canonical
+    # rate-limit wording; preserve the established OpenCode rate429 contract.
+    if status is None and "rate limit" in body.lower():
+        status = 429
+    result = classify_response(status, body)
+    if result is ProbeClass.EXIT_IP_RATE_LIMITED:
         return "rate429"
-    if "abusive traffic" in body:
+    if result is ProbeClass.IP_BLOCKED:
         return "abuse403"
-    # FreeTierError / FreeUsageLimitError 都是出口 IP 级限流，进入 rate429 换线链路。
-    if ("FreeTierError" in body or "Rate limit exceeded" in body
-            or "Free usage limit reached" in body or "FreeUsageLimitError" in body):
-        return "rate429"
     return None
 
 
@@ -5606,6 +5606,13 @@ def _run_native_channel_probe() -> bool:
             except BlockingIOError:
                 log("· H2 原生渠道探测已有批次运行，本轮跳过")
                 return False
+            # Never let a successful-but-nonproducing child inherit a previous
+            # batch's JSON as if it were this run's result. The flock serializes
+            # daemon writers; unlink under that lock before launching the child.
+            try:
+                os.unlink(probe_output)
+            except FileNotFoundError:
+                pass
             completed = subprocess.run(
                 [sys.executable, probe_script, "health", "-n", "1",
                  "--channel-workers", str(channel_workers),
@@ -5622,11 +5629,12 @@ def _run_native_channel_probe() -> bool:
                 return False
             try:
                 probe_ts = float(data.get("ts") or 0)
-            except (TypeError, ValueError):
-                probe_ts = 0.0
+                valid_ts = math.isfinite(probe_ts) and started_at <= probe_ts <= time.time() + 60
+            except (TypeError, ValueError, OverflowError):
+                valid_ts = False
             channels = data.get("channels")
             endpoints = data.get("warp_endpoints")
-            if probe_ts < started_at - 5 or not isinstance(channels, list) or not channels \
+            if not valid_ts or not isinstance(channels, list) or not channels \
                     or not isinstance(endpoints, list) or not endpoints:
                 log("⚠ H2 原生渠道探测结果缺少本轮时间戳/渠道/全局端点数据")
                 return False

@@ -229,7 +229,9 @@ def test_probe_warp_and_failure_domain_classification_agree():
         (429, "FreeTierError", "quota"),
         (403, "forbidden", "err"),
         (503, "Service Unavailable", "err"),
-        (429, "rate limit exceeded", "err"),
+        (429, "rate limit exceeded", "quota"),
+        (403, "Free usage limit reached", "quota"),
+        (403, '{"type":"FreeTierError","message":"abusive traffic"}', "quota"),
         (429, "", "err"),
     ]
     for status, head, legacy in cases:

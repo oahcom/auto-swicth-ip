@@ -29,9 +29,22 @@ def test_http_429_without_body_is_unknown():
     assert classify_response(429, "") == ProbeClass.UNKNOWN
 
 
-def test_http_429_rate_limit_is_request_scope():
+def test_http_429_rate_limit_is_exit_ip_scope():
     got = classify_response(429, '{"error":"rate limit exceeded"}')
-    assert got == ProbeClass.RATE_LIMITED
+    assert got == ProbeClass.EXIT_IP_RATE_LIMITED
+
+
+def test_free_usage_limit_is_exit_ip_scope_even_on_http_403():
+    assert classify_response(403, "Free usage limit reached") == ProbeClass.EXIT_IP_RATE_LIMITED
+
+
+def test_free_tier_type_precedes_incidental_abuse_wording():
+    body = '{"type":"FreeTierError","message":"abusive traffic"}'
+    assert classify_response(403, body) == ProbeClass.EXIT_IP_RATE_LIMITED
+
+
+def test_standalone_abuse_wording_remains_ip_blocked():
+    assert classify_response(403, "abusive traffic") == ProbeClass.IP_BLOCKED
 
 
 def test_model_quota_not_ip_blocked():
