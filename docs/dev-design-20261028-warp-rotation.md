@@ -526,9 +526,9 @@ SIN 5 个地址里最偏的一个节点 8 次全抽到 `.222.43`，另一个节�
 2. 它是不是进了构建 —— 源码改了不等于跑着的进程里有。`.next/server/chunks/5330.js`
    里能搜到 `abusive traffic` 与 `ASIP_TIMEOUT_MS`，说明当前构建包含这段。
 
-本次补的是**403**：原来只有 429 会触发换线。照搬 daemon 的 `_classify_egress_error`，
-403 必须先看正文 —— 只有 `abusive traffic` 是出口信誉问题，`FreeTierError` 是请求指纹/
-请求形状被拒，换 IP 无效，还会把另一条线拖进惩罚期。
+本次补的是**出口级错误分类**：`FreeTierError` 即使以 HTTP 403 返回，也必须归为
+`rate429` 并触发出口 IP 级惩罚/换线；独立的 `abusive traffic` 才归为 `abuse403`。
+HTTP 状态码与上游 error type 分开判断，不能把 `FreeTierError` 解释成账号或指纹限制。
 
 ### 9.3 换线超时：2000ms
 

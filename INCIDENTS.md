@@ -85,7 +85,7 @@
 
 ### 经验
 
-- **先取原文再下结论**：错误体里的 message 才是判据，按类型名（FreeTierError）归类会漏掉同一类型下的不同拦截原因。
+- **分类以当前策略为准**：FreeTierError（无论 HTTP 403/429）统一归为出口 IP 级 rate429；只有独立的 abusive traffic 错误归为 abuse403。历史响应中的附带文案不覆盖错误类型的优先级。
 - 路由规则两条硬约束：
   1. `domain_suffix` 写 `opencode.ai`，写 `.opencode.ai` 匹配不到裸域；
   2. 出站规则必须排在 `action: resolve` 之前，resolve 后 destination 变成 IP，domain 规则不再命中。

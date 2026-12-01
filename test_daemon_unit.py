@@ -1446,8 +1446,8 @@ def test_count_warp_blocked_since_production_nested_response(monkeypatch):
     monkeypatch.setattr(daemon, "_get_db", lambda: mem)
     got = daemon.count_warp_blocked_since(0)
     assert {k: got[k] for k in ("abuse403", "rate429", "ok")} == \
-        {"abuse403": 1, "rate429": 1, "ok": 1}, \
-        "生产嵌套 JSON 形态必须同样计入两类拦截"
+        {"abuse403": 0, "rate429": 2, "ok": 1}, \
+        "FreeTierError 即使携带 abusive traffic 文案，也必须优先计入 rate429"
 
 
 def test_count_warp_blocked_since_attributes_by_request_start(monkeypatch):
@@ -4167,19 +4167,28 @@ def test_refresh_has_no_pool_wide_cap(monkeypatch):
         "已有 19 条在重启时第 20 条仍须放行"
 
 
+<<<<<<< Updated upstream
 def test_classify_egress_error_separates_provider_quota_from_egress_rate_limit():
     """Free usage limit reached 跨独立代理出口仍返回同一 Retry-After，不是 IP 故障。"""
+=======
+def test_classify_egress_error_treats_free_usage_limit_as_ip_rate_limit():
+    """Free usage limit reached 是出口 IP 级限流，必须触发 rate429。"""
+>>>>>>> Stashed changes
     new_wording = ('{"type":"error","error":{"type":"FreeUsageLimitError",'
                    '"message":"Free usage limit reached. Subscribe to OpenCode Go '
                    'to keep going: https://opencode.ai/go"}}')
     old_wording = '{"error":{"message":"Rate limit exceeded"}}'
     abuse = '{"error":{"message":"abusive traffic from this IP"}}'
     other = '{"error":{"message":"Your request resulted in more tokens than this model"}}'
+    generic_free_error = '{"error":{"type":"FreeUsageLimitError"}}'
+    free_tier_error = '{"error":{"type":"FreeTierError"}}'
 
     assert daemon._classify_egress_error(new_wording) is None
     assert daemon._classify_egress_error(old_wording) == "rate429"
     assert daemon._classify_egress_error(abuse) == "abuse403"
     assert daemon._classify_egress_error(other) is None, "请求超长与出口无关"
+    assert daemon._classify_egress_error(generic_free_error) == "rate429"
+    assert daemon._classify_egress_error(free_tier_error) == "rate429"
     assert daemon._classify_egress_error(None) is None
 
 
@@ -5372,6 +5381,7 @@ def test_pool_should_rotate_only_when_pool_is_carrying_live_traffic():
         "opencode 在 WARP、池健康时不该换：池是兜底资源，轮换只是烧配额"
 
 
+<<<<<<< Updated upstream
 def test_provider_quota_does_not_trigger_ip_refresh_or_line_recycle(monkeypatch):
     import time
     now = time.time()
@@ -5382,3 +5392,15 @@ def test_provider_quota_does_not_trigger_ip_refresh_or_line_recycle(monkeypatch)
     assert daemon._warp_ip_needs_refresh("2001:db8::1", now, "WARP-H2-TEST") is False
     assert daemon._warp_ip_refresh_reason("2001:db8::1", now, "WARP-H2-TEST") == ""
     assert daemon._probe_ttl("provider_quota", 43103) >= 43103
+=======
+def test_free_usage_limit_quota_triggers_ip_refresh(monkeypatch):
+    import time
+    now = time.time()
+    monkeypatch.setattr(daemon, "_ip_history_is_truth", lambda: True)
+    monkeypatch.setattr(daemon, "_warp_ip_is_blocked", lambda ip, *a, **k: True)
+    monkeypatch.setattr(daemon, "_probe_cache_verdict", lambda tag, ip, *a, **k: "quota")
+    monkeypatch.setattr(daemon, "_warp_ip_recently_used", lambda ip, *a, **k: False)
+    assert daemon._warp_ip_needs_refresh("2001:db8::1", now, "WARP-H2-TEST") is True
+    assert daemon._warp_ip_refresh_reason("2001:db8::1", now, "WARP-H2-TEST") == "模型层 quota"
+    assert daemon._probe_ttl("quota", 43103) >= 43103
+>>>>>>> Stashed changes

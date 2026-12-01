@@ -346,7 +346,11 @@ def _apply_cf() -> None:
         state_path.unlink()
     print(f"✓ CF/H2 已应用：{len(old_rows)} -> {len(new_rows)} 条")
 
+<<<<<<< Updated upstream
     
+=======
+
+>>>>>>> Stashed changes
 def _apply_wg(old_state: dict) -> None:
     old_lines = old_state.get("lines") or {}
     old_active = set()

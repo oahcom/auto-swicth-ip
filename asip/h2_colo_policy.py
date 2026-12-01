@@ -133,7 +133,7 @@ def analyze_log_quality(
     low_min_quota_tunnels: int = 2,
     low_min_quota_events: int = 6,
     per_tunnel_repeat_quota: int = 2,
-    stable_min_ok_events: int = 2,
+    stable_min_ok_events: int = 10,
 ) -> dict[str, dict[str, Any]]:
     """Aggregate evidence by separate CF/H2 Colo domains.
 
@@ -211,7 +211,7 @@ def analyze_log_quality(
             "stable_ok": (
                 recent_ok >= 1
                 and recent_quota == 0
-                and day_ok >= 10
+                and day_ok >= stable_min_ok_events
                 and day_ok >= max(1, day_quota * 2)
             ),
             "low_quality": recent_ok == 0 and recent_quota >= per_tunnel_repeat_quota,
@@ -266,6 +266,88 @@ def verified_target_nodes(
     return sorted(verified)
 
 
+def filter_preloaded_target_pools(
+    target_pools: dict[str, list[str]],
+    selector_node_sets: Iterable[Iterable[str]],
+) -> dict[str, list[str]]:
+    """Keep only Colo nodes preloaded in every H2 selector.
+
+    A block-map node is not automatically a runtime candidate: the shared
+    sing-box config may omit it because it is unavailable or not part of the
+    installed H2 channel set. Daily baselines and dynamic moves must use the
+    common selector intersection, otherwise reset can target a Colo that no
+    selector can actually reach.
+    """
+    selector_sets = [
+        {str(node) for node in nodes if node}
+        for nodes in selector_node_sets
+    ]
+    if not selector_sets:
+        return {}
+    common_nodes = set.intersection(*selector_sets)
+    result: dict[str, list[str]] = {}
+    for colo, nodes in target_pools.items():
+        available = sorted({str(node) for node in nodes if node} & common_nodes)
+        if available:
+            result[str(colo).upper()] = available
+    return result
+
+
+def can_empty_source_for_daily_reset(
+    source_colo: str,
+    moving_tag: str,
+    baseline_assignments: dict[str, str] | None,
+) -> bool:
+    """Allow reset to empty a temporary-only Colo, never a baseline home Colo."""
+    if not isinstance(baseline_assignments, dict):
+        return False
+    source = str(source_colo or "").upper()
+    return not any(
+        str(tag) != str(moving_tag) and str(colo or "").upper() == source
+        for tag, colo in baseline_assignments.items()
+    )
+
+
+def reconcile_baseline_assignments(
+    tags: list[str],
+    colos: list[str],
+    baseline: dict[str, str] | None = None,
+    current_assignment: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Keep only live baseline entries, then allocate new/invalid tags evenly.
+
+    Removed channel tags must not continue consuming a Colo's baseline capacity.
+    Otherwise a stale historical assignment can push a newly-added channel into
+    a different Colo from its current registration, even when that Colo is empty.
+    """
+    ordered_tags = sorted(set(str(tag) for tag in tags if tag))
+    ordered_colos = sorted({str(colo).upper() for colo in colos if colo})
+    if not ordered_colos:
+        return {}
+    valid_colos = set(ordered_colos)
+    baseline = baseline or {}
+    current_assignment = current_assignment or {}
+    result = {
+        tag: str(baseline[tag]).upper()
+        for tag in ordered_tags
+        if tag in baseline and str(baseline[tag] or "").upper() in valid_colos
+    }
+    counts = {
+        colo: sum(1 for assigned in result.values() if assigned == colo)
+        for colo in ordered_colos
+    }
+    for tag in sorted(set(ordered_tags) - set(result)):
+        current = str(current_assignment.get(tag) or "").upper()
+        # Give a newly introduced Colo its first anchor before balancing extras.
+        if current in counts and counts[current] == 0:
+            target = current
+        else:
+            target = min(ordered_colos, key=lambda colo: (counts[colo], colo))
+        result[tag] = target
+        counts[target] += 1
+    return result
+
+
 def plan_log_rebalance(
     domains: dict[str, dict[str, Any]],
     now: float,
@@ -273,6 +355,7 @@ def plan_log_rebalance(
     *,
     cooldown_sec: int = 1800,
     underprovisioned_factor: float = 0.5,
+    baseline_assignments: dict[str, str] | None = None,
 ) -> dict | None:
     """Plan one H2-only move, keeping at least one tunnel in every source Colo.
 
@@ -291,7 +374,11 @@ def plan_log_rebalance(
 
     targets = [
         v for v in h2.values()
+        # A mixed domain can satisfy both predicates (one stable OK tunnel
+        # alongside multiple quota-only tunnels). It may be a source, but must
+        # never be selected as its own destination.
         if v.get("high_quality")
+        and not v.get("low_quality")
         and v["active_tunnels"] <= under_limit
     ]
     sources = [
@@ -324,6 +411,14 @@ def plan_log_rebalance(
         and line["recent_ok"] == 0
         and line["recent_quota"] >= 2
     ]
+    if baseline_assignments is not None:
+        source_home_tags = {
+            str(tag) for tag, colo in baseline_assignments.items()
+            if str(colo or "").upper() == str(source["colo"]).upper()
+            and str(tag) in source["lines"]
+        }
+        if len(source_home_tags) <= 1:
+            candidates = [line for line in candidates if line["tag"] not in source_home_tags]
     if not candidates:
         return None
     line = max(candidates, key=lambda v: (v["recent_quota"], -v["day_ok"], v["tag"]))
