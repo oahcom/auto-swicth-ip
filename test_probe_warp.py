@@ -49,11 +49,7 @@ def test_body_carries_env_marker():
 
 def test_classify_quota_and_flagged():
     assert probe_warp.classify(429, '{"type":"FreeUsageLimitError","message":"Rate limit exceeded"}') == "quota"
-<<<<<<< Updated upstream
-    assert probe_warp.classify(429, '{"type":"FreeUsageLimitError","message":"Free usage limit reached."}') == "provider_quota"
-=======
     assert probe_warp.classify(429, '{"type":"FreeUsageLimitError","message":"Free usage limit reached."}') == "quota"
->>>>>>> Stashed changes
     assert probe_warp.classify(403, "abusive traffic") == "flagged"
     assert probe_warp.classify(403, '{"type":"FreeTierError"}') == "quota"
     assert probe_warp.classify(429, '{"type":"FreeUsageLimitError"}') == "quota"
