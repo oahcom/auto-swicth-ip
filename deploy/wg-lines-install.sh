@@ -14,6 +14,14 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# 与 systemd daemon 保持同一份环境；渠道管理器会在本地 override 文件中
+# 写入 wg_total_count，config.py 据此覆盖 .env 的默认线路数。
+if [ -r "$DIR/.env" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$DIR/.env"
+    set +a
+fi
 PYBIN="${PYTHON:-/usr/bin/python3}"
 [ -x "$PYBIN" ] || { echo "✗ 解释器不存在：$PYBIN（用 PYTHON=... 指定）" >&2; exit 1; }
 
@@ -74,8 +82,7 @@ if [ -n "$ONE_LINE" ]; then
 elif [ -n "${WARP_WG_FAMILIES:-}" ]; then
     export WARP_WG_FAMILIES
     export WARP_WG_NODES="${WARP_WG_NODES:-1}"
-    PER=$(printf '%s' "$WARP_WG_FAMILIES" | tr ',' '\n' | grep -cE '^(v4|v6)$' || true)
-    COUNT=$((PER * WARP_WG_NODES))
+    COUNT="$(PYTHONPATH="$DIR" "$PYBIN" -c 'import config; print(config.CFG["warp"]["wg"]["count"])')"
     LINES="$(seq 1 "$COUNT")"
 else
     COUNT="${WARP_WG_COUNT:-0}"
@@ -101,7 +108,11 @@ APPLY_ARGS=(apply)
 if [ -n "$ONE_LINE" ]; then
     :   # 单线模式：设备已注册，只补单元
 elif [ "$(id -u)" = 0 ] && [ "$RUN_USER" != root ]; then
-    runuser -u "$RUN_USER" -- env PYTHONPATH="$DIR" "$PYBIN" "$DIR/warp_wg.py" "${APPLY_ARGS[@]}"
+    WG_ENV=("PYTHONPATH=$DIR")
+    for name in WARP_WG_FAMILIES WARP_WG_NODES WARP_WG_COUNT ASIP_WARP_BLOCKS ASIP_WARP_BLOCK_CHANNELS; do
+        if [ -n "${!name:-}" ]; then WG_ENV+=("$name=${!name}"); fi
+    done
+    runuser -u "$RUN_USER" -- env "${WG_ENV[@]}" "$PYBIN" "$DIR/warp_wg.py" "${APPLY_ARGS[@]}"
 else
     PYTHONPATH="$DIR" "$PYBIN" "$DIR/warp_wg.py" "${APPLY_ARGS[@]}"
 fi

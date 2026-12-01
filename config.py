@@ -4,6 +4,7 @@ Shared configuration for auto-switch-ip.
 daemon.py imports from this module.
 """
 
+import json
 import os
 import pwd
 import sys
@@ -333,6 +334,28 @@ CFG = {
     },
 
     "warp": {
+        # H2 Colo 再平衡：仅使用生产日志中的模型层 OK/quota 结论；CF 与 H2
+        # 分属不同统计域。执行只切每条 H2 selector，不重启 usque/sing-box。
+        # Selector candidates are preloaded across H2 Colos so future renders
+        # cannot silently shrink the prepared disk config back to local pools.
+        # This does not move traffic by itself.
+        # 新 H2 渠道自动补线审批名单。默认空：发现新 tag 只记录 pending，
+        # 不注册 CF 设备、不生成/安装 systemd unit、不并入主 sing-box 配置。
+        # 经人工审查后将精确 tag 加入此列表，才允许原自动补线链路执行。
+        "h2_auto_add_approved_channels": [],
+        "h2_colo_global_selector_pool_enabled": True,
+        # Actual production channel allocation remains disabled until the
+        # shared sing-box preload has passed controlled installation/acceptance.
+        "h2_colo_rebalance_enabled": False,
+        "h2_colo_rebalance_recent_hours": 1.0,
+        "h2_colo_rebalance_interval_sec": 300,
+        "h2_colo_rebalance_cooldown_sec": 1800,
+        "h2_colo_rebalance_min_429_rate": 0.30,
+        "h2_colo_rebalance_min_pressure_span_sec": 300,
+        "h2_colo_rebalance_request_min_rows": 100,
+        "h2_colo_rebalance_request_limit": 1000,
+        "h2_colo_rebalance_underprovisioned_factor": 0.5,
+        "h2_colo_reset_batch_size": 6,
         "selector": "opencode-out",
         "socks_host": "127.0.0.1",
         # ipv6=True → 隧道用 `usque socks -6`（MASQUE over IPv6，出口落在 SJC）；
@@ -664,7 +687,7 @@ CFG = {
         #   3. 不再裸落：`_fallback_to_proxy` 现在落池前必须
         #      `_proxy_pool_healthy()` 为 True（随机抽 3 条实探），且
         #      `_warp_exhaustion_escape` 要求连续 3 次「等不到备线」才触发。
-        "proxy_fallback_enabled": True,
+        "proxy_fallback_enabled": False,
         # 连续多少次「等不到新鲜备线」才允许落池。备线判据是「120s 内出现过
         # OK」，全池惩罚期里该条件永远无法满足（自锁）。单次无备线可能只是
         # 一条线打嗝，留观 3 次再换地址空间。
@@ -1136,6 +1159,11 @@ def _append_h2_members(cfg: dict) -> None:
                 "kind": "h2",
                 "index": int(r["index"]),
                 "colo": r["colo"],
+                "pool": list(r.get("pool") or []),
+                "base_colo": r.get("base_colo"),
+                "base_node": r.get("base_node"),
+                "base_pool": list(r.get("base_pool") or []),
+                "colo_rebalanced_at": float(r.get("colo_rebalanced_at") or 0.0),
             })
         except (KeyError, TypeError, ValueError):
             continue

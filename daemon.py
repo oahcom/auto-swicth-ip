@@ -57,6 +57,15 @@ from asip.atomic_io import write_text as _atomic_write_text
 from asip.clash_client import ClashClient
 from asip.egress import TRACE_URL, probe_egress
 from asip import ledger_policy
+from asip.h2_colo_policy import (
+    analyze_log_quality as _analyze_h2_log_quality,
+    balanced_assignment as _balanced_h2_assignment,
+    build_channel_meta as _build_h2_channel_meta,
+    parse_model_verdict_lines as _parse_h2_model_verdict_lines,
+    plan_log_rebalance as _plan_h2_log_rebalance,
+    quota_day_start as _h2_quota_day_start,
+    verified_target_nodes as _verified_h2_target_nodes,
+)
 from asip import config_projection
 from asip.redact import redact_secrets as _redact_secrets
 # 4a 告警窄接口：事件流水 + 可插拔 sink。模块自身不 import daemon/config，
@@ -1150,13 +1159,15 @@ _WARP_REFRESH_PENDING: set[str] = set()
 # （地址在某时刻不可用，随时间恢复），区别只在观测来源。两者合并留待后续 ——
 # 先解决当前重复探测。
 _WARP_PROBE_SEEN: dict[tuple[str, str], tuple[str, float]] = {}
+_PROBE_RETRY_AFTER: dict[tuple[str, str], float] = {}
 
 # 地址最近一次被 403/429 标脏的时刻。只为一件事存在：拒收「起手早于标脏」的
 # 在途探测结论（见 `_probe_cache_put`）。按 IP 不按 (tag, ip) —— 标脏是地址属性。
 _PROBE_BLOCKED_AT: dict[str, float] = {}
 
-# 只有这两个是地址自身给出的持久结论；探测侧故障不代表地址的长期状态。
+# 只有 quota / flagged 是地址自身的持久结论，参与 IP 惩罚、线回收和渠道锁。
 _WARP_PROBE_PERSISTENT = frozenset({"quota", "flagged"})
+_WARP_PROBE_CACHED = _WARP_PROBE_PERSISTENT
 
 # OK 单独一档，比瞬时档长、比持久档短。WHY 不能和 unreachable/err 一起按 2min
 # 过期：OK 说的也是地址状态（这格配额此刻能用），而它的重探间隔中位是 212s ——
@@ -1172,9 +1183,7 @@ _WARP_PROBE_ADDRESS_SCOPED = _WARP_PROBE_OK | _WARP_PROBE_PERSISTENT
 # 正在探测中的 (tag -> ip)：用来量「同一地址是否被多条线同时探」。
 _PROBING_IP: dict[str, str] = {}
 
-# 模型探测结论 → 生产侧惩罚类型。quota 是 FreeUsageLimitError（配额耗尽，24h），
-# flagged 是 abusive traffic（信誉标记，6h）—— 与 `_classify_warp_error` 归出的
-# rate429 / abuse403 完全同义，只是观测来源从生产流量换成了主动探测。
+# 模型探测结论 → 生产侧惩罚类型。quota 对应出口级 rate429，flagged 对应 abuse403。
 _MODEL_VERDICT_BLOCK_KIND = {"quota": "rate429", "flagged": "abuse403"}
 
 
@@ -1183,14 +1192,13 @@ _PROBE_STATS = {"hit": 0, "miss": 0, "cross_tag_reuse": 0, "expired": 0,
                 "inflight_dup": 0}
 
 
-def _probe_ttl(verdict: str) -> float:
+def _probe_ttl(verdict: str, retry_after: float | None = None) -> float:
+    """缓存寿命来自最近一次真实模型探测，不由历史 IP 台账决定。"""
     w = _warp()
-    if verdict in _WARP_PROBE_PERSISTENT:
-        # 兜底与 config.probe_persistent_ttl_sec 同值（600s）。旧兜底 21600
-        # 是 6h 时代留下的：配置键一旦缺失，缓存会突然把地址锁死 6h，
-        # 且 _warp_model_usable 只在 _warp_ip_is_blocked 为真时才跳过重探，
-        # 精确解禁到期后仍可能被旧结论多压几个小时。
-        return float(w.get("probe_persistent_ttl_sec", 600))
+    if verdict in _WARP_PROBE_CACHED:
+        # Retry-After 延长出口级 quota 缓存，避免反复探测同一被限流地址。
+        fallback = float(w.get("probe_persistent_ttl_sec", 21600))
+        return max(fallback, float(retry_after or 0.0)) if verdict == "quota" else fallback
     if verdict in _WARP_PROBE_OK:
         return float(w.get("probe_ok_ttl_sec", 1800))
     return float(w.get("probe_transient_ttl_sec", 120))
@@ -1208,7 +1216,7 @@ def _probe_cache_lookup(tag: str, ip: str,
         hit = _WARP_PROBE_SEEN.get((tag, ip))
         if hit is not None:
             verdict, ts = hit
-            if now - ts <= _probe_ttl(verdict):
+            if now - ts <= _probe_ttl(verdict, _PROBE_RETRY_AFTER.get((tag, ip))):
                 _PROBE_STATS["hit"] += 1
                 return verdict, ts
             del _WARP_PROBE_SEEN[(tag, ip)]
@@ -1222,7 +1230,7 @@ def _probe_cache_lookup(tag: str, ip: str,
             # 它等于拿 A 线的故障去否决 B 线的地址，白丢一次供给。
             if v2 not in _WARP_PROBE_ADDRESS_SCOPED:
                 continue
-            if now - ts2 > _probe_ttl(v2):
+            if now - ts2 > _probe_ttl(v2, _PROBE_RETRY_AFTER.get((t2, ip2))):
                 continue
             if best is None or ts2 > best[0]:
                 best = (ts2, v2)
@@ -1358,7 +1366,8 @@ def _line_ok_strike_add(ip: str, now: float) -> int:
 
 def _probe_cache_put(tag: str, ip: str, verdict: str,
                      now: float | None = None,
-                     started_at: float | None = None) -> bool:
+                     started_at: float | None = None,
+                     retry_after: float | None = None) -> bool:
     """记下一条实测结论；`started_at` 早于该地址的标脏时刻时拒收并返回 False。
 
     拒收这一支处理**在途探测**：探测 1.4~8.7s，期间该地址完全可能已被 403/429
@@ -1370,11 +1379,17 @@ def _probe_cache_put(tag: str, ip: str, verdict: str,
     with _WARP_REFRESH_LOCK:
         if started_at is not None and started_at <= _PROBE_BLOCKED_AT.get(ip, 0.0):
             return False
-        _WARP_PROBE_SEEN[(tag, ip)] = (verdict, now)
-        # 按各自 TTL 清：命中同一 key 时上面已覆盖，这里只清别的地址。
+        key = (tag, ip)
+        _WARP_PROBE_SEEN[key] = (verdict, now)
+        if verdict == "quota" and retry_after and retry_after > 0:
+            _PROBE_RETRY_AFTER[key] = float(retry_after)
+        else:
+            _PROBE_RETRY_AFTER.pop(key, None)
+        # 按各自实际证据 TTL 清理缓存与 Retry-After。
         for k, (v, ts) in list(_WARP_PROBE_SEEN.items()):
-            if now - ts > _probe_ttl(v):
+            if now - ts > _probe_ttl(v, _PROBE_RETRY_AFTER.get(k)):
                 del _WARP_PROBE_SEEN[k]
+                _PROBE_RETRY_AFTER.pop(k, None)
     return True
 
 
@@ -1401,6 +1416,7 @@ def _probe_cache_forget(ip: str | None) -> None:
         _PROBE_BLOCKED_AT[ip] = now
         for k in [k for k in _WARP_PROBE_SEEN if k[1] == ip]:
             del _WARP_PROBE_SEEN[k]
+            _PROBE_RETRY_AFTER.pop(k, None)
         # 墓碑只需覆盖「探测在途」那几秒，留最长 TTL 已远超需要；顺带定长。
         keep = now - _probe_ttl("quota")
         for k in [k for k, ts in _PROBE_BLOCKED_AT.items() if ts < keep]:
@@ -1528,6 +1544,18 @@ def _warp_ip_refresh_reason(ip: str | None, now: float,
     """低质原因的可读短语；健康地址返回空串。与 _warp_ip_needs_refresh 同源。"""
     if not ip:
         return "出口未知"
+    if not _ip_history_is_truth():
+        if _warp_ip_is_blocked(ip, now):
+            verdict = _probe_cache_verdict(tag, ip, now)
+            return f"模型层 {verdict}" if verdict in _WARP_PROBE_PERSISTENT else "惩罚期"
+        verdict = _probe_cache_verdict(tag, ip, now)
+        if verdict in _WARP_PROBE_PERSISTENT:
+            return ""  # 精确解禁后，缓存旧结论不再驱动刷新
+        if verdict == "OK" or verdict is None:
+            return ""
+        if verdict == "unreachable" and _warp_probe_blind(now):
+            return ""
+        return f"模型层 {verdict}"
     verdict = _probe_cache_verdict(tag, ip, now)
     if verdict in _WARP_PROBE_PERSISTENT and not _warp_ip_is_blocked(ip, now):
         # 精确解禁已到期：旧结论不再作为低质理由（与 needs_refresh 同源）。
@@ -3444,6 +3472,11 @@ def _h2_members_from_ledger() -> list[dict]:
                 "kind": "h2",
                 "index": int(r["index"]),
                 "colo": r.get("colo"),
+                "pool": list(r.get("pool") or []),
+                "base_colo": r.get("base_colo"),
+                "base_node": r.get("base_node"),
+                "base_pool": list(r.get("base_pool") or []),
+                "colo_rebalanced_at": float(r.get("colo_rebalanced_at") or 0.0),
             })
         except (KeyError, TypeError, ValueError):
             continue
@@ -5232,6 +5265,552 @@ def _h2_select(member: dict | None, node: str) -> str:
     return "err"
 
 
+# H2 Colo 调度使用生产日志中的「模型层: OK/quota」作为唯一质量证据。
+# 不允许用端口、DNS、usque 启动、隧道连通性或 ban_probes 推断质量。
+_H2_COLO_REBALANCE_LOCK = threading.Lock()
+_H2_COLO_REBALANCE_STATE = os.path.join(_PROJECT, ".warp", "h2", "colo-rebalance-state.json")
+_H2_COLO_REBALANCE_FILE_LOCK = os.path.join(_PROJECT, ".warp", "h2", "channels.lock")
+
+
+def _h2_policy_read_json(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _h2_policy_write_json(path: str, value) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + f".tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _h2_recent_429_pressure(limit: int = 1000) -> dict | None:
+    """最近请求环形窗口的 429 压力；必须同时报告实际覆盖秒数。"""
+    db_path = CFG.get("9router", {}).get("db_path")
+    if not db_path:
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT data, timestamp FROM requestDetails WHERE provider=? "
+                "ORDER BY timestamp DESC LIMIT ?",
+                (OPENCODE_FREE_PROVIDER, int(limit)),
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:
+        log(f"⚠ H2 colo 读取生产 429 窗口失败：{exc}")
+        return None
+    if not rows:
+        return None
+    rate429 = sum(
+        1 for row in rows
+        if _classify_egress_error(str(row["data"] or "")) == "rate429"
+    )
+    span = 0.0
+    try:
+        from datetime import datetime
+        newest = datetime.fromisoformat(str(rows[0]["timestamp"]).replace("Z", "+00:00"))
+        oldest = datetime.fromisoformat(str(rows[-1]["timestamp"]).replace("Z", "+00:00"))
+        span = max(0.0, (newest - oldest).total_seconds())
+    except Exception:
+        pass
+    return {
+        "total": len(rows), "rate429_count": rate429,
+        "rate429": rate429 / len(rows), "span_sec": span,
+        "newest": str(rows[0]["timestamp"]),
+        "oldest": str(rows[-1]["timestamp"]),
+    }
+
+
+def _h2_policy_conflicted_units(rows: list[dict], active_units: set[str]) -> set[str]:
+    """Exclude H2 rows whose device identity is also held by another active unit.
+
+    This deliberately checks the live active-unit set once, rather than trusting
+    the H2 ledger alone: a stale H2 row can point at a device currently owned by
+    an active CF service even when that H2 unit itself is stopped.
+    """
+    holders: dict[str, list[str]] = {}
+    unit_dir = "/etc/systemd/system"
+    for unit in active_units:
+        path = os.path.join(unit_dir, unit)
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if not line.startswith("WorkingDirectory="):
+                continue
+            wd = line.split("=", 1)[1].strip().rstrip("/")
+            if "/.warp/" not in wd:
+                continue
+            device = wd.rsplit("/", 1)[-1]
+            holders.setdefault(device, []).append(unit)
+            break
+
+    excluded: set[str] = set()
+    for row in rows:
+        unit = str(row.get("unit") or "")
+        device = str(row.get("device") or "")
+        if not unit or not device:
+            continue
+        owners = holders.get(device, [])
+        if any(owner != unit for owner in owners):
+            excluded.add(unit)
+    return excluded
+
+
+def _h2_policy_model_evidence(now: float, recent_hours: float) -> dict | None:
+    """Recent window from `asip 20000`; full quota day from 08:00 system journal."""
+    cli = os.path.expanduser("~/.local/bin/asip")
+    try:
+        recent = subprocess.run(
+            [cli, "20000"], capture_output=True, text=True, timeout=20,
+        )
+        if recent.returncode != 0:
+            log(f"⚠ H2 colo 读取 asip 20000 失败：{(recent.stderr or '')[-180:]}")
+            return None
+    except Exception as exc:
+        log(f"⚠ H2 colo 执行 asip 20000 失败：{exc}")
+        return None
+
+    day_start = _h2_quota_day_start(now)
+    since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(day_start))
+    until = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    service = os.environ.get("ASIP_SERVICE") or "auto-switch-ip.service"
+    try:
+        day = subprocess.run(
+            ["journalctl", "-u", service, "--since", since, "--until", until,
+             "--grep=模型层", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, timeout=45,
+        )
+        if day.returncode != 0:
+            log(f"⚠ H2 colo 读取 08:00 配额日日志失败：{(day.stderr or '')[-180:]}")
+            return None
+    except Exception as exc:
+        log(f"⚠ H2 colo 读取 08:00 配额日日志异常：{exc}")
+        return None
+
+    # Parser only accepts exact model-layer OK/quota verdicts and deduplicates
+    # overlapping ASIP-tail/journal records by channel + timestamp + verdict.
+    evidence = _parse_h2_model_verdict_lines(
+        [*recent.stdout.splitlines(), *day.stdout.splitlines()],
+        now, recent_hours=recent_hours,
+    )
+    return {
+        "evidence": evidence,
+        "day_start": day_start,
+        "recent_hours": recent_hours,
+        "recent_lines": len(recent.stdout.splitlines()),
+        "day_lines": len(day.stdout.splitlines()),
+    }
+
+
+def _h2_policy_node_map() -> tuple[dict[str, list[str]], dict[str, str]]:
+    """H2 block-map node pools, for assignment only (never for quality verdicts)."""
+    by_colo: dict[str, list[str]] = {}
+    node_colo: dict[str, str] = {}
+    for node, meta in warp_blocks.load_map().items():
+        if not isinstance(meta, dict) or meta.get("carrier") != "h2":
+            continue
+        colo = str(meta.get("colo") or "").upper()
+        if not colo:
+            continue
+        by_colo.setdefault(colo, []).append(str(node))
+        node_colo[str(node)] = colo
+    return ({colo: sorted(set(nodes)) for colo, nodes in by_colo.items()}, node_colo)
+
+
+def _h2_policy_selector_snapshot(members: list[dict]) -> dict[str, dict]:
+    """One bulk GET, rather than one network call per H2 channel."""
+    status, payload = _h2_clash().get_json("proxies", timeout=4)
+    if status != 200 or not isinstance(payload, dict):
+        raise RuntimeError(f"H2 Clash API /proxies status={status}")
+    proxies = payload.get("proxies") or {}
+    result: dict[str, dict] = {}
+    for member in members:
+        try:
+            tag = str(member["tag"])
+            index = int(member["index"])
+            item = proxies.get(f"h2-sel-{index}") or {}
+            names = item.get("all") or []
+            result[tag] = {
+                "index": index,
+                "nodes": {
+                    str(name)[3:] for name in names
+                    if isinstance(name, str) and name.startswith("h2-")
+                },
+                "selected": (
+                    str(item.get("now"))[3:]
+                    if isinstance(item.get("now"), str)
+                    and item.get("now").startswith("h2-") else None
+                ),
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+    return result
+
+
+def _h2_policy_choose_node(
+    candidates: list[str],
+    selected_counts: dict[str, int],
+) -> str | None:
+    """Choose a preloaded target-Colo node, preferring the least-used candidate."""
+    if not candidates:
+        return None
+    return min(candidates, key=lambda node: (selected_counts.get(node, 0), node))
+
+
+def _h2_policy_selected_counts(selectors: dict[str, dict]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for selector in selectors.values():
+        node = selector.get("selected")
+        if node:
+            counts[node] = counts.get(node, 0) + 1
+    return counts
+
+
+def _h2_policy_apply_move(
+    tag: str,
+    target_colo: str,
+    baseline_colo: str,
+    node: str,
+    target_pool: list[str],
+    old_node: str,
+    now: float,
+    *,
+    daily_reset: bool = False,
+) -> bool:
+    """Selector-only H2 Colo move + atomic ledger update; no tunnel/unit restart."""
+    import copy
+    path = os.path.join(_PROJECT, ".warp", "h2", "channels.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(_H2_COLO_REBALANCE_FILE_LOCK, "a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            rows = _h2_policy_read_json(path, None)
+            if not isinstance(rows, list):
+                return False
+            idx = next((i for i, row in enumerate(rows)
+                        if (row.get("member_tag") or row.get("channel")) == tag), None)
+            if idx is None:
+                return False
+            row = rows[idx]
+            current_colo = str(row.get("colo") or tag.split("-")[2]).upper()
+            target_colo = str(target_colo).upper()
+            if current_colo == target_colo or not target_pool or node not in target_pool:
+                return False
+            # Keep at least one ledger channel in every source Colo, including
+            # the 08:00 reset path and races with another writer.
+            def _ledger_colo(candidate) -> str:
+                if not isinstance(candidate, dict):
+                    return ""
+                colo = candidate.get("colo")
+                if colo:
+                    return str(colo).upper()
+                candidate_tag = str(candidate.get("member_tag") or candidate.get("channel") or "")
+                parts = candidate_tag.split("-")
+                return parts[2].upper() if len(parts) > 3 else ""
+            source_rows = sum(1 for candidate in rows if _ledger_colo(candidate) == current_colo)
+            if source_rows <= 1:
+                return False
+            old_row = copy.deepcopy(row)
+            member = _warp_member(tag)
+            if not member or member.get("kind") != "h2":
+                return False
+            live_names, live_selected = _h2_clash().selector_state(
+                f"h2-sel-{int(member['index'])}"
+            )
+            wanted_outbound = f"h2-{node}"[:120]
+            expected_current = f"h2-{old_node}"[:120]
+            if not live_names or wanted_outbound not in live_names:
+                return False
+            if live_selected != expected_current:
+                return False
+            if _h2_select(member, node) != "ok":
+                return False
+
+            if daily_reset:
+                # At the 08:00 boundary this assignment becomes the new original
+                # baseline, so clear the temporary move marker as well.
+                row["base_colo"] = target_colo
+                row["base_node"] = node
+                row["base_pool"] = list(target_pool)
+            else:
+                row["base_colo"] = row.get("base_colo") or str(baseline_colo).upper()
+                row["base_node"] = row.get("base_node") or old_node
+                row["base_pool"] = list(row.get("base_pool") or row.get("pool") or [])
+            row["colo"] = target_colo
+            row["node"] = node
+            # Ordinary node repair stays inside this pool; only this explicit
+            # policy is allowed to cross Colo boundaries.
+            row["pool"] = list(dict.fromkeys(str(n) for n in target_pool if n)) or [node]
+            row["colo_rebalanced_at"] = now
+            row["colo_rebalance_count"] = int(row.get("colo_rebalance_count") or 0) + 1
+            try:
+                _h2_policy_write_json(path, rows)
+                _refresh_h2_members()
+            except Exception:
+                _h2_select(member, old_node)
+                rows[idx] = old_row
+                _h2_policy_write_json(path, rows)
+                _refresh_h2_members()
+                raise
+            return True
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _run_h2_colo_rebalance() -> bool:
+    """Log-only quality assessment; move only when a stable target is underused."""
+    cfg = _warp()
+    if not cfg.get("h2_colo_rebalance_enabled", False):
+        return False
+    now = time.time()
+    recent_hours = float(cfg.get("h2_colo_rebalance_recent_hours", 1.0))
+    pressure = _h2_recent_429_pressure(
+        int(cfg.get("h2_colo_rebalance_request_limit", 1000))
+    )
+    request_min = int(cfg.get("h2_colo_rebalance_request_min_rows", 100))
+    pressure_min = float(cfg.get("h2_colo_rebalance_min_429_rate", 0.30))
+    pressure_min_span = float(cfg.get("h2_colo_rebalance_min_pressure_span_sec", 300))
+    pressure_ok = bool(
+        pressure and pressure["total"] >= request_min
+        and pressure["rate429"] >= pressure_min
+        and pressure["span_sec"] >= pressure_min_span
+    )
+
+    channels_path = os.path.join(_PROJECT, ".warp", "h2", "channels.json")
+    rows = _h2_policy_read_json(channels_path, None)
+    if not isinstance(rows, list) or not rows:
+        return False
+    h2_members = [m for m in _warp().get("members", []) if m.get("kind") == "h2"]
+    active_units = set()
+    try:
+        units = subprocess.run(
+            ["systemctl", "list-units", "--type=service", "--state=active",
+             "--no-legend", "--plain"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if units.returncode != 0:
+            return False
+        active_units = {line.split()[0] for line in units.stdout.splitlines() if line.split()}
+    except Exception as exc:
+        log(f"⚠ H2 colo 无法确认活跃隧道：{exc}")
+        return False
+
+    conflicted_units = _h2_policy_conflicted_units(rows, active_units)
+    now_logs = _h2_policy_model_evidence(now, recent_hours)
+    if not now_logs:
+        return False
+    target_pools, node_colo = _h2_policy_node_map()
+    try:
+        selectors = _h2_policy_selector_snapshot(h2_members)
+    except Exception as exc:
+        log(f"⚠ H2 colo 读取 selector 失败，本轮保持原配置：{exc}")
+        return False
+
+    meta = _build_h2_channel_meta(rows, [], {})
+    domains = _analyze_h2_log_quality(
+        meta, now_logs["evidence"], active_units,
+        conflicted_units=conflicted_units,
+    )
+    state = _h2_policy_read_json(_H2_COLO_REBALANCE_STATE, {})
+    if not isinstance(state, dict):
+        state = {}
+    tags = [str(row.get("member_tag") or row.get("channel") or "")
+            for row in rows if row.get("member_tag") or row.get("channel")]
+    colos = sorted(target_pools)
+    baseline = dict(state.get("baseline_assignments") or {})
+    if not baseline and tags and colos:
+        current_assignment = {
+            str(row.get("member_tag") or row.get("channel")):
+            str(row.get("colo") or str(row.get("member_tag") or row.get("channel") or "").split("-")[2]).upper()
+            for row in rows if row.get("member_tag") or row.get("channel")
+        }
+        baseline = _balanced_h2_assignment(tags, colos, current_assignment)
+        state["baseline_assignments"] = baseline
+        state["baseline_created_ts"] = now
+        state["quota_day_start_ts"] = _h2_quota_day_start(now)
+        _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
+        log(f"🧭 H2 colo 已建立 08:00 平衡基线：{len(tags)} 条渠道 / {len(colos)} 个 H2 Colo；CF 独立，不参与 H2 平均")
+        return False
+    # Include channels registered after the baseline was created, allocating
+    # each new tag to the least-populated baseline Colo deterministically.
+    counts = {colo: sum(1 for value in baseline.values() if value == colo) for colo in colos}
+    current_by_tag = {
+        str(row.get("member_tag") or row.get("channel")):
+        str(row.get("colo") or str(row.get("member_tag") or row.get("channel") or "").split("-")[2]).upper()
+        for row in rows if row.get("member_tag") or row.get("channel")
+    }
+    for tag in sorted(set(tags) - set(baseline)):
+        if not colos:
+            break
+        current = current_by_tag.get(tag)
+        # A newly-added Colo gets one anchor before additional new channels
+        # are spread over the least-populated baseline groups.
+        if current in counts and counts[current] == 0:
+            target = current
+        else:
+            target = min(colos, key=lambda colo: (counts.get(colo, 0), colo))
+        baseline[tag] = target
+        counts[target] = counts.get(target, 0) + 1
+    state["baseline_assignments"] = baseline
+
+    day_start = _h2_quota_day_start(now)
+    current_day_start = float(state.get("quota_day_start_ts") or day_start)
+    # Daily reset is independent of current 429 pressure. At 08:00 the temporary
+    # allocation returns to the stored even H2 baseline; CF channels are separate.
+    if current_day_start != day_start:
+        selected_counts = _h2_policy_selected_counts(selectors)
+        moved = 0
+        pending = []
+        for row in rows:
+            tag = str(row.get("member_tag") or row.get("channel") or "")
+            target = baseline.get(tag)
+            current = str(row.get("colo") or (tag.split("-")[2] if tag.startswith("WARP-H2-") else "")).upper()
+            if not tag or not target or current == str(target).upper():
+                continue
+            pending.append(tag)
+        max_batch = max(1, int(cfg.get("h2_colo_reset_batch_size", 6)))
+        for tag in pending:
+            if moved >= max_batch:
+                break
+            member = _warp_member(tag)
+            selector = selectors.get(tag) or {}
+            if not member or member.get("service") in conflicted_units:
+                continue
+            service_active = member.get("service") in active_units
+            if tag == active_warp_tag() or tag in _slot_peers():
+                continue
+            # A stopped H2 line has no in-flight requests and can be reset
+            # through its already-loaded shared selector without starting it.
+            if service_active and warp_line_busy(tag) is not False:
+                continue
+            old_node = selector.get("selected")
+            if not old_node:
+                continue
+            target_pool = [
+                n for n in target_pools.get(str(baseline[tag]).upper(), [])
+                if n in (selector.get("nodes") or set())
+            ]
+            node = _h2_policy_choose_node(target_pool, selected_counts)
+            if not node:
+                continue
+            row = next((r for r in rows if (r.get("member_tag") or r.get("channel")) == tag), {})
+            old_colo = str(row.get("colo") or tag.split("-")[2]).upper()
+            if _h2_policy_apply_move(
+                    tag, baseline[tag], baseline[tag], node, target_pool,
+                    old_node, now, daily_reset=True):
+                selected_counts[old_node] = max(0, selected_counts.get(old_node, 1) - 1)
+                selected_counts[node] = selected_counts.get(node, 0) + 1
+                moved += 1
+                rows = _h2_policy_read_json(channels_path, rows)
+                log(f"↻ H2 colo 08:00 回归：{tag} {old_colo}→{baseline[tag]}（selector 热切，不重启隧道）")
+        remaining = [
+            str(r.get("member_tag") or r.get("channel") or "")
+            for r in rows
+            if (r.get("member_tag") or r.get("channel"))
+            and str(r.get("colo") or "").upper() != str(baseline.get(r.get("member_tag") or r.get("channel"), "")).upper()
+        ]
+        if not remaining:
+            state["quota_day_start_ts"] = day_start
+            state["last_daily_reset_ts"] = now
+        state["daily_reset_remaining"] = remaining
+        _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
+        if remaining:
+            log(f"🕗 H2 colo 08:00 回归仍有 {len(remaining)} 条待排空/待预载渠道；下轮继续，本轮完成 {moved} 条")
+        return bool(moved)
+
+    if not pressure_ok:
+        return False
+
+    plan = _plan_h2_log_rebalance(
+        domains, now, float(state.get("last_move_ts") or 0.0),
+        cooldown_sec=int(cfg.get("h2_colo_rebalance_cooldown_sec", 1800)),
+        underprovisioned_factor=float(cfg.get("h2_colo_rebalance_underprovisioned_factor", 0.5)),
+    )
+    if not plan:
+        if now - float(state.get("last_status_log_ts") or 0.0) >= 1800:
+            summary = []
+            for key, group in sorted(domains.items()):
+                summary.append(
+                    f"{key}:活跃={group['active_tunnels']},近{recent_hours:g}h OK隧道={group['recent_ok_tunnels']},"
+                    f"稳定OK隧道={group['stable_ok_tunnels']},quota-only隧道={group['low_quality_tunnels']},"
+                    f"配置冲突排除={group['config_excluded_tunnels']}"
+                )
+            log(
+                f"🧭 H2 colo 日志策略：429={pressure['rate429']:.1%} "
+                f"(最近{pressure['total']}条请求、覆盖{pressure['span_sec']:.0f}s)；"
+                + "；".join(summary) + "；无安全迁移计划"
+            )
+            state["last_status_log_ts"] = now
+            _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
+        return False
+
+    tag = str(plan["tag"])
+    member = _warp_member(tag)
+    selector = selectors.get(tag) or {}
+    if not member or member.get("kind") != "h2" or member.get("service") not in active_units:
+        return False
+    if tag == active_warp_tag() or tag in _slot_peers():
+        return False
+    if warp_line_busy(tag) is not False:
+        return False
+    old_node = selector.get("selected")
+    if not old_node:
+        return False
+    selected_nodes = {
+        selected_tag: selected.get("selected")
+        for selected_tag, selected in selectors.items()
+    }
+    verified_nodes = set(_verified_h2_target_nodes(
+        domains, plan["to"], selected_nodes, node_colo,
+    ))
+    target_pool = [
+        n for n in target_pools.get(str(plan["to"]).upper(), [])
+        if n in verified_nodes and n in (selector.get("nodes") or set())
+    ]
+    selected_counts = _h2_policy_selected_counts(selectors)
+    node = _h2_policy_choose_node(target_pool, selected_counts)
+    if not node:
+        log(
+            f"⚠ H2 Colo 计划 {tag} {plan['from']}→{plan['to']} 未执行："
+            "目标 Colo 没有已由稳定 OK 隧道证明、且预载到该 selector 的节点；"
+            "需等待下一次受控 H2 配置安装，不能直接改 JSON 或重启生产隧道"
+        )
+        return False
+    if _h2_policy_apply_move(tag, plan["to"], baseline.get(tag, plan["from"]), node, target_pool, old_node, now):
+        state["last_move_ts"] = now
+        history = list(state.get("history") or [])
+        history.append({
+            "ts": now, "tag": tag, "from": plan["from"], "to": plan["to"],
+            "node": node, "reason": plan["reason"],
+            "source_ok_tunnels": plan["source_ok_tunnels"],
+            "source_quota_tunnels": plan["source_quota_tunnels"],
+            "target_stable_ok_tunnels": plan["target_stable_ok_tunnels"],
+        })
+        state["history"] = history[-100:]
+        state["last_status_log_ts"] = now
+        _h2_policy_write_json(_H2_COLO_REBALANCE_STATE, state)
+        log(
+            f"⇄ H2 Colo 动态迁移：{tag} {plan['from']}→{plan['to']}，"
+            f"节点={node}；源 Colo 保留至少一条，selector 热切、不重启 usque"
+        )
+        return True
+    return False
+
+
 # **每个隧道池**本轮已试过的候选节点；池内任一线拿到出口地址时清空
 # （见 `_probe_one_line`）。没有它，整池失效的线（实测 ORD 池只有 1 个、
 # SLC/LAX 池全是 bilibili）会每 60s 在死节点之间空转：PUT 本身无害，但
@@ -5298,6 +5877,9 @@ def _h2_next_node(member: dict | None) -> str | None:
         return None
     names, now_ob = _h2_clash().selector_state(f"h2-sel-{int(i)}")
     cands = [o[len("h2-"):] for o in (names or []) if o.startswith("h2-")]
+    allowed_pool = {str(node) for node in (member.get("pool") or []) if node}
+    if allowed_pool:
+        cands = [node for node in cands if node in allowed_pool]
     if not cands:
         return None
     tried = _H2_TRIED.setdefault(_h2_pool_key(member), set())
@@ -6233,7 +6815,7 @@ def _block_night_tags() -> set[str]:
     而抛出去会让重启判定直接崩掉，那等于整池不设防。
     """
     global _block_allow_cache
-    if not warp_blocks.enabled(CFG):
+    if not warp_blocks.enabled(CFG, "wg"):
         return set()
     now = time.time()
     if _block_allow_cache and now - _block_allow_cache[0] < _BLOCK_ALLOW_TTL:
@@ -7538,15 +8120,21 @@ def _cached_warp_standby(standby: list[dict], now: float,
         # 真实墙钟成立。用例用合成时钟（now=1000）时 `1000-0 < 1800` 会把从没
         # 用过的地址判成「刚用过」——`probe_ok_ttl_sec` 从 600 抬到 1800
         # （T-225）后 5 个缓存用例一起转红，就是这条隐式假设破的。
-        used_ts = _warp_ip_last_ts(ip)
-        if used_ts and now - used_ts < ok_ttl:
-            continue
-        if _ip_disqualified(ip, now, guard):
-            continue
+        if _ip_history_is_truth():
+            used_ts = _warp_ip_last_ts(ip)
+            if used_ts and now - used_ts < ok_ttl:
+                continue
+            if _ip_disqualified(ip, now, guard):
+                continue
         if not _port_open(m["port"]):
             continue
         out.append((m, ip))
-    out.sort(key=lambda p: _warp_ip_rank(p[1], now, guard))
+    if _ip_history_is_truth():
+        out.sort(key=lambda p: _warp_ip_rank(p[1], now, guard))
+    else:
+        # Model mode: among actual fresh OKs, prefer the newest probe result.
+        out.sort(key=lambda p: (_probe_cache_lookup(p[0]["tag"], p[1], now) or ("", 0.0))[1],
+                 reverse=True)
     # 同一 IP 可能被多条隧道同时持有（重连竞态），只保留最优的一条。
     # out 已按档位/休息时长排序，首条即最优。
     seen = set()
@@ -7846,7 +8434,7 @@ def _ip_history_is_truth() -> bool:
     的前提是探测器还看得见；它整批报 unreachable 时什么都不代表，拿它当真
     等于用观测者的故障去否定被观测对象。
     """
-    return not _warp().get("refresh_model_check", True) or _warp_probe_blind()
+    return (not _warp().get("refresh_model_check", True)) or _warp_probe_blind()
 
 
 # 探测通道失明的判定：一整批探测全部 `unreachable` 才算。单条 `unreachable`
@@ -7895,11 +8483,11 @@ def _ip_disqualified(ip: str | None, now: float, guard: float) -> bool:
     经常与事实不一致），不能连惩罚期一起放行。实测 7 个烧毁段里 648 个 /128
     被逐个探测、608 个（94%）判 quota，全是本该在探测前就被挡住的。
     """
-    if _warp_ip_is_blocked(ip, now):
-        return True
     if not _ip_history_is_truth():
-        return False
-    return _warp_ip_recently_used(ip, now, guard)
+        # 模型模式只旁路「复用窗口」启发式；已知仍在生效的 403/429 惩罚期
+        # 是明确事实，不能把已知 quota 地址重新放回候选。
+        return _warp_ip_is_blocked(ip, now)
+    return _warp_ip_is_blocked(ip, now) or _warp_ip_recently_used(ip, now, guard)
 
 
 def _warp_ip_needs_refresh(ip: str | None, now: float,
@@ -7914,6 +8502,19 @@ def _warp_ip_needs_refresh(ip: str | None, now: float,
     """
     if not ip:
         return True
+    if not _ip_history_is_truth():
+        if _warp_ip_is_blocked(ip, now):
+            return True
+        verdict = _probe_cache_verdict(tag, ip, now)
+        if verdict == "OK":
+            return False
+        if verdict in _WARP_PROBE_PERSISTENT:
+            # Retry-After/惩罚期已经结束时，旧 quota/flagged 不再驱动重启。
+            return _warp_ip_is_blocked(ip, now)
+        if verdict in {"err", "unreachable"}:
+            return not _warp_probe_blind(now)
+        # 模型模式仍需清理「出现过却从未成功」的旧地址；全新地址不算低质。
+        return _warp_ip_rank(ip, now, _warp()["ip_reuse_guard_sec"])[0] == 3
     # 本线实测不通过（quota/err/unreachable）就是「此刻不能服务 opencode」，
     # 与 blocked 同义：只有重启换会话才可能好转。判据复用已有结论，不额外探测。
     # 通道失明期间例外：那批 unreachable 说的是探测器自己没打通，不是地址被拒
@@ -8582,11 +9183,9 @@ def _warp_model_usable(member: dict, ip: str) -> bool:
         return True
     tag = member["tag"]
     if _warp_ip_is_blocked(ip):
-        # 台账（403/429 惩罚期）已经判这个地址脏，再探一次只是把同一个结论
-        # 再买一遍；脏 IP 不耗额度是既有事实，不是重启后的推断。
+        stamps = _warp_block_stamps(_WARP_IP_USED.get(ip) or {})
         _PROBE_LAST_VERDICT[tag] = "blocked"
-        log(f"  · {tag} 出口 {ip} 台账已判脏，跳过实测"
-            f"{_warp_refresh_count_note(tag)}")
+        log(f"  · {tag} 出口 {ip} 仍在已知惩罚期，跳过重复实测")
         return False
     hit = _probe_cache_lookup(tag, ip)
     cached = hit[0] if hit else None
@@ -8607,19 +9206,25 @@ def _warp_model_usable(member: dict, ip: str) -> bool:
     # 负结论：地址已被上游拒绝且封禁仍在生效。
     # 也要看 ban_until：上游给过 Retry-After 时，它可能比缓存 TTL 先到期；
     # 此时必须重探，否则「精确解禁」在模型模式下会被缓存多锁住最多 1.4h。
-    if cached in _WARP_PROBE_PERSISTENT and _warp_ip_is_blocked(ip):
-        # 记录本条目的结论，供 `_note_probe_batch` 判定整批失明；否则被缓存
-        # 跳过的 tag 会沿用上一次（可能是别的地址）的旧值，掩盖全批异常。
-        _PROBE_LAST_VERDICT[tag] = cached
-        log(f"  · {tag} 出口 {ip} TTL 内已探过: {cached}（跳过）"
-            f"{_warp_refresh_count_note(tag)}")
-        return False
+    if cached in _WARP_PROBE_PERSISTENT:
+        # 持久负结论只有在地址惩罚期仍有效时才能跳过探测。精确
+        # Retry-After 可能短于缓存 TTL；到期必须作废所有跨 tag 缓存并重探，
+        # 否则会把「6h 缓存」误当成「6h 封禁」，精确解禁形同虚设。
+        if _warp_ip_is_blocked(ip):
+            _PROBE_LAST_VERDICT[tag] = cached
+            log(f"  · {tag} 出口 {ip} TTL 内实际探测为 {cached}，惩罚期仍生效（跳过重探）"
+                f"{_warp_refresh_count_note(tag)}")
+            return False
+        _probe_cache_forget(ip)
+        cached = None
+        hit = None
     if _warp_probe_blind():
-        # 通道失明时不探、也不否决：探出来的只会是通道的故障，还要白烧一格配额。
-        # 此刻「能不能用」没有观测来源，退回历史判据（调用方据
-        # `_ip_history_is_truth` 走三档与复用窗口）。
-        log(f"  ⚠ {tag} 出口 {ip} 探测通道失明，跳过实测改用历史判据")
-        return True
+        # 探测器自身失明时退回历史判据；只旁路当前探测，不能把已知惩罚期放行。
+        guard = float(w.get("ip_reuse_guard_sec", 0) or 0)
+        usable = not _ip_disqualified(ip, time.time(), guard)
+        _PROBE_LAST_VERDICT[tag] = "unreachable"
+        log(f"  ⚠ {tag} 出口 {ip} 探测通道失明，退回 IP 历史判据：{'放行' if usable else '排除'}")
+        return usable
     # 探测要 1.4~8.7s，期间该地址可能已被 403/429 标脏并作废台账。带上起手
     # 时刻，让 `_probe_cache_put` 拒收这种「证据比事实旧」的结论（见其 docstring）。
     started_at = time.time()
@@ -8649,16 +9254,16 @@ def _warp_model_usable(member: dict, ip: str) -> bool:
         _PROBE_LAST_VERDICT[tag] = "unreachable"
         log(f"  ✗ {tag} 模型探测异常: {e}")
         return False
-    if not _probe_cache_put(tag, ip, verdict, started_at=started_at):
+    if not _probe_cache_put(tag, ip, verdict, started_at=started_at,
+                            retry_after=retry_after):
         # 也不记 last_ok_ts：那会把已烧地址重新认证成「刚成功过」，下一轮选线
         # 照样按次级优质把它排回候选池首位。
         log(f"  ✗ {tag} 出口 {ip} 实测 {verdict} 起手早于该地址标脏，结论作废")
         return False
     if verdict == "noprobe":
-        # 没装 bun：探测通道不存在，不是这条线不能用。当作失明处理 —— 不否决、
-        # 不写台账（写进去会把每条线都标成 unreachable，下次换线直接没候选）。
-        log(f"  ⚠ {tag} 出口 {ip} 无探测器（未装 bun），跳过实测改用历史判据")
-        return True
+        # 没有实际探测器就没有 OK 证据；禁止用历史台账 fail-open。
+        log(f"  ⚠ {tag} 出口 {ip} 无实际探测器，拒绝放行")
+        return False
     _PROBE_LAST_VERDICT[tag] = verdict
     ok = verdict == "OK"
     # 只有 quota(429) 的 Retry-After 会写进惩罚期；403 带限流头不算。
@@ -12531,7 +13136,10 @@ def _reregister_noaddr_devices() -> None:
     """
     now = time.time()
     threshold = 30 * 60  # 30 分钟
-    state_path = os.path.join(_PROJECT, ".warp_line_state.json")
+    # Honour the same path override as the state loader/saver. Hard-coding the
+    # production path bypassed test isolation and could mutate live state from
+    # refresh_subscription background work.
+    state_path = _warp_line_state_path()
     try:
         with open(state_path) as f:
             state = json.load(f)
@@ -12640,14 +13248,15 @@ def _reregister_noaddr_devices() -> None:
 
 
 def _run_h2_sync() -> None:
-    """块模型里出现新渠道（新 colo / 同 colo 多一条）就自动补线并安装。
+    """发现新 H2 渠道；仅逐条审批通过后才补线并安装。
 
-    WHY 要定时做：`_run_h2_probe` 只把实测结论并进 block-map，它不渲染、
+    未审批的新增 tag 只记录 pending，不触碰生产渠道。WHY 要定时做：
+    `_run_h2_probe` 只把实测结论并进 block-map，它不渲染、
     也不装单元。没有这一步的话，新测出的 BOM/FRA/GIG/LHR 永远停在
     「块有了、线没有」—— 2026-11-05 实测 29 条渠道只投产了 19 条。
 
-    动作顺序与手工流程一致（渲染 → 校验 → 装单元 → 重启主 sing-box），
-    只是全部自动：渲染器自己会在设备不足时调 h2-add-devices.sh 注册。
+    审批通过后的动作顺序与手工流程一致（渲染 → 校验 → 装单元 → 重启主
+    sing-box）；渲染器在设备不足时仍可能调 h2-add-devices.sh 注册。
 
     安装要写 /etc/systemd/system，所以提权。**渲染必须在提权之前、以本用户
     跑完**：以 root 跑渲染会把 `.warp/h2/*` 的属主改成 root，daemon 之后
@@ -12678,8 +13287,13 @@ def _run_h2_sync() -> None:
             f"{(gap.stderr or '').strip()[-120:]}")
         return
     added = [x for x in (gap.stdout or "").split() if x]
+    if not added:
+        log("  ⚠ H2 差集检查返回新增状态但没有渠道 tag；按 fail-closed 处理")
+        return
+    # 生产审批由 renderer 作为唯一权威入口执行：daemon、remote-deploy、
+    # h2-install 都会经过它。这样不依赖 daemon 启动时缓存的旧 CFG 审批名单。
     log(f"＋ H2 块模型新增 {len(added)} 条渠道（{', '.join(added[:6])}"
-        f"{' …' if len(added) > 6 else ''}），自动补线")
+        f"{' …' if len(added) > 6 else ''}），提交渲染器审批闸门")
     try:
         r = subprocess.run([sys.executable, render], cwd=proj,
                            capture_output=True, text=True, timeout=1800)
@@ -17752,6 +18366,7 @@ def main():
     _start_clash_snapshot_loop()
     last_watermark = -1
     next_error_eval = 0.0
+    last_h2_colo_rebalance = 0.0
     total = errors = consecutive_errors = 0
     transport_errors = 0
     reject_ratio = 0.0
@@ -17797,6 +18412,15 @@ def main():
             if observe and now - last_proxy_check > CFG["intervals"]["proxy_check_sec"]:
                 last_proxy_check = now
                 _submit_once("proxy-config", check_9router_outbound_proxy)
+
+            # ---- H2 Colo 日志驱动再平衡（每 5 分钟后台评估） ----
+            # 日常迁移要求真实 429 压力 + 模型层 OK/quota 证据；08:00 回归基线
+            # 独立于 429 压力。执行器一轮最多处理少量空闲线，不重启 H2 隧道。
+            if _warp().get("h2_colo_rebalance_enabled", False) and \
+                    now - last_h2_colo_rebalance >= float(
+                        _warp().get("h2_colo_rebalance_interval_sec", 300)):
+                last_h2_colo_rebalance = now
+                _submit_once("h2-colo-rebalance", _run_h2_colo_rebalance)
 
             # ---- 1b. 自适应策略切换（带回滞） ----
             # 纯算术，留在主线程：切模式要立刻影响下一次选节点。

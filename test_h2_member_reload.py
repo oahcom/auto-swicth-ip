@@ -36,6 +36,10 @@ def _load_daemon(monkeypatch, tmp_path, ledger_rows=None):
              for name in ("daemon", "config", "warp_blocks")}
     for name in saved:
         sys.modules.pop(name, None)
+    # pytest 的 importlib 模式下，模块级 sys.path 修改可能被隔离；
+    # 显式恢复项目根，确保 daemon 的顶层 config 导入可解析。
+    if str(PROJECT) not in sys.path:
+        sys.path.insert(0, str(PROJECT))
     spec = importlib.util.spec_from_file_location("daemon", PROJECT / "daemon.py")
     mod = importlib.util.module_from_spec(spec)
     sys.modules["daemon"] = mod

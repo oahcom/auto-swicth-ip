@@ -11,6 +11,14 @@ import subprocess
 import concurrent.futures
 import os
 import requests
+import pytest
+
+# These end-to-end cases can change selectors and exercise live tunnels.
+# Keep them out of ordinary unit runs; opt in explicitly on a disposable test stack.
+pytestmark = pytest.mark.skipif(
+    os.environ.get("ASIP_RUN_LIVE_E2E") != "1",
+    reason="live local proxy/tunnel integration; set ASIP_RUN_LIVE_E2E=1 to run",
+)
 
 # ============= 配置 =============
 CLASH_API = "http://127.0.0.1:9090"
@@ -49,6 +57,22 @@ def assert_true(name, condition, detail=""):
 
 def headers():
     return {"Authorization": f"Bearer {get_singbox_secret()}"}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_live_clash_api():
+    """These are live integration tests; skip cleanly when local sing-box is off.
+
+    Disable inherited HTTP_PROXY for the loopback health check: a local Clash
+    API request must never be sent through the user's outbound proxy.
+    """
+    session = requests.Session()
+    session.trust_env = False
+    try:
+        response = session.get(f"{CLASH_API}/version", headers=headers(), timeout=1)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        pytest.skip(f"requires running local Clash API at {CLASH_API}: {exc}")
 
 
 # ============= 测试用例 =============

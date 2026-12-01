@@ -141,7 +141,7 @@ def test_no_sample_reason_splits_by_cause(mod, tmp_path):
     state = {"WARP-WG-1": {"ban_probes": [], "last_probe_ts": now - 120,
                            "ban_noaddr_since": now - 300}}
     row = mod.summarize(state, _chans("WARP-WG-1"), {}, 6, now)[0]
-    assert "取不到地址" in mod._no_sample_reason(row)
+    assert "隧道中断" in mod._no_sample_reason(row)
 
 
 def test_line_outside_probe_list_is_labelled(mod, tmp_path):
@@ -154,8 +154,10 @@ def test_line_outside_probe_list_is_labelled(mod, tmp_path):
     now = 1_800_000_000.0
     (tmp_path / "hist.jsonl").write_text("")
     monkey = pytest.MonkeyPatch()
+    # 当前探测名单取 members 与渲染 outbound 并集；两处都排除该 tag 才是真正不在名单。
+    monkey.setattr(mod, "_singbox_outbound_tags", lambda: set())
     # 让这条线不在 members 里：`svc_of` 由 CFG 派生，这里直接改 summarize 的输入
-    state = {"WARP-WG-26": {"ban_probes": [], "last_probe_ts": now - 3600,
+    state = {"WARP-WG-26": {"ban_probes": [], "last_probe_ts": 0,
                             "last_verdict": "blocked"}}
     row = mod.summarize(state, _chans("WARP-WG-26"), {}, 6, now)[0]
     # CFG 里 WARP-WG-26 不存在（只有 22 条声明 + 补位）→ 不在名单

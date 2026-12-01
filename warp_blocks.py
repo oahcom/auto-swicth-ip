@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections import Counter
@@ -57,12 +58,63 @@ def _table(cfg: dict) -> list[dict]:
     return list(_blocks(cfg).get("table") or [])
 
 
+def channel_overrides_path() -> Path:
+    """本机渠道目标覆盖文件；支持 dry-run 临时路径，实测 block-map 不被改写。"""
+    override = os.environ.get("ASIP_CHANNEL_OVERRIDES_FILE")
+    return Path(override) if override else PROJECT / ".warp" / "channel-overrides.json"
+
+
+def load_channel_overrides() -> dict[str, dict]:
+    try:
+        data = json.loads(channel_overrides_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"渠道覆盖文件不可读或损坏: {channel_overrides_path()}: {exc}") from exc
+    colos = data.get("colos") if isinstance(data, dict) else None
+    enabled_carriers = data.get("enabled_carriers") if isinstance(data, dict) else None
+    if (not isinstance(data, dict) or data.get("version") != 1
+            or not isinstance(colos, dict)
+            or ("enabled" in data and not isinstance(data["enabled"], bool))
+            or ("enabled_carriers" in data and
+                (not isinstance(enabled_carriers, list)
+                 or any(x not in {"h2", "wg"} for x in enabled_carriers)
+                 or len(set(enabled_carriers)) != len(enabled_carriers)))):
+        raise RuntimeError(f"渠道覆盖文件结构无效: {channel_overrides_path()}")
+    for colo, override in colos.items():
+        if (not isinstance(colo, str) or not isinstance(override, dict)
+                or any(k not in {"wg_channels", "h2_channels"} for k in override)):
+            raise RuntimeError(f"渠道覆盖文件包含无效条目: {colo!r}")
+        for value in override.values():
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 512:
+                raise RuntimeError(f"渠道覆盖文件 count 无效: {colo!r}={value!r}")
+    return colos
+
+
+def channel_table(cfg: dict, nodes_map: dict | None = None) -> list[dict]:
+    """返回静态块、实测新块与本机渠道目标覆盖合并后的只读视图。"""
+    nodes_map = load_map() if nodes_map is None else nodes_map
+    rows = _table(cfg) + discovered_blocks(cfg, nodes_map)
+    by_colo = {str(row.get("colo", "")).upper(): dict(row) for row in rows
+               if isinstance(row, dict) and row.get("colo")}
+    for colo, override in load_channel_overrides().items():
+        key = str(colo).upper()
+        if not key or not isinstance(override, dict):
+            continue
+        row = by_colo.setdefault(key, {"colo": key, "loc": key,
+                                        "carrier": "both", "auto": True})
+        for field in ("wg_channels", "h2_channels"):
+            if field in override:
+                row[field] = override[field]
+    return list(by_colo.values())
+
+
 def channels_per_block(cfg: dict) -> int:
     return max(1, int(_blocks(cfg).get("channels_per_block") or 2))
 
 
-def block_channels(blk: dict, default: int) -> int:
-    """该块要几条渠道。块表写了 `channels` 就用它，否则回落到全局值。
+def block_channels(blk: dict, default: int, carrier: str | None = None) -> int:
+    """该块、该承载要几条渠道；未单独设置时兼容旧 `channels` 字段。
 
     全局 `channels_per_block` 是**一刀切**的：HKG 池深 24、ORD 池深 1，
     同一个数字管不了两块。实测 2026-11-08 的 /48 重叠：NRT 4 条线共用同一批
@@ -70,16 +122,40 @@ def block_channels(blk: dict, default: int) -> int:
     唯一 IP 576/天 —— 池子质量差 10 倍，条数不该相同。
     """
     try:
-        n = blk.get("channels")
+        field = "h2_channels" if carrier == "h2" else "wg_channels"
+        n = blk.get(field)
+        if n is None:
+            n = blk.get("channels")
     except AttributeError:
         n = None
     if n is None:
         return default
-    return max(0, min(int(n), default * 8))   # 上限护栏：块表抄错别把设备烧光
+    return max(0, min(int(n), 512))          # 硬上限：防止错误配置无限扩张设备
 
 
-def enabled(cfg: dict) -> bool:
-    return bool(_blocks(cfg).get("enabled"))
+def enabled(cfg: dict, carrier: str | None = None) -> bool:
+    """按承载读取分配器开关；旧版全局开关仍向后兼容。"""
+    if bool(_blocks(cfg).get("enabled")):
+        return True
+    try:
+        data = json.loads(channel_overrides_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"渠道覆盖文件不可读或损坏: {channel_overrides_path()}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise RuntimeError(f"渠道覆盖文件结构无效: {channel_overrides_path()}")
+    if "enabled_carriers" in data:
+        carriers = data.get("enabled_carriers")
+        if (not isinstance(carriers, list)
+                or any(x not in {"h2", "wg"} for x in carriers)
+                or len(set(carriers)) != len(carriers)):
+            raise RuntimeError(f"渠道覆盖文件 enabled_carriers 无效: {carriers!r}")
+        if carrier is None:
+            return bool(carriers)
+        key = "h2" if str(carrier).lower() in {"cf", "h2"} else str(carrier).lower()
+        return key in carriers
+    return data.get("enabled") is True
 
 
 def tier_spec() -> tuple[str | None, str | None]:
@@ -248,7 +324,7 @@ def excluded_colos(cfg: dict) -> set[str]:
 
 
 def channels(cfg: dict, nodes_map: dict | None = None,
-             delays: dict | None = None) -> list[dict]:
+             delays: dict | None = None, *, force: bool = False) -> list[dict]:
     """展开成渠道清单；未启用返回空列表（默认关闭，不改变现网拓扑）。
 
     每块每类最多 `channels_per_block` 条。池子不够就少给，不拿同一个节点凑
@@ -257,7 +333,7 @@ def channels(cfg: dict, nodes_map: dict | None = None,
     `exclude_colos` 里的块整块跳过：封禁率 100% 的 colo 每条 /128 都在限额里，
     占一条设备就是占着不用（第一阶段的目的是测**还有余量**的块）。
     """
-    if not enabled(cfg):
+    if not force and not enabled(cfg):
         return []
     # **不做 UDP 能力过滤**。`probe_node_udp` 用 STUN(3478) 判定，而 WARP 走的
     # 是 2408 —— 节点完全可以只放行 2408。实测 `pq.aws48` STUN=False，但它
@@ -270,42 +346,51 @@ def channels(cfg: dict, nodes_map: dict | None = None,
     nodes_map = load_map() if nodes_map is None else nodes_map
     # 实测出来的新落点自动成块（用户规则：测出新 colo 就新加块）。补在
     # **后面**，静态块表的顺序/优先级不变 —— 新块不能把已验证的块挤下去。
-    table = _table(cfg) + discovered_blocks(cfg, nodes_map)
+    table = channel_table(cfg, nodes_map)
     out: list[dict] = []
     for blk in table:
         colo = blk.get("colo")
         if colo in skip:
             continue
-        # `pin`：块里没有「众数是这个 colo」的节点时，显式指定用哪几个节点来
-        # 采样（当前只有 PIT 这么干）。它不改变节点的归属，只是允许同一台节点
-        # 在另一个块里再挂一台设备 —— 所以这类块的块名是「预期落点」，实测
-        # 落点以 trace 为准，`build_map` 会把漂移记进 `drift`。
+        # carrier 描述代理节点的承载类型，不是 WARP 外层隧道类型。
+        # 现网 22 条 native WG 线路均通过 carrier=h2 的代理节点 detour；
+        # 同一代理节点可以同时承载 CF/H2 与 native WG 两类隧道。
         pin = [t for t in (blk.get("pin") or []) if t in nodes_map]
-        per_blk = block_channels(blk, per)
+        field = "wg_channels"
+        pools: dict[str, list[str]] = {}
         for cat in CATEGORIES:
             pool = ([t for t in pin
                      if (nodes_map.get(t) or {}).get("category") == cat]
                     if pin else _pool(nodes_map, colo, cat))
-            # H2 承载的节点走的是 TCP/HTTP2 隧道（见 deploy/render_h2_lines.py），
-            # 不占 WG 线位。必须在**排序之前**剔掉：`apply()` 事后还会按
-            # `carrier != 'h2'` 过滤一遍，若这里先把 h2 节点排进前 `per` 名，
-            # 过滤后就只剩更少的渠道 —— 实测 2026-11-02 NRT 块的前三名全是
-            # `bilibili-50037/50041`（carrier=h2），过滤后 REG 渠道整个消失。
-            pool = [t for t in pool
-                    if (nodes_map.get(t) or {}).get("carrier") != "h2"]
-            # 排序先按**实测握手**分层，再按延迟：实测 2026-11-02
-            # `us.bing.com:443~5-any` 和 `~7-any` 两轮 v6 全 handshake 失败，
-            # 而它们的延迟很靠前 —— 按延迟排会把两条死线放进前几名。
-            # 同层内保持延迟序（sorted 稳定）。
-            ordered = sorted(order_nodes(pool, delays),
-                             key=lambda t: _alive_rank(t, nodes_map, "v6"))
-            for i in range(min(per_blk, len(ordered))):
+            pools[cat] = sorted(order_nodes(pool, delays),
+                                key=lambda t: _alive_rank(t, nodes_map, "v6"))
+        if field in blk:
+            # 显式 override 是该 colo 的总渠道数（不是每个 category 各 N 条）。
+            target = block_channels(blk, per, carrier="wg")
+            positions = {cat: 0 for cat in CATEGORIES}
+            selected: list[tuple[str, str]] = []
+            while len(selected) < target:
+                progressed = False
+                for cat in CATEGORIES:
+                    i = positions[cat]
+                    if i < len(pools[cat]) and len(selected) < target:
+                        selected.append((cat, pools[cat][i]))
+                        positions[cat] += 1
+                        progressed = True
+                if not progressed:
+                    break
+            for index, (cat, node) in enumerate(selected):
                 out.append({"type": "v6", "colo": colo, "category": cat,
-                            "index": i, "family": "v6", "node": ordered[i],
-                            # `nodes` 是**整块的全部适配节点**（`_pool` 不截断），
-                            # `per` 只决定生成几条**渠道**（线位），不削减池子。
-                            # 块的定义就是「这个 colo 下所有能承载的节点」。
-                            "nodes": ordered, "pinned": bool(pin)})
+                            "index": index, "family": "v6", "node": node,
+                            "nodes": pools[cat], "pinned": bool(pin)})
+        else:
+            # 兼容旧配置：channels_per_block 仍表示每个类别各 N 条。
+            per_blk = block_channels(blk, per, carrier="wg")
+            for cat in CATEGORIES:
+                for i in range(min(per_blk, len(pools[cat]))):
+                    out.append({"type": "v6", "colo": colo, "category": cat,
+                                "index": i, "family": "v6", "node": pools[cat][i],
+                                "nodes": pools[cat], "pinned": bool(pin)})
     # **H2 渠道单独展开一份**（carrier == h2）。上面 v6 池把它们剔掉了 ——
     # 那是给 WG 线位用的清单，H2 不占 WG 线位。但 render_h2_lines 要的是
     # 「哪些 h2 节点、落在哪个块、第几条」，只能从这里拿；不给就会永远走
@@ -316,34 +401,59 @@ def channels(cfg: dict, nodes_map: dict | None = None,
         if colo in skip:
             continue
         pin = [t for t in (blk.get("pin") or []) if t in nodes_map]
-        per_blk = block_channels(blk, per)
+        pools: dict[str, list[str]] = {}
         for cat in CATEGORIES:
             pool = ([t for t in pin
                      if (nodes_map.get(t) or {}).get("category") == cat]
                     if pin else _pool(nodes_map, colo, cat))
             pool = [t for t in pool
                     if (nodes_map.get(t) or {}).get("carrier") == "h2"]
-            ordered = sorted(order_nodes(pool, delays),
-                             key=lambda t: _alive_rank(t, nodes_map, "v6"))
-            for i in range(min(per_blk, len(ordered))):
+            pools[cat] = sorted(order_nodes(pool, delays),
+                                key=lambda t: _alive_rank(t, nodes_map, "v6"))
+        if "h2_channels" in blk:
+            # 显式 override 是该 colo 的 H2 总渠道数，regular/irregular 轮转取样。
+            target = block_channels(blk, per, carrier="h2")
+            positions = {cat: 0 for cat in CATEGORIES}
+            selected: list[tuple[str, str]] = []
+            while len(selected) < target:
+                progressed = False
+                for cat in CATEGORIES:
+                    pool = pools[cat]
+                    if pool and len(selected) < target:
+                        i = positions[cat]
+                        # H2 channels are separate CF device sessions: several
+                        # channels may legitimately share one proxy node. Keep
+                        # the requested count even when a Colo's node pool is small.
+                        selected.append((cat, pool[i % len(pool)]))
+                        positions[cat] += 1
+                        progressed = True
+                if not progressed:
+                    break
+            for index, (cat, node) in enumerate(selected):
                 out.append({"type": "h2", "colo": colo, "category": cat,
-                            "index": i, "family": "v4", "node": ordered[i],
-                            "nodes": ordered, "pinned": bool(pin),
+                            "index": index, "family": "v4", "node": node,
+                            "nodes": pools[cat], "pinned": bool(pin),
                             "carrier": "h2"})
+        else:
+            per_blk = block_channels(blk, per, carrier="h2")
+            for cat in CATEGORIES:
+                for i in range(min(per_blk, len(pools[cat]))):
+                    out.append({"type": "h2", "colo": colo, "category": cat,
+                                "index": i, "family": "v4", "node": pools[cat][i],
+                                "nodes": pools[cat], "pinned": bool(pin),
+                                "carrier": "h2"})
     # v4 单个合并块，且**排在清单最前面**。
     # WHY 排最前：它原先排在末尾，线路数不足时整块被截断 —— 实测 29 条线时
     # v4 渠道一条都分不到，v4 承载等于死代码。排在前面才能保证只要有 v4 渠道
     # 就一定先被分到线。v6 渠道数量远多于线路数，少几条不影响块覆盖。
     #
-    # 候选池 = 走**机场代理**的节点（carrier != h2），不含直连 WARP 的那些：
-    # 直连 WARP（usque 隧道）不经过机场，它的 v4 出口是本机 MASQUE 会话直接
-    # 拿到的，与「代理承载」是两条完全不同的链路，混进来会让 v4 块里一半的
-    # 渠道根本不该由 WG 线承担。
+    # 候选池 = 实测代理节点。carrier=h2 仍是机场代理，只表示它还被 H2
+    # 隧道复用；它同样可以作为 native WG endpoint 的 detour。block-map 本身
+    # 不收录本机直连 WARP/usque 节点，因此这里无需按 carrier 排除 h2。
     # 排序先看 **v4 实测**，再看延迟：v6 稳定不等于能跑 v4 —— 实测
     # `cn.bing.com:443`（v6 regular）两轮 v4 全 handshake 失败，而 `pq.us02`
     # 两轮都拿到 warp=on。按延迟排会把前三名全给跑不了 v4 的节点。
-    cand = [t for t in _pool(nodes_map, None, None)
-            if (nodes_map.get(t) or {}).get("carrier") != "h2"]
+    cand = _pool(nodes_map, None, None)
     merged = sorted(order_nodes(cand, delays),
                     key=lambda t: _alive_rank(t, nodes_map, "v4"))
     for i in range(min(per, len(merged))):
@@ -388,7 +498,9 @@ def plan_lines(chs: list[dict], total: int, base: int = 1,
     # 真正要挡的是同一块里两条**同族**线绑同一节点：那才是同一个地址池，
     # 挂两根设备只是多一个地址，没有任何多样性。
     used: set[tuple[str, str, str]] = set()
-    for i, ch in enumerate(chs[:total]):
+    for ch in chs:
+        if len(out) >= total:
+            break
         key = (ch["colo"], ch["family"], ch["node"])
         if key in used:
             continue
@@ -413,7 +525,7 @@ def plan_lines(chs: list[dict], total: int, base: int = 1,
             head, tail = rotation[0], rotation[1:]
             off = k % len(tail)
             rotation = [head] + tail[off:] + tail[:off]
-        out.append({"line": base + i, "tag": ch["tag"], "node": ch["node"],
+        out.append({"line": base + len(out), "tag": ch["tag"], "node": ch["node"],
                     "family": ch["family"], "colo": ch["colo"],
                     "category": ch["category"], "rotation": rotation})
     return out

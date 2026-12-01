@@ -5406,3 +5406,17 @@ def test_pool_node_dead_uses_fresh_failed_sample(monkeypatch):
     assert not daemon._pool_node_dead("never"), "从没测过不算死"
     monkeypatch.setattr(daemon, "_NODE_DELAY_TS", {"bad": 0})
     assert not daemon._pool_node_dead("bad"), "过期样本不算死"
+
+
+def test_pool_node_dead_uses_fresh_failed_sample(monkeypatch):
+    """当前池节点只靠 _DEAD_NODES 判不出死；有新鲜但无延迟的样本要判死。"""
+    now = time.time()
+    monkeypatch.setattr(daemon, "_DEAD_NODES", set())
+    monkeypatch.setattr(daemon, "_NODE_DELAYS", {"ok": 120})
+    monkeypatch.setattr(daemon, "_NODE_DELAY_TS", {"ok": now, "bad": now})
+    assert not daemon._pool_node_dead(None)
+    assert not daemon._pool_node_dead("ok")
+    assert daemon._pool_node_dead("bad"), "新鲜但无延迟样本 = 刚测失败，应判死"
+    assert not daemon._pool_node_dead("never"), "从没测过不算死"
+    monkeypatch.setattr(daemon, "_NODE_DELAY_TS", {"bad": 0})
+    assert not daemon._pool_node_dead("bad"), "过期样本不算死"

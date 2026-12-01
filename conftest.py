@@ -209,6 +209,16 @@ else:
 
 
 @pytest.fixture(autouse=True)
+def _bypass_outbound_proxy_for_loopback(monkeypatch):
+    """Local HTTP test servers (Clash/API fixtures) must never traverse HTTP_PROXY."""
+    for key in ("NO_PROXY", "no_proxy"):
+        current = os.environ.get(key, "")
+        values = [x for x in current.split(",") if x]
+        values.extend(x for x in ("127.0.0.1", "localhost", "::1") if x not in values)
+        monkeypatch.setenv(key, ",".join(values))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_live_state_files(tmp_path, monkeypatch):
     monkeypatch.setenv("WARP_LINE_STATE_FILE_PATH",
                        str(tmp_path / "line_state.json"))
