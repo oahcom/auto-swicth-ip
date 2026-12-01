@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """故障域分类（P0 安全修复）。
 
-请求级 429 / 模型配额 / 请求上下文错误 **不是** 出口 IP 故障。
-FreeUsageLimitError 在本系统按出口 IP 限流处理。
+模型配额 / 请求上下文错误 **不是** 出口 IP 故障。
+观测到的 OpenCode FreeUsageLimitError / rate429 按出口 IP 限流处理；
+abusive traffic 是独立信誉封锁信号。
 本模块只做分类，不执行任何路由动作；策略层决定是否退役出口。
 """
 from __future__ import annotations
