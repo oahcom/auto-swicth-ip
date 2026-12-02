@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 刷新 CF 订阅并重建 sing-box 配置（订阅里的 uuid/域名会轮换，节点失效时跑这个）
-# 用法: bash ~/sing-box/refresh.sh
+# 用法: bash /opt/sing-box/refresh.sh
 set -euo pipefail
-D=/home/ubuntu/sing-box
+D=/opt/sing-box
 SUB_RAW=/tmp/asip_sub.raw
 NEW_CFG=/tmp/asip_new.json
 
@@ -26,7 +26,7 @@ python3 - <<'PY'
 import json
 p = "/tmp/asip_new.json"
 c = json.load(open(p))
-c["experimental"]["clash_api"]["secret"] = open("/home/ubuntu/sing-box/clash.secret").read().strip()
+c["experimental"]["clash_api"]["secret"] = open("/opt/sing-box/clash.secret").read().strip()
 json.dump(c, open(p, "w"), ensure_ascii=False, indent=1)
 PY
 
