@@ -1,0 +1,19 @@
+[Unit]
+Description=sing-box proxy (CF nodes) for GitHub Actions runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+ExecStart=/home/ubuntu/sing-box/sing-box run -c /home/ubuntu/sing-box/config.json
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

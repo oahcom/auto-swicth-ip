@@ -1,0 +1,15 @@
+[Unit]
+Description=Standalone WARP node (independent of asip)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/warp-node
+ExecStart=/home/ubuntu/warp-node/usque -c config.json socks --always-reconnect -S -b 127.0.0.1 -p 2086
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

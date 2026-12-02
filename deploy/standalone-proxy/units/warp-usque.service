@@ -1,0 +1,19 @@
+[Unit]
+Description=Cloudflare WARP tunnel (usque MASQUE/QUIC) for GitHub Actions runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/warp
+# -S 关闭隧道内 IPv6：实测出口走 v6 时 github.com TTFB 高达 15-24s，关闭后 4s
+# 默认 QUIC(UDP 443)：该机 TCP 443 的 HTTP/2 MASQUE 会被 RST，UDP 443 正常
+ExecStart=/home/ubuntu/warp/usque -c config.json socks --always-reconnect -S -b 127.0.0.1 -p 2085
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
