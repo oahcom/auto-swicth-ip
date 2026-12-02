@@ -137,8 +137,8 @@ def verify_egress():
             response.read()
     except urllib.error.HTTPError as exc:
         status = exc.code
-        if status == 403:
-            return False, loc, colo, status, "chat-requirements HTTP 403"
+        if status in (403, 429):
+            return False, loc, colo, status, f"chat-requirements HTTP {status}"
     except Exception as exc:
         return False, loc, colo, status, f"requirements failure: {exc}"
 
