@@ -584,12 +584,10 @@ def test_restart_singbox_increments_count_on_failure():
     daemon._RESTART_COUNT = 0
     orig_sub = daemon.subprocess.run
     orig_popen = daemon.subprocess.Popen
-    orig_set = daemon._set_outbound_proxy
     orig_alive = daemon.is_singbox_alive
     orig_sleep = daemon.time.sleep
     daemon.subprocess.run = lambda *a, **k: None
     daemon.subprocess.Popen = lambda *a, **k: None
-    daemon._set_outbound_proxy = lambda *a, **k: None
     daemon.is_singbox_alive = lambda: False  # 重启后探测失败
     daemon.time.sleep = lambda *a, **k: None
     try:
@@ -599,7 +597,6 @@ def test_restart_singbox_increments_count_on_failure():
     finally:
         daemon.subprocess.run = orig_sub
         daemon.subprocess.Popen = orig_popen
-        daemon._set_outbound_proxy = orig_set
         daemon.is_singbox_alive = orig_alive
         daemon.time.sleep = orig_sleep
 
@@ -609,14 +606,12 @@ def test_restart_singbox_resets_count_on_success():
     daemon._RESTART_COUNT = 2
     orig_sub = daemon.subprocess.run
     orig_popen = daemon.subprocess.Popen
-    orig_set = daemon._set_outbound_proxy
     orig_alive = daemon.is_singbox_alive
     orig_sleep = daemon.time.sleep
     orig_switch = daemon._switch_warp
     orig_mode = daemon._current_mode
     daemon.subprocess.run = lambda *a, **k: None
     daemon.subprocess.Popen = lambda *a, **k: None
-    daemon._set_outbound_proxy = lambda *a, **k: None
     daemon.is_singbox_alive = lambda: True  # 重启后探测成功
     daemon.time.sleep = lambda *a, **k: None
     # 重启成功后 daemon 会恢复重启前的出口（_switch_warp → PUT selector）。
@@ -637,7 +632,6 @@ def test_restart_singbox_resets_count_on_success():
         daemon.CFG["warp"]["proxy_fallback_enabled"] = orig_fallback_enabled
         daemon.subprocess.run = orig_sub
         daemon.subprocess.Popen = orig_popen
-        daemon._set_outbound_proxy = orig_set
         daemon.is_singbox_alive = orig_alive
         daemon.time.sleep = orig_sleep
         daemon._switch_warp = orig_switch
@@ -664,12 +658,11 @@ def test_probe_active_ip_discards_ip_when_selector_moved_during_probe():
 def test_restart_singbox_keeps_mode_when_previous_unknown():
     """查不到重启前模式时不得擅自动 selector —— 看门狗重启前的 sing-box 本来就是死的。"""
     daemon._restart_lock = threading.Lock()
-    orig = (daemon.subprocess.run, daemon.subprocess.Popen, daemon._set_outbound_proxy,
+    orig = (daemon.subprocess.run, daemon.subprocess.Popen,
             daemon.is_singbox_alive, daemon.time.sleep, daemon._switch_warp, daemon._current_mode)
     calls = []
     daemon.subprocess.run = lambda *a, **k: None
     daemon.subprocess.Popen = lambda *a, **k: None
-    daemon._set_outbound_proxy = lambda *a, **k: None
     daemon.is_singbox_alive = lambda: True
     daemon.time.sleep = lambda *a, **k: None
     daemon._switch_warp = lambda tag, **kw: calls.append(tag) or True
@@ -678,7 +671,7 @@ def test_restart_singbox_keeps_mode_when_previous_unknown():
         assert daemon.restart_singbox() is True, "重启后探测成功应返回 True"
         assert calls == [], f"模式未知时不应切 selector，实际切到 {calls}"
     finally:
-        (daemon.subprocess.run, daemon.subprocess.Popen, daemon._set_outbound_proxy,
+        (daemon.subprocess.run, daemon.subprocess.Popen,
          daemon.is_singbox_alive, daemon.time.sleep, daemon._switch_warp,
          daemon._current_mode) = orig
 
