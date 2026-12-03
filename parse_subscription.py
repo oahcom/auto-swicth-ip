@@ -33,6 +33,13 @@ AIRPORT_DNS_SUFFIXES = config.AIRPORT_DNS_SUFFIXES
 AIRPORT_DNS_URL = config.AIRPORT_DNS_URL
 AIRPORT_DNS_TAG = config.AIRPORT_DNS_TAG
 
+def _account_ports_from_env() -> int:
+    try:
+        value = int(os.environ.get("SLOT7_ACCT_PORTS", "16"))
+    except (TypeError, ValueError):
+        return 16
+    return value if value >= 0 else 16
+
 
 # ============= 解析订阅 =============
 def source_label(url: str) -> str:
@@ -1345,7 +1352,8 @@ if __name__ == "__main__":
                               default_to_pool=bool(slot.get("kind")
                                                    in ("proxy", "opencode")),
                               log_output=slot.get("log_output"),
-                              acct_ports=(10 if slot.get("kind") == "proxy"
+                              acct_ports=(_account_ports_from_env()
+                                          if slot.get("kind") == "proxy"
                                           else 0))
             write_json(out_path, cfg, mode=0o600, indent=2)
     else:

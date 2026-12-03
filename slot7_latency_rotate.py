@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -16,7 +17,6 @@ _CLASH_SECRET = None
 TEST_URL = "https://chatgpt.com/cdn-cgi/trace"
 REQUIREMENTS_URL = "https://chatgpt.com/backend-api/sentinel/chat-requirements"
 SLOT7_PROXY = "http://127.0.0.1:7897"
-ACCT_COUNT = 10
 ACCT_PORT_BASE = 7901
 
 MAX_ACCEPTABLE_MS = 1800
@@ -198,17 +198,25 @@ def _proxy_url(index):
 
 def _check_account_slots(state):
     slots = {}
-    for index in range(1, ACCT_COUNT + 1):
-        tag = f"proxy-acct{index}"
-        try:
-            info = req(f"/proxies/{tag}")
-            slots[tag] = {
-                "index": index,
-                "info": info,
-                "current": info.get("now", "") or "",
-            }
-        except Exception as exc:
-            log(f"{tag}: selector read failed: {exc}")
+    try:
+        proxies = req("/proxies").get("proxies", {})
+    except Exception as exc:
+        log(f"account selector discovery failed: {exc}")
+        return
+    if not isinstance(proxies, dict):
+        return
+    found = []
+    for tag, info in proxies.items():
+        match = re.fullmatch(r"proxy-acct([1-9][0-9]*)", tag)
+        if match and isinstance(info, dict):
+            found.append((int(match.group(1)), tag, info))
+    for index, tag, info in sorted(found):
+        slots[tag] = {
+            "index": index, "info": info,
+            "current": info.get("now", "") or "",
+        }
+    if not slots:
+        return
 
     assigned = {
         tag: item["current"]
@@ -234,13 +242,11 @@ def _check_account_slots(state):
         is_bad_name = _bad_name(current)
         delay = measure(current) if current else None
         ok, loc, colo, status, reason = verify_egress(_proxy_url(index))
-        bad = (
-            duplicate
-            or not current
-            or is_bad_name
-            or not ok
+        unhealthy = (
+            not current or is_bad_name or not ok
             or quarantined(state, current)
         )
+        bad = unhealthy or duplicate
         log(
             f"{tag}: current={current} delay={delay}ms loc={loc or 'unknown'} "
             f"colo={colo or 'unknown'} status={status} egress_ok={ok} "
@@ -254,7 +260,7 @@ def _check_account_slots(state):
                 reason if not ok else
                 "quarantined" if current else "missing current node"
             )
-            if not duplicate and current:
+            if unhealthy and current:
                 quarantine(state, current, why, loc, colo, status)
             slot_state["high_delay_streak"] = 0
         elif delay is not None and delay <= MAX_ACCEPTABLE_MS:
@@ -279,7 +285,7 @@ def _check_account_slots(state):
                 seen.add(current)
             continue
 
-        candidates = [
+        unique = [
             name for name in info.get("all", [])
             if isinstance(name, str) and name and name != current
             and name not in other_occupied
@@ -288,66 +294,82 @@ def _check_account_slots(state):
             and name.lower() not in ("direct", "block", "dns-out")
             and not quarantined(state, name)
         ]
-        probed = []
-        for name in candidates[:MAX_CANDIDATES]:
-            candidate_delay = measure(name)
-            if candidate_delay is None:
-                continue
-            if not bad and delay is not None and (
-                candidate_delay > MAX_ACCEPTABLE_MS
-                or candidate_delay >= delay
-            ):
-                continue
-            probed.append((candidate_delay, name))
-        probed.sort()
-
+        shared = [
+            n for n in info.get("all", [])
+            if isinstance(n, str) and n and n != current
+            and (n in other_occupied or n in seen)
+            and not _bad_name(n)
+            and n.lower() not in ("direct", "block", "dns-out")
+            and not quarantined(state, n)
+        ]
+        groups = [(unique[:MAX_CANDIDATES], False)]
+        if unhealthy:
+            groups.append((shared[:MAX_CANDIDATES], True))
         switched = False
-        for candidate_delay, name in probed:
-            if name in other_occupied or name in seen or quarantined(state, name):
-                continue
-            confirm = measure(name)
-            if confirm is None or confirm > MAX_ACCEPTABLE_MS:
-                continue
-            if not bad and delay is not None and confirm >= delay:
-                continue
-            try:
-                req(f"/proxies/{tag}", method="PUT", data={"name": name})
-            except Exception as exc:
-                log(f"{tag}: switch failed {current} -> {name}: {exc}")
-                continue
+        for candidates, is_shared in groups:
+            probed = []
+            for name in candidates:
+                candidate_delay = measure(name)
+                if candidate_delay is None:
+                    continue
+                if not bad and delay is not None and (
+                    candidate_delay > MAX_ACCEPTABLE_MS
+                    or candidate_delay >= delay
+                ):
+                    continue
+                probed.append((candidate_delay, name))
+            for candidate_delay, name in sorted(probed):
+                if not is_shared and (
+                    name in other_occupied or name in seen
+                ):
+                    continue
+                if quarantined(state, name):
+                    continue
+                confirm = measure(name)
+                if confirm is None or confirm > MAX_ACCEPTABLE_MS:
+                    continue
+                if not bad and delay is not None and confirm >= delay:
+                    continue
+                try:
+                    req(f"/proxies/{tag}", method="PUT", data={"name": name})
+                except Exception as exc:
+                    log(f"{tag}: switch failed {current} -> {name}: {exc}")
+                    continue
 
-            new_ok, new_loc, new_colo, new_status, new_reason = (
-                verify_egress(_proxy_url(index))
-            )
-            if not new_ok:
-                quarantine(
-                    state, name, new_reason, new_loc, new_colo, new_status
+                new_ok, new_loc, new_colo, new_status, new_reason = (
+                    verify_egress(_proxy_url(index))
                 )
+                if not new_ok:
+                    quarantine(
+                        state, name, new_reason, new_loc, new_colo, new_status
+                    )
+                    log(
+                        f"{tag}: verification failed for {name}; "
+                        f"restoring {current or 'none'}"
+                    )
+                    if current and not quarantined(state, current):
+                        try:
+                            req(
+                                f"/proxies/{tag}", method="PUT",
+                                data={"name": current}
+                            )
+                        except Exception as exc:
+                            log(f"{tag}: restore failed: {exc}")
+                    continue
+
+                slot_state["node"] = name
+                slot_state["high_delay_streak"] = 0
+                assigned[tag] = name
+                seen.add(name)
+                switched = True
                 log(
-                    f"{tag}: verification failed for {name}; "
-                    f"restoring {current or 'none'}"
+                    f"{tag}: rotated {current} ({delay}ms) -> {name} "
+                    f"({candidate_delay}ms confirm={confirm}ms; "
+                    f"loc={new_loc} colo={new_colo} status={new_status})"
                 )
-                if current and not quarantined(state, current):
-                    try:
-                        req(
-                            f"/proxies/{tag}", method="PUT",
-                            data={"name": current}
-                        )
-                    except Exception as exc:
-                        log(f"{tag}: restore failed: {exc}")
-                continue
-
-            slot_state["node"] = name
-            slot_state["high_delay_streak"] = 0
-            assigned[tag] = name
-            seen.add(name)
-            switched = True
-            log(
-                f"{tag}: rotated {current} ({delay}ms) -> {name} "
-                f"({candidate_delay}ms confirm={confirm}ms; "
-                f"loc={new_loc} colo={new_colo} status={new_status})"
-            )
-            break
+                break
+            if switched:
+                break
 
         if not switched:
             if current:

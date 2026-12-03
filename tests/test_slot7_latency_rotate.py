@@ -76,6 +76,41 @@ def test_make_config_account_ports(monkeypatch):
         for item in cfg["outbounds"]
     )
 
+def test_account_ports_env(monkeypatch):
+    monkeypatch.delenv("SLOT7_ACCT_PORTS", raising=False)
+    assert parse_subscription._account_ports_from_env() == 16
+    for value, expected in (("0", 0), ("7", 7), ("bad", 16), ("-1", 16)):
+        monkeypatch.setenv("SLOT7_ACCT_PORTS", value)
+        assert parse_subscription._account_ports_from_env() == expected
+
+def test_make_config_sixteen_ports_share_three_eligible_nodes(monkeypatch):
+    monkeypatch.setattr(parse_subscription, "_load_dormant_outbounds", lambda: [])
+    monkeypatch.setattr(parse_subscription, "_load_warp_outbounds", lambda: [])
+    monkeypatch.setattr(parse_subscription, "_load_dormant_state", lambda _: set())
+    monkeypatch.setattr(parse_subscription, "write_sub_stats", lambda *a: None)
+    nodes = [
+        {"type": "shadowsocks", "tag": f"sg-{i}",
+         "server": f"1.1.1.{i}", "server_port": 443}
+        for i in range(1, 4)
+    ] + [
+        {"type": "shadowsocks", "tag": "hk-x",
+         "server": "2.2.2.2", "server_port": 443},
+        {"type": "shadowsocks", "tag": "WARP-x",
+         "server": "3.3.3.3", "server_port": 443},
+    ]
+    cfg = parse_subscription.make_config(
+        nodes, listen_port=7897, clash_port=9097, include_lan=False,
+        acct_ports=16,
+    )
+    selectors = [x for x in cfg["outbounds"]
+                 if x.get("tag", "").startswith("proxy-acct")]
+    assert len(selectors) == 16
+    for i, selector in enumerate(selectors):
+        assert selector["outbounds"] == [
+            "sg-1", "sg-2", "sg-3", "direct"
+        ]
+        assert selector["default"] == f"sg-{i % 3 + 1}"
+
 
 def test_acct_slots_rotate_independently(monkeypatch):
     selected = {"proxy": "main-node"}
@@ -85,6 +120,12 @@ def test_acct_slots_rotate_independently(monkeypatch):
     all_nodes = [f"node-{i}" for i in range(1, 13)]
 
     def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                tag: {"now": name, "all": all_nodes}
+                for tag, name in selected.items()
+                if tag.startswith("proxy-acct")
+            }}
         tag = path.split("/")[2].split("?")[0]
         if method == "PUT":
             selected[tag] = data["name"]
@@ -127,6 +168,12 @@ def test_acct_slots_initial_duplicates_are_resolved(monkeypatch):
     all_nodes = [f"node-{i}" for i in range(1, 13)]
 
     def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                tag: {"now": name, "all": all_nodes}
+                for tag, name in selected.items()
+                if tag.startswith("proxy-acct")
+            }}
         tag = path.split("/")[2].split("?")[0]
         if method == "PUT":
             selected[tag] = data["name"]
@@ -166,6 +213,12 @@ def test_duplicate_account_slot_restores_current_when_all_candidates_fail(monkey
     }
 
     def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                tag: {"now": name, "all": all_nodes}
+                for tag, name in selected.items()
+                if tag.startswith("proxy-acct")
+            }}
         tag = path.split("/")[2].split("?")[0]
         if method == "PUT":
             selected[tag] = data["name"]
@@ -292,6 +345,94 @@ def test_make_config_account_ports_excludes_hk_warp_when_no_eligible_nodes(
             for name in selector["outbounds"]
         )
 
+def test_discovers_twelve_account_slots_in_numeric_order(monkeypatch):
+    proxies = {
+        f"proxy-acct{i}": {
+            "now": f"node-{i}",
+            "all": [f"node-{j}" for j in range(1, 14)],
+        }
+        for i in range(12, 0, -1)
+    }
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": proxies}
+        if path == "/proxies/proxy":
+            return {"now": "main-node", "all": ["main-node", "node-13"]}
+        return {}
+
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", lambda name: 50)
+    monkeypatch.setattr(
+        rotate, "verify_egress",
+        lambda url=None: (True, "US", "SJC", 200, "verified"),
+    )
+    state = {"quarantine": {}, "acct_slots": {}}
+    rotate._check_account_slots(rotate.ensure_state(state))
+    assert list(state["acct_slots"]) == [
+        f"proxy-acct{i}" for i in range(1, 13)
+    ]
+
+def test_legacy_no_account_slots_is_silent_and_main_rotates(monkeypatch, capsys):
+    selected = {"proxy": "main-node"}
+    all_nodes = ["main-node", "node-1", "node-2"]
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {}}
+        if method == "PUT":
+            selected["proxy"] = data["name"]
+            return {}
+        return {"now": selected["proxy"], "all": all_nodes}
+
+    def fake_verify(url=None):
+        if selected["proxy"] == "main-node":
+            return False, "US", "SJC", 403, "HTTP 403"
+        return True, "US", "SJC", 200, "verified"
+
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", lambda name: 50)
+    monkeypatch.setattr(rotate, "verify_egress", fake_verify)
+    rotate.check_once({
+        "node": "main-node", "high_delay_streak": 0,
+        "quarantine": {}, "acct_slots": {},
+    })
+    output = capsys.readouterr().out
+    assert "account selector discovery failed" not in output
+    assert selected["proxy"] != "main-node"
+
+def test_bad_account_slot_falls_back_to_verified_shared_node(monkeypatch):
+    selected = {"proxy": "main-node", "proxy-acct1": "healthy",
+                "proxy-acct2": "bad-node"}
+    all_nodes = ["healthy", "bad-node", "unique"]
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                tag: {"now": name, "all": all_nodes}
+                for tag, name in selected.items()
+                if tag.startswith("proxy-acct")
+            }}
+        if method == "PUT":
+            selected[path.rsplit("/", 1)[-1]] = data["name"]
+            return {}
+        tag = path.rsplit("/", 1)[-1]
+        return {"now": selected[tag], "all": all_nodes}
+
+    def fake_verify(url=None):
+        if url == "http://127.0.0.1:7902":
+            if selected["proxy-acct2"] == "bad-node":
+                return False, "US", "SJC", 403, "HTTP 403"
+            if selected["proxy-acct2"] == "unique":
+                return False, "US", "SJC", 403, "HTTP 403"
+        return True, "US", "SJC", 200, "verified"
+
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", lambda name: 50)
+    monkeypatch.setattr(rotate, "verify_egress", fake_verify)
+    rotate._check_account_slots(rotate.ensure_state({
+        "quarantine": {}, "acct_slots": {},
+    }))
+    assert selected["proxy-acct1"] == "healthy"
+    assert selected["proxy-acct2"] == "healthy"
+
 
 def test_acct_slots_rotate_independently_on_429(monkeypatch):
     selected = {"proxy": "main-node"}
@@ -301,6 +442,12 @@ def test_acct_slots_rotate_independently_on_429(monkeypatch):
     all_nodes = [f"node-{i}" for i in range(1, 13)]
 
     def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                tag: {"now": name, "all": all_nodes}
+                for tag, name in selected.items()
+                if tag.startswith("proxy-acct")
+            }}
         tag = path.split("/")[2].split("?")[0]
         if method == "PUT":
             selected[tag] = data["name"]
@@ -351,6 +498,12 @@ def test_acct_slots_rotate_independently_on_high_latency(monkeypatch):
     }
 
     def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                tag: {"now": name, "all": all_nodes}
+                for tag, name in selected.items()
+                if tag.startswith("proxy-acct")
+            }}
         tag = path.split("/")[2].split("?")[0]
         if method == "PUT":
             selected[tag] = data["name"]
@@ -393,6 +546,8 @@ def test_check_once_legacy_config_without_acct_selectors(monkeypatch):
     all_nodes = ["main-node", "node-1", "node-2", "node-3"]
 
     def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {}}
         tag = path.split("/")[2].split("?")[0]
         if tag.startswith("proxy-acct"):
             raise urllib.error.URLError("not found")
