@@ -978,7 +978,9 @@ def make_config(nodes: list[dict], listen_port: int = 0,
                 include_h2: bool = False, stats_out=None,
                 slot_index: int = 0, include_lan: bool = True,
                 default_to_pool: bool = False,
-                log_output: str | None = None) -> dict:
+                log_output: str | None = None,
+                acct_ports: int = 0,
+                acct_port_base: int = 7901) -> dict:
     """生成 sing-box 配置：mixed port + selector + clash API
 
     include_h2: 是否包含 hysteria2 节点（WSL2 下 utls 不兼容，默认排除）
@@ -1058,6 +1060,33 @@ def make_config(nodes: list[dict], listen_port: int = 0,
     write_sub_stats(stats_out, len(nodes), len(dormant), len(pool_objs),
                     len(sleeping), fallback)
     inbounds = _build_inbounds(listen_port, include_lan=include_lan)
+    # 第七闸口的十个账户使用独立 mixed 入站和 selector。
+    acct_selectors = []
+    acct_rules = []
+    if acct_ports:
+        eligible = [x["tag"] for x in pool_objs
+                    if not x["tag"].lower().startswith("hk-")
+                    and "warp" not in x["tag"].lower()]
+        for i in range(acct_ports):
+            tag = f"proxy-acct{i + 1}"
+            inbounds.append({
+                "type": "mixed",
+                "tag": f"mixed-in-acct{i + 1}",
+                "listen": "127.0.0.1",
+                "listen_port": acct_port_base + i,
+            })
+            acct_selectors.append({
+                "type": "selector",
+                "tag": tag,
+                "outbounds": eligible + ["direct"],
+                "default": eligible[i % len(eligible)] if eligible else "direct",
+                "interrupt_exist_connections": False,
+            })
+            acct_rules.append({
+                "inbound": [f"mixed-in-acct{i + 1}"],
+                "outbound": tag,
+            })
+
     # selector tag 与 daemon / CLI 共用 config 里的名字：改一处即可整体改名，
     # 不必再同步 grep 本文件里的字符串字面量。
     pool_selector = CFG["singbox"]["selector"]
@@ -1080,6 +1109,7 @@ def make_config(nodes: list[dict], listen_port: int = 0,
                 "default": _pick_default(pool_objs),
                 "interrupt_exist_connections": False,
             },
+            *acct_selectors,
             # opencode 流量固定走 WARP：403 实为 IP 信誉拦截，轮换池全在脏 IP 上。
             # 多个 WARP 出口时是主备 selector：daemon 切到备线即可让主隧道重连换 IP。
             # 第七闸口（default_to_pool）：default 指到池 selector —— 这台进程
@@ -1131,6 +1161,7 @@ def make_config(nodes: list[dict], listen_port: int = 0,
                 # 必须最先：来源判据要看到原始地址，不能被 sniff/resolve 影响
                 *_build_lan_guard(inbounds),
                 {"action": "sniff"},
+                *acct_rules,
                 # 必须先于 resolve：resolve 后 destination 变为 IP，domain 规则不再命中
                 *([{"domain_suffix": ["opencode.ai"], "outbound": warp_selector}] if warps else []),
                 {"action": "resolve", "domain_suffix": ["opencode.ai", ".opencode.ai"]},
@@ -1313,7 +1344,9 @@ if __name__ == "__main__":
                               slot_index=i, include_lan=(i == 0),
                               default_to_pool=bool(slot.get("kind")
                                                    in ("proxy", "opencode")),
-                              log_output=slot.get("log_output"))
+                              log_output=slot.get("log_output"),
+                              acct_ports=(10 if slot.get("kind") == "proxy"
+                                          else 0))
             write_json(out_path, cfg, mode=0o600, indent=2)
     else:
         out_path = args.out + ".tmp" if drafting else args.out
