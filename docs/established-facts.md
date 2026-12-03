@@ -2091,3 +2091,7 @@ leak 两条主路径：① stall-replay 牺牲（重放 429 后"no second replay
 3. **`dev`（`1f1d577`）基线 20 分钟实测机制画像（`05:25～05:49 UTC`，15,990 行日志）**：
    - `9router` 失败构成：**`429` 占 51%、`503` 占 49%**（近半数失败并非上游 429，而是无备槽引发 9router 自重启断链）。
    - 四大内耗点：① `duplicate` 槽位撞线 **277 次**（`_fast_switch` 后双槽同线被 `_dedupe_slots` 标 `bad`）；② `冷却中` 直接跳过 **110 次** + `slot-7/8`（`hk-aws-122`）`bad`，导致 `no_healthy_slot` **286 次**（通知自重启 **163 次**）；③ `trap 线短禁` **493 次**（10 分钟内误封 59 个独立 IP 达 298 次，异步复测 `recheck_ok=5` vs `recheck_bad=5`，存在明显的并发连坐误杀好线问题）；④ `bad` 槽位仍接残留 `transport` 请求反复进入 `bad → repairing → bad(no_candidate)` 空转。
+4. **Step 1 基线（`f990978`：接入 `usque-warp-11..30` 20 条直连 CF 线 + `usque-launch` 修复，2026-12-03 07:23 UTC 实测 20m 窗口）**：
+   - **服务与资源**：`auto-switch-ip.service` / `nine-router-src.service` 均为 `active`，`usque-warp-11..30` `20/20` `active`；`VmRSS=198.3 MB`、`Threads=118`、`open_fds=70`、`Traceback=0`、`异常=0`、`池满=0`、`丢弃任务=0`、`拒绝覆盖=0`。
+   - **9router 业务表现**：最近 500 条 **`389/500（77.8%）`**（较 `1f1d577` 基线 `65.8%` 提升 +12.0 pct）；近 9 分钟稳定在 `73.0% ～ 84.7%`；近 200 条失败构成 **`503: 131（65.5%）` / `429: 45（22.5%）` / `403: 24（12.0%）`**。
+   - **专项与负向指标（20m）**：`主路径无可用闸口 = 0`（基线 124）、`.warp/h2/channels.json` 保持原始 Colo 权重；仍存旧内耗 `trap 线短禁=821`（复测 `20 OK / 17 bad`）、`no_healthy_slot=266`、`duplicate=259`、`冷却中=101`、`回传超时=17`（`p50=2907ms, max=11107ms`）。
