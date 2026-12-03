@@ -155,6 +155,15 @@ def ensure_state(state):
         state["quarantine"] = {}
     if not isinstance(state.get("acct_slots"), dict):
         state["acct_slots"] = {}
+    if not isinstance(state.get("dead_cache"), dict):
+        state["dead_cache"] = {}
+    blocked_region = state.get("blocked_region")
+    if isinstance(blocked_region, dict):
+        state["blocked_region"] = blocked_region
+    elif isinstance(blocked_region, (list, set, tuple)):
+        state["blocked_region"] = {name: True for name in blocked_region}
+    else:
+        state["blocked_region"] = {}
     return state
 
 
@@ -169,6 +178,10 @@ def prune(state):
             :len(q) - QUARANTINE_MAX_ENTRIES
         ]:
             del q[name]
+    dead = state["dead_cache"]
+    for name, expiry in list(dead.items()):
+        if not isinstance(expiry, (int, float)) or expiry <= now:
+            del dead[name]
 
 
 def quarantined(state, name):
@@ -196,15 +209,47 @@ def _proxy_url(index):
     return f"http://127.0.0.1:{ACCT_PORT_BASE + index - 1}"
 
 
-def _check_account_slots(state):
-    slots = {}
-    try:
-        proxies = req("/proxies").get("proxies", {})
-    except Exception as exc:
-        log(f"account selector discovery failed: {exc}")
-        return
+def _prepare_delay_cache(names, state, cache):
+    from concurrent.futures import ThreadPoolExecutor
+
+    prune(state)
+    pending = []
+    excluded = set(state["blocked_region"]) | set(state["dead_cache"])
+    for name in dict.fromkeys(names):
+        if (not isinstance(name, str) or not name or name in cache
+                or name in excluded or quarantined(state, name)
+                or _bad_name(name)
+                or name.lower() in ("direct", "block", "dns-out")):
+            continue
+        pending.append(name)
+    if not pending:
+        return cache
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futures = {pool.submit(measure, name): name for name in pending}
+        for future, name in futures.items():
+            try:
+                delay = future.result()
+            except Exception:
+                delay = None
+            cache[name] = delay
+            if delay is None:
+                state["dead_cache"][name] = time.time() + 300
+    return cache
+
+
+def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
+    prepare_cache = delay_cache is None
+    delay_cache = delay_cache if delay_cache is not None else {}
+    occupied = occupied if occupied is not None else set()
+    if proxies is None:
+        try:
+            proxies = req("/proxies").get("proxies", {})
+        except Exception as exc:
+            log(f"account selector discovery failed: {exc}")
+            return
     if not isinstance(proxies, dict):
         return
+    slots = {}
     found = []
     for tag, info in proxies.items():
         match = re.fullmatch(r"proxy-acct([1-9][0-9]*)", tag)
@@ -218,13 +263,17 @@ def _check_account_slots(state):
     if not slots:
         return
 
+    if prepare_cache:
+        _prepare_delay_cache(
+            [n for it in slots.values()
+             for n in it["info"].get("all", [])],
+            state, delay_cache,
+        )
     assigned = {
         tag: item["current"]
         for tag, item in slots.items()
         if item["current"]
     }
-    seen = set()
-
     for tag, item in slots.items():
         index, info, current = item["index"], item["info"], item["current"]
         other_occupied = {
@@ -238,13 +287,17 @@ def _check_account_slots(state):
             slot_state["node"] = current
             slot_state["high_delay_streak"] = 0
 
-        duplicate = bool(current and current in seen)
+        duplicate = bool(current and current in occupied)
         is_bad_name = _bad_name(current)
-        delay = measure(current) if current else None
+        delay = delay_cache.get(current) if current else None
         ok, loc, colo, status, reason = verify_egress(_proxy_url(index))
+        if current and loc in BLOCKED_LOCS:
+            state["blocked_region"][current] = loc or True
+            ok = False
         unhealthy = (
             not current or is_bad_name or not ok
             or quarantined(state, current)
+            or current in state["blocked_region"]
         )
         bad = unhealthy or duplicate
         log(
@@ -260,13 +313,17 @@ def _check_account_slots(state):
                 reason if not ok else
                 "quarantined" if current else "missing current node"
             )
-            if unhealthy and current:
-                quarantine(state, current, why, loc, colo, status)
+            if current and (is_bad_name or not ok):
+                quarantine(
+                    state, current,
+                    "HK/WARP name" if is_bad_name else reason,
+                    loc, colo, status,
+                )
             slot_state["high_delay_streak"] = 0
         elif delay is not None and delay <= MAX_ACCEPTABLE_MS:
             slot_state["high_delay_streak"] = 0
             if current:
-                seen.add(current)
+                occupied.add(current)
             continue
         elif delay is not None:
             slot_state["high_delay_streak"] += 1
@@ -277,39 +334,43 @@ def _check_account_slots(state):
                     f"{HIGH_DELAY_STREAK_LIMIT}]"
                 )
                 if current:
-                    seen.add(current)
+                    occupied.add(current)
                 continue
         else:
             slot_state["high_delay_streak"] = 0
             if current:
-                seen.add(current)
+                occupied.add(current)
             continue
 
         unique = [
             name for name in info.get("all", [])
             if isinstance(name, str) and name and name != current
             and name not in other_occupied
-            and name not in seen
+            and name not in occupied
             and not _bad_name(name)
             and name.lower() not in ("direct", "block", "dns-out")
             and not quarantined(state, name)
+            and name not in state["blocked_region"]
+            and name not in state["dead_cache"]
         ]
         shared = [
             n for n in info.get("all", [])
             if isinstance(n, str) and n and n != current
-            and (n in other_occupied or n in seen)
+            and (n in other_occupied or n in occupied)
             and not _bad_name(n)
             and n.lower() not in ("direct", "block", "dns-out")
             and not quarantined(state, n)
+            and n not in state["blocked_region"]
+            and n not in state["dead_cache"]
         ]
-        groups = [(unique[:MAX_CANDIDATES], False)]
+        groups = [(unique, False)]
         if unhealthy:
-            groups.append((shared[:MAX_CANDIDATES], True))
+            groups.append((shared, True))
         switched = False
         for candidates, is_shared in groups:
             probed = []
             for name in candidates:
-                candidate_delay = measure(name)
+                candidate_delay = delay_cache.get(name)
                 if candidate_delay is None:
                     continue
                 if not bad and delay is not None and (
@@ -320,12 +381,12 @@ def _check_account_slots(state):
                 probed.append((candidate_delay, name))
             for candidate_delay, name in sorted(probed):
                 if not is_shared and (
-                    name in other_occupied or name in seen
+                    name in other_occupied or name in occupied
                 ):
                     continue
                 if quarantined(state, name):
                     continue
-                confirm = measure(name)
+                confirm = delay_cache.get(name)
                 if confirm is None or confirm > MAX_ACCEPTABLE_MS:
                     continue
                 if not bad and delay is not None and confirm >= delay:
@@ -339,10 +400,14 @@ def _check_account_slots(state):
                 new_ok, new_loc, new_colo, new_status, new_reason = (
                     verify_egress(_proxy_url(index))
                 )
-                if not new_ok:
-                    quarantine(
-                        state, name, new_reason, new_loc, new_colo, new_status
-                    )
+                if not new_ok or new_loc in BLOCKED_LOCS:
+                    if new_loc in BLOCKED_LOCS:
+                        state["blocked_region"][name] = new_loc or True
+                    else:
+                        quarantine(
+                            state, name, new_reason, new_loc,
+                            new_colo, new_status
+                        )
                     log(
                         f"{tag}: verification failed for {name}; "
                         f"restoring {current or 'none'}"
@@ -359,8 +424,10 @@ def _check_account_slots(state):
 
                 slot_state["node"] = name
                 slot_state["high_delay_streak"] = 0
+                occupied.add(name)
                 assigned[tag] = name
-                seen.add(name)
+                info["now"] = name
+                item["current"] = name
                 switched = True
                 log(
                     f"{tag}: rotated {current} ({delay}ms) -> {name} "
@@ -373,108 +440,154 @@ def _check_account_slots(state):
 
         if not switched:
             if current:
-                seen.add(current)
+                occupied.add(current)
             log(f"{tag}: rotation exhausted; keeping {current or 'unknown'}")
 
 
 def check_once(state=None):
     state = ensure_state(state)
-    prune(state)
-    _check_account_slots(state)
-
-    info = req("/proxies/proxy")
-    current = info.get("now", "") or ""
-    if state["node"] != current:
-        state["node"] = current
-        state["high_delay_streak"] = 0
-
-    is_hk = current.lower().startswith("hk-")
-    cur_delay = measure(current) if current else None
-    ok, loc, colo, status, reason = verify_egress()
-    bad = is_hk or not ok or quarantined(state, current)
-    log(
-        f"current: {current} delay={cur_delay}ms loc={loc or 'unknown'} "
-        f"colo={colo or 'unknown'} status={status} egress_ok={ok}"
-    )
-
-    if bad:
-        quarantine(
-            state, current, "hk- name" if is_hk else reason,
-            loc, colo, status,
-        )
-        state["high_delay_streak"] = 0
-    elif cur_delay is not None and cur_delay <= MAX_ACCEPTABLE_MS:
-        state["high_delay_streak"] = 0
-        return
-    elif cur_delay is not None:
-        state["high_delay_streak"] += 1
-        if state["high_delay_streak"] < HIGH_DELAY_STREAK_LIMIT:
-            log(
-                f"high latency debounce: {current} {cur_delay}ms "
-                f"[{state['high_delay_streak']}/{HIGH_DELAY_STREAK_LIMIT}]"
-            )
-            return
-    else:
-        state["high_delay_streak"] = 0
-
-    prune(state)
-    candidates = [
-        n for n in info.get("all", [])
-        if isinstance(n, str) and n and n != current
-        and not n.lower().startswith("hk-")
-        and n.lower() not in ("direct", "block", "dns-out")
-        and "WARP" not in n.upper()
-        and not quarantined(state, n)
-    ]
-    probed = []
-    for name in candidates[:MAX_CANDIDATES]:
-        delay = measure(name)
-        if delay is None:
-            continue
-        if not bad and cur_delay is not None:
-            if delay > MAX_ACCEPTABLE_MS or delay >= cur_delay:
-                continue
-        probed.append((delay, name))
-    probed.sort()
-    if not probed:
-        log("no eligible candidates")
-        return
-
-    for best_delay, name in probed:
-        if quarantined(state, name):
-            continue
-        confirm = measure(name)
-        if confirm is None or confirm > MAX_ACCEPTABLE_MS:
-            continue
-        if not bad and cur_delay is not None and confirm >= cur_delay:
-            continue
+    started = time.monotonic()
+    proxies = {}
+    try:
+        prune(state)
         try:
-            req("/proxies/proxy", method="PUT", data={"name": name})
+            proxies = req("/proxies").get("proxies", {})
+            if not isinstance(proxies, dict):
+                proxies = {}
         except Exception as exc:
-            log(f"switch failed: {name}: {exc}")
-            continue
-        verified, new_loc, new_colo, new_status, new_reason = verify_egress()
-        if not verified:
-            quarantine(state, name, new_reason, new_loc, new_colo, new_status)
-            log(
-                f"verification failed: {name} loc={new_loc} "
-                f"colo={new_colo} status={new_status}; trying next"
-            )
-            if current and not quarantined(state, current):
+            log(f"proxy discovery failed: {exc}")
+        proxy_info = proxies.get("proxy", {})
+        if not isinstance(proxy_info, dict):
+            proxy_info = {}
+        if not proxy_info:
+            try:
+                proxy_info = req("/proxies/proxy")
+            except Exception as exc:
+                log(f"main proxy discovery failed: {exc}")
+                return
+        current = proxy_info.get("now", "") or ""
+        if state["node"] != current:
+            state["node"] = current
+            state["high_delay_streak"] = 0
+        names = list(proxy_info.get("all", []))
+        for info in proxies.values():
+            if isinstance(info, dict):
+                names.extend(info.get("all", []))
+        cache = {}
+        _prepare_delay_cache(names, state, cache)
+        occupied = {current} if current else set()
+        if proxies:
+            _check_account_slots(state, cache, occupied, proxies)
+
+        is_hk = _bad_name(current)
+        cur_delay = cache.get(current) if current else None
+        ok, loc, colo, status, reason = verify_egress()
+        if current and loc in BLOCKED_LOCS:
+            state["blocked_region"][current] = loc or True
+            ok = False
+        bad = (
+            is_hk or not ok or quarantined(state, current)
+            or current in state["blocked_region"]
+        )
+        log(
+            f"current: {current} delay={cur_delay}ms loc={loc or 'unknown'} "
+            f"colo={colo or 'unknown'} status={status} egress_ok={ok}"
+        )
+        if bad:
+            if current and (is_hk or not ok):
+                quarantine(
+                    state, current, "HK/WARP name" if is_hk else reason,
+                    loc, colo, status,
+                )
+            state["high_delay_streak"] = 0
+        elif cur_delay is not None and cur_delay <= MAX_ACCEPTABLE_MS:
+            state["high_delay_streak"] = 0
+            return
+        elif cur_delay is not None:
+            state["high_delay_streak"] += 1
+            if state["high_delay_streak"] < HIGH_DELAY_STREAK_LIMIT:
+                log(
+                    f"high latency debounce: {current} {cur_delay}ms "
+                    f"[{state['high_delay_streak']}/"
+                    f"{HIGH_DELAY_STREAK_LIMIT}]"
+                )
+                return
+        else:
+            state["high_delay_streak"] = 0
+
+        candidates = [
+            n for n in proxy_info.get("all", [])
+            if isinstance(n, str) and n and n != current
+            and not _bad_name(n) and n.lower() not in ("direct", "block", "dns-out")
+            and not quarantined(state, n)
+            and n not in state["blocked_region"]
+            and n not in state["dead_cache"]
+        ]
+        unique = [n for n in candidates if n not in occupied]
+        shared = [n for n in candidates if n in occupied]
+        probed = []
+        for name in unique:
+            delay = cache.get(name)
+            if delay is None:
+                continue
+            if not bad and cur_delay is not None and (
+                delay > MAX_ACCEPTABLE_MS or delay >= cur_delay
+            ):
+                continue
+            probed.append((delay, name))
+        if not probed and bad:
+            for name in shared:
+                delay = cache.get(name)
+                if delay is not None and delay <= MAX_ACCEPTABLE_MS:
+                    probed.append((delay, name))
+        for best_delay, name in sorted(probed):
+            if name in state["blocked_region"] or quarantined(state, name):
+                continue
+            try:
+                req("/proxies/proxy", method="PUT", data={"name": name})
+            except Exception as exc:
+                log(f"switch failed: {name}: {exc}")
+                continue
+            verified, new_loc, new_colo, new_status, new_reason = verify_egress()
+            if not verified or new_loc in BLOCKED_LOCS:
+                if new_loc in BLOCKED_LOCS:
+                    state["blocked_region"][name] = new_loc or True
+                else:
+                    quarantine(
+                        state, name, new_reason, new_loc, new_colo, new_status
+                    )
+                log(
+                    f"verification failed: {name} loc={new_loc} "
+                    f"colo={new_colo} status={new_status}; trying next"
+                )
                 try:
                     req("/proxies/proxy", method="PUT", data={"name": current})
                 except Exception as exc:
                     log(f"restore failed: {exc}")
-            continue
-        state["node"] = name
-        state["high_delay_streak"] = 0
+                continue
+            state["node"] = name
+            state["high_delay_streak"] = 0
+            proxies["proxy"] = {"now": name}
+            log(
+                f"rotated: {current} ({cur_delay}ms loc={loc} colo={colo} "
+                f"status={status}) -> {name} ({best_delay}ms "
+                f"loc={new_loc} colo={new_colo} status={new_status})"
+            )
+            break
+    finally:
+        selected = []
+        for tag, info in proxies.items():
+            if tag == "proxy" or re.fullmatch(r"proxy-acct[1-9][0-9]*", tag):
+                if isinstance(info, dict) and info.get("now"):
+                    selected.append(info["now"])
+        counts = {}
+        for name in selected:
+            counts[name] = counts.get(name, 0) + 1
         log(
-            f"rotated: {current} ({cur_delay}ms loc={loc} colo={colo} "
-            f"status={status}) -> {name} ({best_delay}ms confirm={confirm}ms "
-            f"loc={new_loc} colo={new_colo} status={new_status})"
+            f"cycle_sec={time.monotonic() - started:.2f} "
+            f"slots={len(selected)} unique_nodes={len(counts)} "
+            f"max_shared={max(counts.values(), default=0)}"
         )
-        return
-    log("rotation exhausted: no verified candidate available")
 
 
 def main():

@@ -575,3 +575,222 @@ def test_check_once_legacy_config_without_acct_selectors(monkeypatch):
     rotate.check_once(state)
 
     assert selected["proxy"] != "main-node"
+
+
+def test_duplicate_never_quarantines_healthy_node(monkeypatch):
+    state = rotate.ensure_state({
+        "node": None, "high_delay_streak": 0, "quarantine": {},
+        "acct_slots": {},
+    })
+    proxies = {
+        "proxy": {"now": "main"},
+        "proxy-acct1": {"now": "shared", "all": ["shared", "alt"]},
+        "proxy-acct2": {"now": "shared", "all": ["shared", "alt"]},
+    }
+    cache = {"shared": 100, "alt": 80}
+    monkeypatch.setattr(rotate, "verify_egress",
+                        lambda url=None: (True, "US", "EWR", 200, "verified"))
+    monkeypatch.setattr(rotate, "req", lambda *a, **k: {})
+    rotate._check_account_slots(state, cache, {"main"}, proxies)
+    assert "shared" not in state["quarantine"]
+
+
+def test_full_pool_scan_reaches_node_after_index_40_and_caches_dead(monkeypatch):
+    names = [f"dead-{i}" for i in range(40)] + ["bad", "good"]
+    selected = {"proxy": "bad"}
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {"proxy": {
+                "now": selected["proxy"], "all": names
+            }}}
+        if path == "/proxies/proxy" and method == "PUT":
+            selected["proxy"] = data["name"]
+        return {}
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(
+        rotate, "measure",
+        lambda name, timeout_ms=2500: None if name.startswith("dead-") else 100,
+    )
+    monkeypatch.setattr(
+        rotate, "verify_egress",
+        lambda url=None: (
+            (False, "US", "EWR", 403, "bad") if selected["proxy"] == "bad"
+            else (True, "US", "EWR", 200, "verified")
+        ),
+    )
+    state = rotate.ensure_state({
+        "node": None, "high_delay_streak": 0, "quarantine": {},
+        "acct_slots": {},
+    })
+    rotate.check_once(state)
+    assert selected["proxy"] == "good"
+    assert all(name in state["dead_cache"] for name in names[:40])
+
+
+def test_concurrent_delay_cache_reused_across_slots(monkeypatch):
+    calls = {}
+    names = ["bad1", "bad2", "slow-unused", "good"]
+    selected = {"proxy": "main", "proxy-acct1": "bad1",
+                "proxy-acct2": "bad2"}
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                "proxy": {"now": "main", "all": names},
+                "proxy-acct1": {"now": "bad1", "all": names},
+                "proxy-acct2": {"now": "bad2", "all": names},
+            }}
+        if method == "PUT":
+            tag = path.rsplit("/", 1)[-1]
+            selected[tag] = data["name"]
+        return {}
+    def measure(name, timeout_ms=2500):
+        calls[name] = calls.get(name, 0) + 1
+        return 100
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", measure)
+    verify_calls = {}
+    def verify_egress(url=None):
+        verify_calls[url] = verify_calls.get(url, 0) + 1
+        if url in (
+            "http://127.0.0.1:7901",
+            "http://127.0.0.1:7902",
+        ) and verify_calls[url] == 1:
+            return False, "US", "EWR", 403, "initial slot failure"
+        return True, "US", "EWR", 200, "verified"
+    monkeypatch.setattr(rotate, "verify_egress", verify_egress)
+    state = rotate.ensure_state({
+        "node": "main", "high_delay_streak": 0, "quarantine": {},
+        "acct_slots": {},
+    })
+    rotate.check_once(state)
+    assert calls["slow-unused"] == 1
+
+
+def test_blocked_region_persists_after_quarantine_expires(monkeypatch):
+    selected = {"proxy": "sg-hk"}
+    names = ["sg-hk", "good"]
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {"proxy": {
+                "now": selected["proxy"], "all": names
+            }}}
+        if method == "PUT":
+            selected["proxy"] = data["name"]
+        return {}
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", lambda *a, **k: 100)
+    monkeypatch.setattr(
+        rotate, "verify_egress",
+        lambda url=None: (
+            False, "HK", "HKG", "unavailable", "blocked loc=HK"
+        ) if selected["proxy"] == "sg-hk" else
+        (True, "US", "EWR", 200, "verified"),
+    )
+    state = rotate.ensure_state({
+        "node": "sg-hk", "high_delay_streak": 0, "quarantine": {},
+        "acct_slots": {},
+    })
+    rotate.check_once(state)
+    assert "sg-hk" in state["blocked_region"]
+    state["quarantine"].clear()
+    assert "sg-hk" in state["blocked_region"]
+    assert selected["proxy"] == "good"
+
+
+def test_main_proxy_in_dedup_and_cycle_summary_logged(monkeypatch, capsys):
+    selected = {"proxy": "main", "proxy-acct1": "main"}
+    names = ["main", "alt"]
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                "proxy": {"now": selected["proxy"], "all": names},
+                "proxy-acct1": {"now": selected["proxy-acct1"], "all": names},
+            }}
+        if method == "PUT":
+            tag = path.rsplit("/", 1)[-1]
+            selected[tag] = data["name"]
+        return {}
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", lambda *a, **k: 100)
+    monkeypatch.setattr(rotate, "verify_egress",
+                        lambda url=None: (True, "US", "EWR", 200, "verified"))
+    state = rotate.ensure_state({
+        "node": "main", "high_delay_streak": 0, "quarantine": {},
+        "acct_slots": {},
+    })
+    rotate.check_once(state)
+    output = capsys.readouterr().out
+    assert selected["proxy-acct1"] == "alt"
+    assert all(key in output for key in (
+        "cycle_sec=", "slots=", "unique_nodes=", "max_shared="
+    ))
+
+
+def test_blocked_region_rejects_even_when_verify_ok_true(monkeypatch):
+    selected = {"proxy": "sg-hk"}
+    names = ["sg-hk", "good"]
+
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {"proxy": {
+                "now": selected["proxy"], "all": names
+            }}}
+        if method == "PUT":
+            selected["proxy"] = data["name"]
+        return {}
+
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", lambda *a, **k: 100)
+    monkeypatch.setattr(
+        rotate, "verify_egress",
+        lambda: (
+            True, "HK", "HKG", 200, "verified"
+        ) if selected["proxy"] == "sg-hk" else
+        (True, "US", "EWR", 200, "verified"),
+    )
+    state = rotate.ensure_state({
+        "node": "sg-hk", "high_delay_streak": 0, "quarantine": {},
+        "acct_slots": {},
+    })
+
+    rotate.check_once(state)
+
+    assert state["blocked_region"]["sg-hk"] == "HK"
+    assert selected["proxy"] == "good"
+
+
+def test_state_is_json_serializable_after_check_once(monkeypatch):
+    import json
+
+    selected = {"proxy": "main"}
+    names = ["main", "dead"]
+
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {"proxy": {
+                "now": selected["proxy"], "all": names
+            }}}
+        if method == "PUT":
+            selected["proxy"] = data["name"]
+        return {}
+
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(
+        rotate, "measure",
+        lambda name, *a, **k: None if name == "dead" else 100,
+    )
+    monkeypatch.setattr(
+        rotate, "verify_egress",
+        lambda: (True, "US", "EWR", 200, "verified"),
+    )
+    state = rotate.ensure_state({
+        "node": "main", "high_delay_streak": 0, "quarantine": {},
+        "acct_slots": {}, "blocked_region": {"old-hk": "HK"},
+        "dead_cache": {},
+    })
+
+    rotate.check_once(state)
+
+    restored = rotate.ensure_state(json.loads(json.dumps(state)))
+    assert restored["blocked_region"]["old-hk"] == "HK"
+    assert "dead" in restored["dead_cache"]
