@@ -708,3 +708,119 @@ def test_background_repair_gets_the_attributed_offending_line(monkeypatch):
     d._last_rotate_ts = 0
     d._rotate_once("rate429", time.time() - 30, None, None)
     assert seen == [("WARP-OLD", "2a09::old", "rate429")], seen
+
+
+def test_api_lock_deadline_times_out_when_lock_held():
+    """_API_LOCK 被长时间占用时，_api_lock_deadline 必须在 deadline 内抛 _ApiLockTimeout。"""
+    acquired = d._API_LOCK.acquire(timeout=1.0)
+    assert acquired
+    try:
+        try:
+            with d._api_lock_deadline(time.monotonic() + 0.05):
+                assert False, "should have timed out"
+        except d._ApiLockTimeout:
+            pass
+    finally:
+        d._API_LOCK.release()
+
+
+def test_slot_current_preserves_default_and_honors_explicit_timeout(monkeypatch):
+    """无 timeout 时保持 slot_singbox_api 默认超时；传 timeout 时精确透传。"""
+    got = []
+    def fake_api(slot, path, method="GET", body=None, timeout=3, silent=False):
+        got.append(timeout)
+        return 200, {"now": "WARP-CF4"}
+    monkeypatch.setattr(d, "slot_singbox_api", fake_api)
+    monkeypatch.setattr(d, "_warp_member", lambda tag: {"tag": tag})
+    monkeypatch.setattr(d, "_warp_line_ip", lambda tag: "2a09::1")
+    tag, ip = d._slot_current({"name": "slot-1", "selector": "opencode-out"})
+    assert (tag, ip) == ("WARP-CF4", "2a09::1")
+    tag2, ip2 = d._slot_current({"name": "slot-1", "selector": "opencode-out"}, timeout=0.6)
+    assert (tag2, ip2) == ("WARP-CF4", "2a09::1")
+    assert got == [3, 0.6], got
+
+
+def test_switch_warp_preserves_default_without_deadline_and_caps_with_deadline(monkeypatch):
+    """无 lock_deadline 时保留 singbox_api 默认超时；有 lock_deadline 时受剩余预算上限约束。"""
+    got = []
+    def fake_api(path, method="GET", body=None, timeout=3, silent=False):
+        got.append((method, timeout))
+        return 200, {"now": "WARP-CF-1"}
+    monkeypatch.setattr(d, "singbox_api", fake_api)
+    monkeypatch.setattr(d, "_publish_clash_snapshot", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_track_offline_refresh", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_warp_member", lambda t: {"tag": t})
+    assert d._switch_warp("WARP-CF-2", ip="2a09::2") is True
+    assert got == [("GET", 3), ("PUT", 3)], got
+    got.clear()
+    assert d._switch_warp("WARP-CF-3", ip="2a09::3", lock_deadline=time.monotonic() + 0.5) is True
+    assert len(got) == 2 and all(0.05 < t <= 0.5 for _, t in got), got
+
+
+def test_remaining_api_timeout_caps_and_raises_on_exhausted_budget():
+    """共享总预算：剩余时间 > cap 时截断到 cap；<= 0.05s 时直接抛 _ApiLockTimeout。"""
+    assert d._remaining_api_timeout(None, cap=1.0) == 1.0
+    t_far = time.monotonic() + 5.0
+    assert d._remaining_api_timeout(t_far, cap=1.0) == 1.0
+    t_near = time.monotonic() + 0.4
+    rem = d._remaining_api_timeout(t_near, cap=1.0)
+    assert 0.1 < rem <= 0.4
+    with pytest.raises(d._ApiLockTimeout):
+        d._remaining_api_timeout(time.monotonic() + 0.02, cap=1.0)
+
+
+def test_rotate_http_overloaded_returns_200_line_unknown_and_counts(monkeypatch):
+    """_ApiLockTimeout 必须返回 HTTP 200 + line_unknown=True（兼容 9router 解析），并计入 api_lock_overloaded。"""
+    before = d._api_stats.get("api_lock_overloaded", 0)
+    monkeypatch.setattr(d, "_rotate_once", lambda *a, **kw: (_ for _ in ()).throw(d._ApiLockTimeout()))
+    status, body = _post_rotate(monkeypatch, {"reason": "rate429"})
+    assert status == 200, (status, body)
+    assert body["ok"] is False and body["switched"] is False, body
+    assert body["reason"] == "overloaded" and body["line_unknown"] is True, body
+    assert body["retry_after_ms"] == 500, body
+    assert d._api_stats.get("api_lock_overloaded", 0) == before + 1
+
+
+def test_cleanup_atexit_stops_loop_before_closing_server(monkeypatch):
+    """_cleanup_atexit 必须先置位 _ROTATE_STOP_EVENT 并等待服务线程退出，再 server_close，无启动竞态。"""
+    called = []
+    class _FakeSrv:
+        def server_close(self):
+            called.append("close")
+    class _FakePool:
+        def __init__(self, name):
+            self.name = name
+        def shutdown(self, wait=True):
+            called.append((self.name, wait))
+    class _FakeThread:
+        def is_alive(self):
+            return True
+        def join(self, timeout=None):
+            assert d._ROTATE_STOP_EVENT.is_set()
+            called.append(("join", timeout))
+    d._ROTATE_STOP_EVENT.clear()
+    monkeypatch.setattr(d, "_ROTATE_SERVER", _FakeSrv())
+    monkeypatch.setattr(d, "_ROTATE_THREAD", _FakeThread())
+    monkeypatch.setattr(d, "_persist_api_stats", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_persist_ledger_shadow", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_health_pool", _FakePool("health"))
+    monkeypatch.setattr(d, "_io_pool", _FakePool("io"))
+    d._cleanup_atexit()
+    assert d._ROTATE_STOP_EVENT.is_set()
+    assert called[:2] == [("join", 1.5), "close"], called
+    assert ("health", False) in called and ("io", False) in called, called
+    d._ROTATE_STOP_EVENT.clear()
+
+
+def test_bounded_pool_rejects_after_shutdown_without_leaking_semaphore():
+    """shutdown 后的 submit 必须返回 None 且不泄漏信号量名额。"""
+    pool = d._BoundedPool(max_workers=1, name_prefix="test-closed", queue=2)
+    try:
+        assert pool.stats()["available"] == 2
+        pool.shutdown(wait=True)
+        assert pool.submit(lambda: 1) is None
+        assert pool.submit(lambda: 2) is None
+        assert pool.submit(lambda: 3) is None
+        assert pool.stats()["available"] == 2
+    finally:
+        pool.shutdown(wait=False)
