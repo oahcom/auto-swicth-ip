@@ -2078,3 +2078,16 @@ leak 两条主路径：① stall-replay 牺牲（重放 429 后"no second replay
 **观察**：zero_429_sentinel.py 分类 leak/budget/legit/unknown（按标记链：no further line/refused=no new egress→legit，gate hop/budget spent→budget，其余终局 429→leak），定时任务每 2h 跑（至 11-16 23:00），记录 零429哨兵-记录.md。
 
 **遗留**：openai-compatible-chat-* 兼容面 2 例无 EGRESS 标记的 429（wfzk6fmu0/wfzmsejva）待补记账接线；budget 类折衷是否放宽看哨兵数据。
+
+### 56. `main`/`dev` 回退排查、H2 Colo 残留污染与 `1f1d577` 基线实测（2026-12-02 ~ 12-03）
+
+1. **`main` 相比 `dev` 的高 429 / 槽位饿死根因**（已通过二分对照定论，禁止回流到 `dev`）：
+   - `PR-12`（`penalty_restart_latch`）：惩罚期内整段只允许重启 1 次，将 WARP 重启次数砍掉 90%（195 vs 2018），直接饿死 8 槽；
+   - `PR-08` / `PR-13` / `PR-14` / `PR-15`：并发探测上限 `32→4`、health 池 `60→16`、`opencode_gate` 单 worker fail-closed、`/rotate` 准入限流 `8`、同 IP `3` 次熔断，叠加导致吞吐塌陷；
+   - `_warp_line_restart` 删除 `block_left = _line_block_remaining(ip, now)` 退化：重启落回已知惩罚 IP 后改为 15s 重探，持续浪费探测额度。
+2. **代码回退后依然异常的外部持久状态根因（2026-12-02 02:23 残留）**：
+   - `main` 曾运行 `H2 colo` 08:00 回归基线，将 `.warp/h2/colo-rebalance-state.json` 的 `baseline_assignments` 写为 **20 个 Colo 平均每家 7 条**，并把 **98 条 `WARP-H2-*` 隧道**热切到 `AMS/BOM/DME/DUB/EZE/IAD/JNB` 等冷门 Colo（`HKG/LAX/TPE/SJC/PHX` 被砍半），写死在 `.warp/h2/channels.json` 与 `h2-sel-*` selector 中。
+   - 仅回退代码无法还原 `.warp/h2/channels.json` 与已切换的 selector；2026-12-03 通过 `h2-sel-*` 将 98/98 条全部切回 `member_tag` 原始分布（`HKG:24 / LAX:24 / TPE:19 / SJC:17 / SIN:16 / PHX:10`）并移走 `colo-rebalance-state.json` 后，`9router` 成功率随即回升至 `70%～91%`。
+3. **`dev`（`1f1d577`）基线 20 分钟实测机制画像（`05:25～05:49 UTC`，15,990 行日志）**：
+   - `9router` 失败构成：**`429` 占 51%、`503` 占 49%**（近半数失败并非上游 429，而是无备槽引发 9router 自重启断链）。
+   - 四大内耗点：① `duplicate` 槽位撞线 **277 次**（`_fast_switch` 后双槽同线被 `_dedupe_slots` 标 `bad`）；② `冷却中` 直接跳过 **110 次** + `slot-7/8`（`hk-aws-122`）`bad`，导致 `no_healthy_slot` **286 次**（通知自重启 **163 次**）；③ `trap 线短禁` **493 次**（10 分钟内误封 59 个独立 IP 达 298 次，异步复测 `recheck_ok=5` vs `recheck_bad=5`，存在明显的并发连坐误杀好线问题）；④ `bad` 槽位仍接残留 `transport` 请求反复进入 `bad → repairing → bad(no_candidate)` 空转。
