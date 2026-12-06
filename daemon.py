@@ -1734,6 +1734,26 @@ def _submit_once(key: str, fn, *args) -> bool:
 _ROTATE_SERVER = None
 _ROTATE_THREAD = None
 _ROTATE_STOP_EVENT = threading.Event()
+_ROTATE_ACTIVE_LOCK = threading.Lock()
+_ROTATE_ACTIVE_COUNT = 0
+_ROTATE_DRAIN_EVENT = threading.Event()
+_ROTATE_DRAIN_EVENT.set()
+
+
+@contextlib.contextmanager
+def _rotate_active_request():
+    global _ROTATE_ACTIVE_COUNT
+    with _ROTATE_ACTIVE_LOCK:
+        _ROTATE_ACTIVE_COUNT += 1
+        _ROTATE_DRAIN_EVENT.clear()
+    try:
+        yield
+    finally:
+        with _ROTATE_ACTIVE_LOCK:
+            _ROTATE_ACTIVE_COUNT = max(0, _ROTATE_ACTIVE_COUNT - 1)
+            if _ROTATE_ACTIVE_COUNT == 0:
+                _ROTATE_DRAIN_EVENT.set()
+
 def _cleanup_atexit():
     # M10：退出前补一次统计落盘。try 兜两层：① 本函数在模块加载早期就注册，
     # 若 import 在 12285 行之后才失败，_persist_api_stats 尚未定义（NameError）；
@@ -1757,6 +1777,7 @@ def _cleanup_atexit():
             srv.server_close()
         except Exception:
             pass
+    _ROTATE_DRAIN_EVENT.wait(timeout=1.5)
     _health_pool.shutdown(wait=False)
     _io_pool.shutdown(wait=False)
     with _db_lock:
@@ -2523,9 +2544,6 @@ def check_9router_health(timeout: float = 5.0) -> bool:
 
 def check_9router_outbound_proxy() -> bool:
     """Ensure OpenCode Free proxyPool URL is correct. Never touch global outboundProxy."""
-    with _state_lock:
-        if _ALL_DEAD_FALLBACK:
-            return True  # 已降级到 okz，不覆盖
     expected_url = _expected_proxy_url()
     changed = False
     try:
@@ -3237,10 +3255,7 @@ def _current_mode(timeout: float | None = None) -> tuple[str, str | None]:
     已知模式是唯一能用来恢复出口的信息。两者都没有才是 unknown —— **不能并进
     proxy**，否则一次重启就把 WARP 静默换成轮换池。
     """
-    if timeout is not None:
-        _, data = singbox_api(f'/proxies/{_warp()["selector"]}', timeout=timeout, silent=True)
-    else:
-        _, data = singbox_api(f'/proxies/{_warp()["selector"]}', silent=True)
+    _, data = singbox_api(f'/proxies/{_warp()["selector"]}', silent=True, **_timeout_kw(timeout))
     if data:
         now = data.get("now")
     else:
@@ -3281,17 +3296,9 @@ def _switch_warp(tag: str, *, ip: str | None = None, timeout: float | None = Non
     before 由 `_current_mode()` 直查 sing-box（只在查不到时才退回快照）：快照固定
     滞后 0.5s，连切两次时会漏打一次模式日志。
     """
-    if lock_deadline is not None:
-        cap = 1.0 if timeout is None else timeout
-        before = _current_mode(timeout=_remaining_api_timeout(lock_deadline, cap=cap))
-        put_timeout = _remaining_api_timeout(lock_deadline, cap=cap)
-        r, _ = singbox_api(f'/proxies/{_warp()["selector"]}', method="PUT", body={"name": tag}, timeout=put_timeout)
-    elif timeout is not None:
-        before = _current_mode(timeout=timeout)
-        r, _ = singbox_api(f'/proxies/{_warp()["selector"]}', method="PUT", body={"name": tag}, timeout=timeout)
-    else:
-        before = _current_mode()
-        r, _ = singbox_api(f'/proxies/{_warp()["selector"]}', method="PUT", body={"name": tag})
+    before = _current_mode(**_timeout_kw(timeout, lock_deadline=lock_deadline))
+    r, _ = singbox_api(f'/proxies/{_warp()["selector"]}', method="PUT", body={"name": tag},
+                       **_timeout_kw(timeout, lock_deadline=lock_deadline))
     if r not in (200, 204):
         log(f"✗ 切换 WARP 线路失败 ({tag}): status={r}")
         return False
@@ -13027,9 +13034,9 @@ def _refresh_subscription_locked(reason: str = "") -> bool:
 
 # ============= 降级逻辑 =============
 def check_and_handle_fallback(all_nodes: list, current: str) -> bool:
-    """检查是否全部节点都死了，是则降级到 okz:6696
+    """检查是否全部节点都死了。
 
-    返回 True 表示已经做了降级操作。
+    返回 True 表示处于全节点不可用状态（同一波次内仅首轮告警）。
     """
     global _ALL_DEAD_FALLBACK
 
@@ -13037,18 +13044,16 @@ def check_and_handle_fallback(all_nodes: list, current: str) -> bool:
         dead_snapshot = set(_DEAD_NODES)
     alive = [n for n in all_nodes
              if n != "direct" and n not in dead_snapshot]
-    if alive:
-        # 有可用节点，如果之前降级了，恢复到 sing-box
+    with _state_lock:
+        if alive:
+            if _ALL_DEAD_FALLBACK:
+                _ALL_DEAD_FALLBACK = False
+            return False
         if _ALL_DEAD_FALLBACK:
-            _ALL_DEAD_FALLBACK = False
-        return False
-
-    # 全部死了
-    if _ALL_DEAD_FALLBACK:
-        return True  # 已经降级了
+            return True
+        _ALL_DEAD_FALLBACK = True
 
     log("🚨 全部节点不可用！")
-    _ALL_DEAD_FALLBACK = True
     return True
 
 # ============= IP/地区查询（切换后异步） =============
@@ -13509,6 +13514,19 @@ def _remaining_api_timeout(deadline: float | None, cap: float = 1.0) -> float:
     return min(cap, rem)
 
 
+def _timeout_kw(timeout: float | None = None, *,
+                lock_deadline: float | None = None,
+                cap: float = 1.0) -> dict:
+    if lock_deadline is not None:
+        eff_cap = cap if timeout is None else timeout
+        return {"timeout": _remaining_api_timeout(lock_deadline, cap=eff_cap)}
+    return {"timeout": timeout} if timeout is not None else {}
+
+
+def _deadline_kw(lock_deadline: float | None) -> dict:
+    return {"lock_deadline": lock_deadline} if lock_deadline is not None else {}
+
+
 @contextlib.contextmanager
 def _api_lock_deadline(deadline: float | None):
     if deadline is None:
@@ -13877,10 +13895,7 @@ def _slot_by_name(name):
 
 
 def _slot_current(slot, timeout: float | None = None):
-    if timeout is not None:
-        _, data = slot_singbox_api(slot, "/proxies/" + slot["selector"], timeout=timeout, silent=True)
-    else:
-        _, data = slot_singbox_api(slot, "/proxies/" + slot["selector"], silent=True)
+    _, data = slot_singbox_api(slot, "/proxies/" + slot["selector"], silent=True, **_timeout_kw(timeout))
     tag = (data or {}).get("now")
     if not tag or not _warp_member(tag):
         return None, None
@@ -13933,12 +13948,8 @@ def _proxy_gate_current(slot, timeout: float | None = None):
     """
     if not _is_pool_gate(slot):
         return None, None
-    if timeout is not None:
-        _, data = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                    timeout=timeout, silent=True)
-    else:
-        _, data = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                    silent=True)
+    _, data = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
+                               silent=True, **_timeout_kw(timeout))
     tag = (data or {}).get("now")
     if not tag or tag == "direct":
         return None, None
@@ -13951,12 +13962,8 @@ def _proxy_gate_nodes(slot, timeout: float | None = None):
     注意节点名与主进程池 selector 完全同名同序（同一份订阅渲染），所以
     _DEAD_NODES / _NODE_DELAYS 等池状态对它同样成立。
     """
-    if timeout is not None:
-        _, data = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                    timeout=timeout, silent=True)
-    else:
-        _, data = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                    silent=True)
+    _, data = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
+                               silent=True, **_timeout_kw(timeout))
     if not data:
         return [], None
     nodes = [x for x in (data.get("all") or []) if _is_pool_node(x)]
@@ -15156,7 +15163,8 @@ def _cool_egress_after_recheck(ip, tag, reason="transport"):
                      daemon=True, name="egress-recheck").start()
 
 
-def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None):
+def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None,
+                       lock_deadline: float | None = None):
     """挑一台当前健康、且不是刚失败那台的 sing-box，返回 (slot, tag, ip)。
 
     多端口架构下每台是独立进程、独立连接池，换端口不需要断连、不需要等
@@ -15185,7 +15193,7 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None):
             continue
         if _slot_health(s["name"])["status"] != "ok":
             continue
-        tag, ip = _slot_current(s)
+        tag, ip = _slot_current(s, **_timeout_kw(lock_deadline=lock_deadline))
         if not tag or tag in avoid:
             continue
         if ip and ip in avoid_ip_set:
@@ -15220,7 +15228,7 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None):
         gate = _proxy_gate_slot()
         if (gate is not None and gate["name"] != name
                 and _slot_health(gate["name"])["status"] == "ok"):
-            gtag, _gip = _proxy_gate_current(gate)
+            gtag, _gip = _proxy_gate_current(gate, **_timeout_kw(lock_deadline=lock_deadline))
             if gtag:
                 _PROXY_GATE_LAST_USED["ts"] = t0
                 log("· 秒切兜底：常规闸口全部不可选，第七闸口（代理池）接手"
@@ -15288,10 +15296,7 @@ def _fast_switch_to_proxy_gate(reason, cur, lock_deadline: float | None = None):
         log("· 秒切第七闸口：池健康探测未通过（%s），放弃" % pool_ok)
         return None
     old_ip = (_warp_line_ip(cur) if cur else None) or _ACTIVE_WARP_IP
-    if lock_deadline is not None:
-        ok_sw = _switch_warp(_pool_selector_name(), lock_deadline=lock_deadline)
-    else:
-        ok_sw = _switch_warp(_pool_selector_name())
+    ok_sw = _switch_warp(_pool_selector_name(), lock_deadline=lock_deadline)
     if not ok_sw:
         log("· 秒切第七闸口：翻 selector 失败")
         return None
@@ -15329,12 +15334,10 @@ def _fast_switch(reason, lock_deadline: float | None = None):
     cur = active_warp_tag()
     # 只尝试一次公平选出的健康槽。旧实现按数组顺序逐个试，既偏袒 slot-1，
     # 又会在多个 selector PUT 失败时把健康候选挨个烧一遍。
-    s, tag, ip = _pick_healthy_slot(None, {cur} if cur else None)
+    s, tag, ip = _pick_healthy_slot(None, {cur} if cur else None, lock_deadline=lock_deadline)
     if s is not None and _is_proxy_gate(s):
-        if lock_deadline is not None:
-            return _fast_switch_to_proxy_gate(reason, cur, lock_deadline=lock_deadline)
-        return _fast_switch_to_proxy_gate(reason, cur)
-    if s is not None and _switch_warp(tag, ip=ip, lock_deadline=lock_deadline):
+        return _fast_switch_to_proxy_gate(reason, cur, **_deadline_kw(lock_deadline))
+    if s is not None and _switch_warp(tag, ip=ip, **_deadline_kw(lock_deadline)):
         # 与正常换线路径同一套落地记账，缺一条就会让迟到 429 认不出「这条出口
         # 已经被换走」，于是再烧一条备用线。顺序不能变：_switch_warp 内部的
         # exit_ledger 必须读到切换**前**的 _ACTIVE_WARP_IP。
@@ -15725,10 +15728,7 @@ def _rotate_once(reason: str, request_started_at: float | None = None,
                             "switched_at": _last_rotate_ts, "line_unknown": True,
                             "ms": int((time.time() - t0) * 1000)}
                 try:
-                    if lock_deadline is not None:
-                        quick = _fast_switch(reason, lock_deadline=lock_deadline)
-                    else:
-                        quick = _fast_switch(reason)
+                    quick = _fast_switch(reason, **_deadline_kw(lock_deadline))
                 finally:
                     _SWITCH_GUARD.release()
             if quick:
@@ -16093,7 +16093,8 @@ def _slot_no_usable_gate():
 
 
 def _slot_redirect_payload(slot, cur_tag, cur_ip, reason, switched_at,
-                           avoid_until=0.0, avoid_ips=None):
+                           avoid_until=0.0, avoid_ips=None,
+                           lock_deadline: float | None = None):
     """构造槽位轮换回包：当前槽身份 + 立即重试目标 + 原端口冷却截止。"""
     payload = {"ok": reason != "too_frequent", "switched": False,
                "reason": reason,
@@ -16110,7 +16111,8 @@ def _slot_redirect_payload(slot, cur_tag, cur_ip, reason, switched_at,
         other, ttag, tip = None, None, None
     else:
         other, ttag, tip = _pick_healthy_slot(
-            slot["name"], {cur_tag} if cur_tag else None, avoid_ips)
+            slot["name"], {cur_tag} if cur_tag else None, avoid_ips,
+            lock_deadline=lock_deadline)
     if other is not None:
         payload["switched"] = True
         payload["switch_to"] = other["name"]
@@ -16154,10 +16156,7 @@ def _proxy_gate_rotate_node(slot, cur_node, reason, lock_deadline: float | None 
     / 延迟表）两边共用。
     """
     name = slot["name"]
-    if lock_deadline is not None:
-        nodes, _cur = _proxy_gate_nodes(slot, timeout=_remaining_api_timeout(lock_deadline))
-    else:
-        nodes, _cur = _proxy_gate_nodes(slot)
+    nodes, _cur = _proxy_gate_nodes(slot, **_timeout_kw(lock_deadline=lock_deadline))
     if not nodes:
         _slot_mark(name, "bad", "unreachable")
         return None
@@ -16171,26 +16170,17 @@ def _proxy_gate_rotate_node(slot, cur_node, reason, lock_deadline: float | None 
             % (reason, len(_DEAD_NODES)))
         return None
     if nxt != cur_node:
-        if lock_deadline is not None:
-            r, _ = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                    method="PUT", body={"name": nxt},
-                                    timeout=_remaining_api_timeout(lock_deadline))
-        else:
-            r, _ = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                    method="PUT", body={"name": nxt})
+        r, _ = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
+                                method="PUT", body={"name": nxt},
+                                **_timeout_kw(lock_deadline=lock_deadline))
         if r not in (200, 204):
             log("✗ 第七闸口切池节点失败 (%s): status=%s" % (nxt, r))
             return None
-        if lock_deadline is not None:
-            nap = min(0.2, max(0.0, lock_deadline - time.monotonic() - 0.1))
-            if nap > 0:
-                time.sleep(nap)
-            _, verify = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                         timeout=_remaining_api_timeout(lock_deadline), silent=True)
-        else:
-            time.sleep(0.2)
-            _, verify = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                         silent=True)
+        nap = 0.2 if lock_deadline is None else min(0.2, max(0.0, lock_deadline - time.monotonic() - 0.1))
+        if nap > 0:
+            time.sleep(nap)
+        _, verify = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
+                                     silent=True, **_timeout_kw(lock_deadline=lock_deadline))
         if (verify or {}).get("now") != nxt:
             log("✗ 第七闸口切池节点验证失败: PUT %s 但 now=%s"
                 % (nxt, (verify or {}).get("now")))
@@ -16221,10 +16211,7 @@ def _rotate_proxy_gate_once(slot, reason, request_started_at=None,
     name = slot["name"]
     with _api_lock_deadline(lock_deadline):
         _api_stats["calls"] += 1
-        if lock_deadline is not None:
-            cur_node, _cur_ip = _proxy_gate_current(slot, timeout=_remaining_api_timeout(lock_deadline))
-        else:
-            cur_node, _cur_ip = _proxy_gate_current(slot)
+        cur_node, _cur_ip = _proxy_gate_current(slot, **_timeout_kw(lock_deadline=lock_deadline))
         h = _slot_health(name)
         last_attempt = float(h.get("last_rotate_ts") or 0.0)
         # D14：借道（9router 把别的线的请求改投到本闸）：body/session 都是
@@ -16245,14 +16232,12 @@ def _rotate_proxy_gate_once(slot, reason, request_started_at=None,
             reason_out = "ok"
         # 重试目标：常规健康闸口优先（恢复即回，不在池闸上多留一秒）。
         other, ttag, tip = _pick_healthy_slot(
-            name, None, {egress_ip} if egress_ip else None)
+            name, None, {egress_ip} if egress_ip else None,
+            lock_deadline=lock_deadline)
         rotated = None
         if other is None and reason_out == "ok":
             # 没有常规闸口可回：在第七闸口自己的池里换节点。
-            if lock_deadline is not None:
-                rotated = _proxy_gate_rotate_node(slot, cur_node, reason, lock_deadline=lock_deadline)
-            else:
-                rotated = _proxy_gate_rotate_node(slot, cur_node, reason)
+            rotated = _proxy_gate_rotate_node(slot, cur_node, reason, **_deadline_kw(lock_deadline))
             if rotated:
                 _PROXY_GATE_LAST_USED["ts"] = t0
         payload = {"ok": True, "switched": False, "reason": reason_out,
@@ -16319,10 +16304,7 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
     name = slot["name"]
     with _api_lock_deadline(lock_deadline):
         _api_stats["calls"] += 1
-        if lock_deadline is not None:
-            cur_tag, cur_ip = _slot_current(slot, timeout=_remaining_api_timeout(lock_deadline))
-        else:
-            cur_tag, cur_ip = _slot_current(slot)
+        cur_tag, cur_ip = _slot_current(slot, **_timeout_kw(lock_deadline=lock_deadline))
         # 事发前先读一次该地址的实测结论。下面 _mark_warp_ip_used 会
         # forget_probe 清台账，回包/日志以前在标脏之后才读，必然是「未探」。
         verdict_before = (_probe_verdict_for_ip(cur_ip, t0)
@@ -16493,7 +16475,8 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
         try:
             out = _slot_redirect_payload(slot, cur_tag, cur_ip, reason_out,
                                          switched_at, avoid_until,
-                                         {egress_ip} if egress_ip else None)
+                                         {egress_ip} if egress_ip else None,
+                                         **_deadline_kw(lock_deadline))
         finally:
             if repair_thread is not None:
                 try:
@@ -16582,6 +16565,14 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
     def _authed(self) -> bool:
         return self.headers.get("X-Asip-Token") == _API_TOKEN
 
+    def _send_overloaded(self, req: dict, t_req: float) -> None:
+        _api_stats["api_lock_overloaded"] = _api_stats.get("api_lock_overloaded", 0) + 1
+        out = {"ok": False, "switched": False, "reason": "overloaded",
+               "line_unknown": True, "switched_at": _last_rotate_ts,
+               "retry_after_ms": 500, "ms": int((time.time() - t_req) * 1000)}
+        out.update(_rotate_trace_fields(req, out))
+        self._send(200, out)
+
     def do_GET(self):
         if self.path == "/health":
             # 4a：管理面健康快照（状态权威三件套之一）。与 /slots、/debug/state
@@ -16607,6 +16598,10 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
         self._send(200, _api_debug_state())
 
     def do_POST(self):
+        with _rotate_active_request():
+            self._do_POST_inner()
+
+    def _do_POST_inner(self):
         if self.path == "/state/unban":
             # P3 管理面：手动解封（状态权威三件套之一）。判定在
             # `asip.state_store.mgmt`，落地在本进程（持锁改内存 + 既有落盘 +
@@ -16707,12 +16702,7 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
                     borrowed=bool(req.get("borrowed")),
                     lock_deadline=lock_deadline)
             except _ApiLockTimeout:
-                _api_stats["api_lock_overloaded"] = _api_stats.get("api_lock_overloaded", 0) + 1
-                out = {"ok": False, "switched": False, "reason": "overloaded",
-                       "line_unknown": True, "switched_at": _last_rotate_ts,
-                       "retry_after_ms": 500, "ms": int((time.time() - t_req) * 1000)}
-                out.update(_rotate_trace_fields(req, out))
-                self._send(200, out)
+                self._send_overloaded(req, t_req)
                 return
             except Exception as e:
                 log(f"✗ 槽位 /rotate 异常: {e}")
@@ -16741,12 +16731,7 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
                 _as_ts(req.get("egress_since")), ban_after,
                 lock_deadline=lock_deadline)
         except _ApiLockTimeout:
-            _api_stats["api_lock_overloaded"] = _api_stats.get("api_lock_overloaded", 0) + 1
-            out = {"ok": False, "switched": False, "reason": "overloaded",
-                   "line_unknown": True, "switched_at": _last_rotate_ts,
-                   "retry_after_ms": 500, "ms": int((time.time() - t_req) * 1000)}
-            out.update(_rotate_trace_fields(req, out))
-            self._send(200, out)
+            self._send_overloaded(req, t_req)
             return
         except Exception as e:
             log(f"✗ /rotate 异常: {e}")

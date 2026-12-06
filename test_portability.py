@@ -550,3 +550,40 @@ def test_asip_cli_systemctl_scope_follows_settings(tmp_path):
     assert system_args, "system 作用域下没调用 systemctl"
     assert "--user" not in system_args, \
         f"system 作用域下仍用 --user（会静默操作不存在的单元）：{system_args[:200]}"
+
+
+def test_launch_h2v6_derives_endpoint_preserves_mode_and_reports_invalid(tmp_path):
+    """h2v6 启动应补全 endpoint_h2_v6、保留权限，并在缺失/畸形时输出可读错误且不留临时文件。"""
+    import json as _json
+    import stat
+    import subprocess
+
+    script = tmp_path / "launch.sh"
+    script.write_text((PROJECT / "deploy/usque-launch.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    script.chmod(0o755)
+    (tmp_path / "usque").write_text('#!/bin/sh\necho "$@"\n', encoding="utf-8")
+    (tmp_path / "usque").chmod(0o755)
+    (tmp_path / "ip").write_text(
+        "#!/bin/sh\nprintf '2606:4700:103::2 from :: via fe80::1 dev eth0 src 2001:db8::5\\n'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ip").chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text(_json.dumps({"endpoint_v6": "2606:4700:103::2", "endpoint_h2_v6": ""}), encoding="utf-8")
+    cfg.chmod(0o640)
+    ok_res = subprocess.run([str(script), "1090", "h2v6"], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, check=True)
+    assert "--http2 -6" in ok_res.stdout
+    assert _json.loads(cfg.read_text(encoding="utf-8"))["endpoint_h2_v6"] == "2606:4700:103::2"
+    assert stat.S_IMODE(cfg.stat().st_mode) == 0o640
+
+    for bad_data in ({}, {"endpoint_v6": "not-an-ipv6"}):
+        cfg.write_text(_json.dumps(bad_data), encoding="utf-8")
+        bad_res = subprocess.run([str(script), "1090", "h2v6"], cwd=tmp_path, env=env,
+                                 capture_output=True, text=True)
+        assert bad_res.returncode != 0
+        assert "usque-launch :1090" in bad_res.stderr
+        assert "Traceback" not in bad_res.stderr
+        assert not list(tmp_path.glob(".config.*"))

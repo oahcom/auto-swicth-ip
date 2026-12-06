@@ -824,3 +824,59 @@ def test_bounded_pool_rejects_after_shutdown_without_leaking_semaphore():
         assert pool.stats()["available"] == 2
     finally:
         pool.shutdown(wait=False)
+
+
+def test_rotate_slot_overloaded_returns_200_line_unknown_and_counts(monkeypatch):
+    """slot 路径 _ApiLockTimeout 必须与主路径一致：返回 HTTP 200 overloaded + 计数。"""
+    before = d._api_stats.get("api_lock_overloaded", 0)
+    monkeypatch.setattr(d, "_slot_by_proxy_url", lambda url: {"name": "slot-1", "port": 7890})
+    monkeypatch.setattr(d, "_rotate_slot_once", lambda *a, **kw: (_ for _ in ()).throw(d._ApiLockTimeout()))
+    status, body = _post_rotate(monkeypatch, {"reason": "rate429", "egress_proxy_url": "http://127.0.0.1:7890"})
+    assert status == 200, (status, body)
+    assert body["ok"] is False and body["switched"] is False, body
+    assert body["reason"] == "overloaded" and body["line_unknown"] is True, body
+    assert body["retry_after_ms"] == 500, body
+    assert d._api_stats.get("api_lock_overloaded", 0) == before + 1
+
+
+def test_pick_healthy_slot_propagates_lock_deadline(monkeypatch):
+    """_pick_healthy_slot 必须把 lock_deadline 透传给 _slot_current 与 _proxy_gate_current。"""
+    timeouts = []
+    slots = [
+        {"name": "slot-1", "port": 7890, "selector": "s1"},
+        {"name": "slot-7", "port": 7896, "kind": "proxy", "selector": "proxy", "pool_selector": "proxy"},
+    ]
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_slot_health", lambda name: {"status": "ok"})
+    monkeypatch.setattr(d, "_slot_serving_name", lambda: None)
+    def fake_api(slot, path, method="GET", body=None, timeout=3, silent=False):
+        timeouts.append((slot["name"], timeout))
+        if slot["name"] == "slot-7":
+            return 200, {"now": "node-a"}
+        return 200, {"now": None}
+    monkeypatch.setattr(d, "slot_singbox_api", fake_api)
+    gate, gtag, gip = d._pick_healthy_slot(None, lock_deadline=time.monotonic() + 0.4)
+    assert gate["name"] == "slot-7" and gtag == "node-a" and gip is None
+    assert len(timeouts) == 3
+    assert all(0.05 < t <= 0.4 for _, t in timeouts), timeouts
+
+
+def test_proxy_gate_rotate_node_respects_lock_deadline(monkeypatch):
+    """_proxy_gate_rotate_node 必须在 lock_deadline 内约束所有 slot_singbox_api 超时。"""
+    timeouts = []
+    slot = {"name": "slot-7", "port": 7896, "kind": "proxy", "pool_selector": "proxy"}
+    def fake_api(s, path, method="GET", body=None, timeout=3, silent=False):
+        timeouts.append((method, timeout))
+        if method == "GET":
+            return 200, {"all": ["node-a", "node-b"], "now": "node-b"}
+        return 200, {}
+    monkeypatch.setattr(d, "slot_singbox_api", fake_api)
+    monkeypatch.setattr(d, "_is_pool_node", lambda x: x.startswith("node-"))
+    monkeypatch.setattr(d, "pick_next_node", lambda *a, **k: "node-b")
+    monkeypatch.setattr(d, "_cool_down_node", lambda *a, **k: None)
+    monkeypatch.setattr(d, "update_node_info_async", lambda *a, **k: None)
+    monkeypatch.setattr(d.time, "sleep", lambda *a, **k: None)
+    nxt = d._proxy_gate_rotate_node(slot, "node-a", "rate429", lock_deadline=time.monotonic() + 0.45)
+    assert nxt == "node-b"
+    assert len(timeouts) == 3
+    assert all(0.05 < t <= 0.45 for _, t in timeouts), timeouts

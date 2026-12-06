@@ -53,7 +53,43 @@ esac
 # Keep the v4 H2 endpoint untouched: it remains the route fallback when IPv6
 # source addressing is unavailable.
 if [ "$want" = h2v6 ]; then
-    python3 -c 'import ipaddress,json,os,tempfile; p="config.json"; d=json.load(open(p,encoding="utf-8")); v=d.get("endpoint_h2_v6") or d.get("endpoint_v6"); ipaddress.IPv6Address(v); d["endpoint_h2_v6"]=v; fd,t=tempfile.mkstemp(prefix=".config.",dir="."); f=os.fdopen(fd,"w",encoding="utf-8"); json.dump(d,f,indent=2); f.write("\n"); f.close(); os.chmod(t,os.stat(p).st_mode); os.replace(t,p)'
+    python3 - "$port" <<'PY'
+import ipaddress, json, os, stat, sys, tempfile
+
+port = sys.argv[1]
+p = "config.json"
+tmp = None
+try:
+    st = os.stat(p)
+    with open(p, encoding="utf-8") as f:
+        d = json.load(f)
+    v = (d.get("endpoint_h2_v6") or d.get("endpoint_v6") or "").strip()
+    if not v:
+        raise ValueError("missing both endpoint_h2_v6 and endpoint_v6")
+    ipaddress.IPv6Address(v)
+    if d.get("endpoint_h2_v6") == v:
+        sys.exit(0)
+    d["endpoint_h2_v6"] = v
+    fd, tmp = tempfile.mkstemp(prefix=".config.", dir=".")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(d, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except PermissionError:
+        pass
+    os.replace(tmp, p)
+    tmp = None
+except Exception as e:
+    if tmp is not None:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    print(f"✗ usque-launch :{port} 无法补全 endpoint_h2_v6 ({os.path.abspath(p)}): {e}", file=sys.stderr)
+    sys.exit(1)
+PY
 fi
 # 一行写进 journal：事后要判断"这条线当时走的是哪种承载"，只看这个。
 echo "usque-launch :$port 期望=${2:-default} 实走=$want" >&2

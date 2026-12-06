@@ -5379,3 +5379,34 @@ def test_free_usage_limit_quota_triggers_ip_refresh(monkeypatch):
     assert daemon._warp_ip_needs_refresh("2001:db8::1", now, "WARP-H2-TEST") is True
     assert daemon._warp_ip_refresh_reason("2001:db8::1", now, "WARP-H2-TEST") == "模型层 quota"
     assert daemon._probe_ttl("quota", 43103) >= 43103
+
+
+def test_check_9router_outbound_proxy_still_repairs_pool_when_all_dead_fallback(monkeypatch):
+    """移除全局 outboundProxy 降级后，_ALL_DEAD_FALLBACK=True 也不得跳过 opencode proxyPool URL 校验。"""
+    import json as _json
+    import sqlite3 as _sqlite3
+
+    conn = _sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, data TEXT)")
+    conn.execute("CREATE TABLE proxyPools (id TEXT PRIMARY KEY, data TEXT)")
+    conn.execute(
+        "INSERT INTO settings(id, data) VALUES(1, ?)",
+        (_json.dumps({"providerStrategies": {daemon.OPENCODE_FREE_PROVIDER: {"proxyPoolId": "pool-1"}}}),),
+    )
+    conn.execute(
+        "INSERT INTO proxyPools(id, data) VALUES('pool-1', ?)",
+        (_json.dumps({"proxyUrl": "http://127.0.0.1:9999"}),),
+    )
+    conn.commit()
+
+    monkeypatch.setattr(daemon, "_ALL_DEAD_FALLBACK", True)
+    monkeypatch.setattr(daemon, "_get_db", lambda: conn)
+    monkeypatch.setattr(daemon, "_expected_proxy_url", lambda: "http://127.0.0.1:7890")
+    monkeypatch.setattr(daemon, "check_9router_health", lambda: True)
+
+    try:
+        assert daemon.check_9router_outbound_proxy() is True
+        repaired = _json.loads(conn.execute("SELECT data FROM proxyPools WHERE id='pool-1'").fetchone()[0])
+        assert repaired["proxyUrl"] == "http://127.0.0.1:7890", repaired
+    finally:
+        conn.close()
