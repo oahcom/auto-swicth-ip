@@ -14299,7 +14299,7 @@ def _slot_begin_repair(name, reason=None):
         return True
 
 
-def _slot_mark(name, status, verdict=None):
+def _slot_mark(name, status, verdict=None, save=True):
     # 必须保留 switched_at/tag/egress：它们不是状态，是「这条请求发出后是否
     # 已经换过线」的事实；每次 mark 都重建 dict 会把事实清空，于是迟到 429
     # 再次变成无法识别，刚修好的线被反复记脏。
@@ -14312,7 +14312,8 @@ def _slot_mark(name, status, verdict=None):
         log("· 槽位 %s 状态 %s → %s%s"
             % (name, prev or "unknown", status,
                ("（%s）" % verdict) if verdict else ""))
-    _save_slot_health()
+    if save:
+        _save_slot_health()
 
 
 def _slot_serving_name():
@@ -14357,39 +14358,56 @@ def assign_consumer_slots(force=False):
                 # （选槽排序的第二判据）。命中 30s 探测缓存则不重复烧额度。
                 with _SLOT_STATE_LOCK:
                     h["probe_try_ts"] = time.time()
+                    probe_gen = int(h.get("probe_gen") or 0) + 1
+                    h["probe_gen"] = probe_gen
                     prev_switched_at = float(h.get("switched_at") or 0.0)
                 probed = _probe_line_for_slots(tag, ip)
                 verdict = (probed or {}).get("verdict")
                 if verdict == "OK":
+                    updated = False
                     with _SLOT_STATE_LOCK:
                         cur_h = _slot_health(name)
-                        if (cur_h.get("status") != "repairing"
+                        if (cur_h.get("status") in ("ok", "unknown")
+                                and cur_h.get("probe_gen") == probe_gen
                                 and float(cur_h.get("switched_at") or 0.0) == prev_switched_at
                                 and (not cur_h.get("tag") or cur_h.get("tag") == tag)):
                             if tag:
                                 cur_h["tag"] = tag
                             if ip:
                                 cur_h["egress"] = ip
-                            _slot_mark(name, "ok")
+                            _slot_mark(name, "ok", save=False)
                             _slot_note_probe(name, probed)
+                            updated = True
+                    if updated:
+                        _save_slot_health()
                     continue
                 if verdict in ("quota", "flagged"):
                     # 上游明确拒绝：这条线此刻不可用，交给下面 claim 换一条。
+                    updated = False
                     with _SLOT_STATE_LOCK:
                         cur_h = _slot_health(name)
-                        if (cur_h.get("status") != "repairing"
+                        if (cur_h.get("status") in ("ok", "unknown")
+                                and cur_h.get("probe_gen") == probe_gen
                                 and float(cur_h.get("switched_at") or 0.0) == prev_switched_at
                                 and (not cur_h.get("tag") or cur_h.get("tag") == tag)):
-                            _slot_mark(name, "bad", verdict)
+                            _slot_mark(name, "bad", verdict, save=False)
+                            updated = True
+                    if updated:
+                        _save_slot_health()
                     continue
                 # unreachable：12s 内没拿到结论，慢线握手超时也会这样。不足以
                 # 判死，保留原状态，60s 后再试。
+                updated = False
                 with _SLOT_STATE_LOCK:
                     cur_h = _slot_health(name)
                     if (cur_h.get("status") == "unknown"
+                            and cur_h.get("probe_gen") == probe_gen
                             and float(cur_h.get("switched_at") or 0.0) == prev_switched_at
                             and (not cur_h.get("tag") or cur_h.get("tag") == tag)):
-                        _slot_mark(name, "bad", verdict or "no_verdict")
+                        _slot_mark(name, "bad", verdict or "no_verdict", save=False)
+                        updated = True
+                if updated:
+                    _save_slot_health()
                 continue
             continue
         pick, ip2 = _slot_claim(s)

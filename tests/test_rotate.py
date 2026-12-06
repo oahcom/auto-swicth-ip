@@ -1235,6 +1235,22 @@ def test_assign_consumer_slots_ok_probe_discards_stale_result_on_concurrent_rota
     assert health2["slot-2"]["switched_at"] == 200.0
     assert "probe_sec" not in health2["slot-2"]
 
+    # Case 3: 探测期间并发标 bad，迟到 OK 不得把 bad 覆写回 ok
+    health3 = {"slot-2": {"status": "unknown", "tag": None, "egress": None, "switched_at": 100.0}}
+    monkeypatch.setattr(d, "_SLOT_HEALTH", health3)
+
+    def _probe_triggers_bad(tag, ip):
+        d._slot_mark("slot-2", "bad", "probe_fail")
+        return {"verdict": "OK", "sec": 0.18}
+
+    monkeypatch.setattr(d, "_probe_line_for_slots", _probe_triggers_bad)
+    d.assign_consumer_slots(force=False)
+    assert health3["slot-2"]["status"] == "bad"
+    assert health3["slot-2"]["verdict"] == "probe_fail"
+    assert health3["slot-2"]["tag"] is None
+    assert health3["slot-2"]["egress"] is None
+    assert "probe_sec" not in health3["slot-2"]
+
 
 def test_note_client_gone_thread_safe_and_rate_limited(monkeypatch):
     """[P1-1] _note_client_gone 并发下不得丢计数，且 60s 窗内只打一次限流日志。"""
