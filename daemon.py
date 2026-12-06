@@ -7,7 +7,7 @@ auto-switch-ip daemon v2 - 加固版
   2. 每 30 秒主动轮换节点（IP 快速洗换）
   3. 节点延迟测试，过滤死节点（并发 10 个，10s 超时）
   4. sing-box watchdog（Clash API 200 黄金标准）
-  5. 9router outboundProxyUrl 检查 + 自动修复
+  5. 多端口 sing-box 槽位健康检查 + 自动修复
   6. 订阅过期检测 + 自动刷新
   7. 所有节点全死 -> 记录全节点不可用状态（_ALL_DEAD_FALLBACK）并告警
   8. node|IP|地区 映射存储与展示
@@ -1787,10 +1787,10 @@ def _cleanup_atexit():
             srv.server_close()
         except Exception:
             pass
-    _ROTATE_DRAIN_EVENT.wait(timeout=1.5)
+    rot_drained = _ROTATE_DRAIN_EVENT.wait(timeout=1.5)
     _health_pool.shutdown(wait=False)
     _io_pool.shutdown(wait=False)
-    drained = True
+    drained = bool(rot_drained)
     for _pool in (_health_pool, _io_pool):
         if hasattr(_pool, "drain") and not _pool.drain(timeout=1.0):
             drained = False
@@ -9732,16 +9732,38 @@ def _proxy_pool_healthy(sample: int = 3, nodes: list[str] | None = None,
         except Exception:
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(
-            max_workers=len(picked), thread_name_prefix="pool-probe") as ex:
+    ex = concurrent.futures.ThreadPoolExecutor(
+        max_workers=len(picked), thread_name_prefix="pool-probe")
+    try:
         futs = [ex.submit(_probe, n) for n in picked]
-        for f in futs:
-            try:
-                if f.result() is not None:
-                    return True
-            except Exception as e:
-                log(f"  ✗ 池探测异常: {e}")
-                continue
+        if lock_deadline is None:
+            for f in concurrent.futures.as_completed(futs):
+                try:
+                    if f.result() is not None:
+                        return True
+                except Exception as e:
+                    log(f"  ✗ 池探测异常: {e}")
+                    continue
+        else:
+            pending = set(futs)
+            while pending:
+                rem = lock_deadline - time.monotonic()
+                if rem <= 0.05:
+                    raise _ApiLockTimeout()
+                done, pending = concurrent.futures.wait(
+                    pending, timeout=rem,
+                    return_when=concurrent.futures.FIRST_COMPLETED)
+                if not done:
+                    raise _ApiLockTimeout()
+                for f in done:
+                    try:
+                        if f.result() is not None:
+                            return True
+                    except Exception as e:
+                        log(f"  ✗ 池探测异常: {e}")
+                        continue
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     # 采样全失败 = 池不可用。缺这一行时函数隐式返回 None，而调用方判
     # `is False`（None = 查询失败，不得据此判定不可用）→ 池全死却永不切回
     # WARP，正是 INC-002 的失败模式：故障态伪装成未知态。
@@ -9949,7 +9971,7 @@ def _fallback_to_proxy(active: dict | None, old_ip: str | None, now: float,
         return _restart_warp_inplace(active, old_ip)
     if not _switch_warp("proxy", **_deadline_kw(lock_deadline)):
         log("  ✗ 切轮换池失败，退回原地重连")
-        if active is None:
+        if active is None or lock_deadline is not None:
             return False
         return _restart_warp_inplace(active, old_ip)
     # 用切换生效时刻，不用调用方传入的 now：reconnect_warp 的 now 取自探测/重启
@@ -11852,7 +11874,7 @@ def _clash_api() -> tuple[str, str] | None:
 
 
 def reload_singbox_config(path: str | None = None, slot: dict | None = None) -> bool:
-    """用 Clash API 热重载配置：不杀进程、不关端口、不禁用 outboundProxyUrl。
+    """用 Clash API 热重载配置：不杀进程、不关端口、不中断在途连接。
 
     实测 sing-box 1.13.0（本机，2026-11-09）：
       PUT /configs?force=true  → 204，耗时 0.01s，50ms 粒度探测 7890 全程 0 次失败。
@@ -13610,6 +13632,7 @@ _api_stats = {"calls": 0, "switched": 0, "coalesced": 0, "retired": 0,
               "too_frequent": 0, "no_standby": 0, "failed": 0, "line_ok": 0,
               "divergence": 0, "borrowed": 0, "stale_ok_pick": 0,
               "deferred_429": 0, "recheck_err": 0, "recheck_ok": 0, "recheck_bad": 0, "api_lock_overloaded": 0}
+_API_STATS_COUNTER_KEYS = frozenset(_api_stats.keys())
 
 
 def _api_stats_inc(key: str, delta: int = 1) -> None:
@@ -15928,11 +15951,12 @@ def _api_debug_state() -> dict:
         "stats": stats_snap,
         # M10：stats 是跨重启累计口径；stats_boot = stats - 启动合并时的基线
         # （_API_STATS_BASELINE，见 _load_api_stats_boot）= 本次运行新增。
-        # 只取数值键；persisted_at / client_gone 这类非累计键不在基线里，
-        # client_gone 本身就是本次运行的绝对值，原样带出即可。
+        # 仅对累计计数器白名单键做差值；persisted_at / client_gone 等非累计键
+        # 保留在 stats 中，不参与 stats_boot 差值计算。
         "stats_boot": {k: v - _API_STATS_BASELINE.get(k, 0)
                        for k, v in stats_snap.items()
-                       if isinstance(v, (int, float)) and not isinstance(v, bool)},
+                       if k in _API_STATS_COUNTER_KEYS
+                       and isinstance(v, (int, float)) and not isinstance(v, bool)},
         "all_dead_fallback": all_dead_snap,
         "slots": _slot_snapshot(),
         "probe_divergence": list(_PROBE_DIVERGENCE[-10:]),
@@ -16111,6 +16135,7 @@ def _api_state_unban(req: dict) -> dict:
             "audit": audit}
 
 
+_CLIENT_GONE_LOCK = threading.Lock()
 _CLIENT_GONE = {"count": 0, "last_log": 0.0, "last_switched": 0}
 
 
@@ -16123,13 +16148,18 @@ def _note_client_gone(result: dict) -> None:
     补写那一次同样会炸，栈打穿之后日志里就只剩下 Broken pipe 这一种声音，
     真正的故障反而被淹掉。
     """
-    _CLIENT_GONE["count"] += 1
-    _CLIENT_GONE["last_switched"] = 1 if result.get("switched") else 0
-    _api_stats_set("client_gone", _CLIENT_GONE["count"])
     now = time.time()
-    if now - _CLIENT_GONE["last_log"] >= 60:
-        _CLIENT_GONE["last_log"] = now
-        log(f"· /rotate 回传超时累计 {_CLIENT_GONE['count']} 次；"
+    should_log = False
+    with _CLIENT_GONE_LOCK:
+        _CLIENT_GONE["count"] += 1
+        _CLIENT_GONE["last_switched"] = 1 if result.get("switched") else 0
+        count = _CLIENT_GONE["count"]
+        _api_stats_set("client_gone", count)
+        if now - _CLIENT_GONE["last_log"] >= 60:
+            _CLIENT_GONE["last_log"] = now
+            should_log = True
+    if should_log:
+        log(f"· /rotate 回传超时累计 {count} 次；"
             f"本次已换线 switched={bool(result.get('switched'))} "
             f"reason={result.get('reason')} ms={result.get('ms')}"
             f"（换线生效，只是没人收响应）")
@@ -16619,6 +16649,34 @@ def _rotate_trace_fields(req: dict, payload: dict) -> dict:
             "offending_verdict": verdict, "reported_egress": reported}
 
 
+def _pick_healthy_slot_mem_only(exclude_name: str | None = None) -> dict | None:
+    """纯内存挑一台 status=='ok' 且非 exclude_name 的备槽（不碰 Clash API 与 _API_LOCK）。"""
+    slots = consumer_slots()
+    if not slots:
+        return None
+    with _SLOT_STATE_LOCK:
+        ok_names = {
+            name for name, h in _SLOT_HEALTH.items()
+            if isinstance(h, dict) and h.get("status") == "ok"
+        }
+    if not ok_names:
+        return None
+    n = len(slots)
+    start = int(_SLOT_REDIRECT_RR.get("index", 0)) % n
+    for off in range(n):
+        s = slots[(start + off) % n]
+        name = s.get("name")
+        if name == exclude_name or name not in ok_names or _is_pool_gate(s):
+            continue
+        return {"name": name, "port": s["port"]}
+    gate = _proxy_gate_slot()
+    if gate is not None:
+        gname = gate.get("name")
+        if gname != exclude_name and gname in ok_names:
+            return {"name": gname, "port": gate["port"]}
+    return None
+
+
 class _RotateHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "asip/1"
@@ -16644,10 +16702,17 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_overloaded(self, req: dict, t_req: float) -> None:
         _api_stats_inc("api_lock_overloaded")
+        cur_slot = (_slot_by_proxy_url(req.get("egress_proxy_url"))
+                    if isinstance(req, dict) else None)
+        exclude_name = cur_slot["name"] if cur_slot is not None else None
+        other = _pick_healthy_slot_mem_only(exclude_name)
         out = {"ok": False, "switched": False, "reason": "overloaded",
                "line_unknown": True, "switched_at": _last_rotate_ts,
-               "retry_after_ms": 500, "ms": int((time.time() - t_req) * 1000)}
-        out.update(_rotate_trace_fields(req, out))
+               "retry_after_ms": 500,
+               "switch_to": other["name"] if other is not None else None,
+               "switch_to_url": (("http://127.0.0.1:%d" % other["port"])
+                                 if other is not None else None),
+               "ms": int((time.time() - t_req) * 1000)}
         if not self._send(200, out):
             _note_client_gone(out)
 
@@ -16762,7 +16827,7 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
         # 缺失时不伪造精确封禁（返回 None → 60s 默认窗，见函数注释）。
         ban_after = _rotate_ban_after_from_req(req)
         t_req = time.time()
-        lock_deadline = time.monotonic() + 1.5
+        lock_deadline = time.monotonic() + 1.0
         # 多端口：带 egress_proxy_url 的请求按端口定位槽位，走独立 sing-box 路径。
         # 每台 sing-box 独立连接池，9router 轮询，429 时后台修那台，立即返回
         # 让 9router 重连到别的端口。不走下面的单主出口逻辑。
@@ -16996,6 +17061,7 @@ def _start_rotate_server() -> None:
 
     class _Srv(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = True
+        request_queue_size = 64
 
     try:
         srv = _Srv(path, _RotateHandler)
