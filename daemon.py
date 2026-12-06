@@ -14355,26 +14355,41 @@ def assign_consumer_slots(force=False):
             if h["status"] == "unknown" or _slot_should_probe(name):
                 # 两件事一起做：确认这条线此刻真能服务，并把延迟读数写进状态表
                 # （选槽排序的第二判据）。命中 30s 探测缓存则不重复烧额度。
-                h["probe_try_ts"] = time.time()
+                with _SLOT_STATE_LOCK:
+                    h["probe_try_ts"] = time.time()
+                    prev_switched_at = float(h.get("switched_at") or 0.0)
                 probed = _probe_line_for_slots(tag, ip)
                 verdict = (probed or {}).get("verdict")
                 if verdict == "OK":
                     with _SLOT_STATE_LOCK:
-                        if tag:
-                            h["tag"] = tag
-                        if ip:
-                            h["egress"] = ip
-                    _slot_mark(name, "ok")
-                    _slot_note_probe(name, probed)
+                        cur_h = _slot_health(name)
+                        if (cur_h.get("status") != "repairing"
+                                and float(cur_h.get("switched_at") or 0.0) == prev_switched_at
+                                and (not cur_h.get("tag") or cur_h.get("tag") == tag)):
+                            if tag:
+                                cur_h["tag"] = tag
+                            if ip:
+                                cur_h["egress"] = ip
+                            _slot_mark(name, "ok")
+                            _slot_note_probe(name, probed)
                     continue
                 if verdict in ("quota", "flagged"):
                     # 上游明确拒绝：这条线此刻不可用，交给下面 claim 换一条。
-                    _slot_mark(name, "bad", verdict)
+                    with _SLOT_STATE_LOCK:
+                        cur_h = _slot_health(name)
+                        if (cur_h.get("status") != "repairing"
+                                and float(cur_h.get("switched_at") or 0.0) == prev_switched_at
+                                and (not cur_h.get("tag") or cur_h.get("tag") == tag)):
+                            _slot_mark(name, "bad", verdict)
                     continue
                 # unreachable：12s 内没拿到结论，慢线握手超时也会这样。不足以
                 # 判死，保留原状态，60s 后再试。
-                if h["status"] == "unknown":
-                    _slot_mark(name, "bad", verdict or "no_verdict")
+                with _SLOT_STATE_LOCK:
+                    cur_h = _slot_health(name)
+                    if (cur_h.get("status") == "unknown"
+                            and float(cur_h.get("switched_at") or 0.0) == prev_switched_at
+                            and (not cur_h.get("tag") or cur_h.get("tag") == tag)):
+                        _slot_mark(name, "bad", verdict or "no_verdict")
                 continue
             continue
         pick, ip2 = _slot_claim(s)

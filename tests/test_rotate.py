@@ -1192,6 +1192,50 @@ def test_assign_consumer_slots_ok_probe_backfills_tag_and_egress(monkeypatch):
     assert health["slot-2"]["egress"] == "2a09:bac5:2::2"
 
 
+def test_assign_consumer_slots_ok_probe_discards_stale_result_on_concurrent_rotate(monkeypatch):
+    """复探 I/O 期间若并发 /rotate 标 repairing 或换线，迟到的 OK 探测结果必须被丢弃。"""
+    slot = {"name": "slot-2", "port": 7892, "api_port": 9092}
+    monkeypatch.setattr(d, "consumer_slots", lambda: [slot])
+    monkeypatch.setattr(d, "_slot_serving_name", lambda: "slot-1")
+    monkeypatch.setattr(d, "active_warp_tag", lambda: "warp-1")
+    monkeypatch.setattr(d, "_is_pool_gate", lambda s: False)
+    monkeypatch.setattr(d, "_slot_current", lambda s: ("warp-old", "2a09:bac5:1::1"))
+    monkeypatch.setattr(d, "_warp_ip_is_blocked", lambda ip: False)
+    monkeypatch.setattr(d, "_save_slot_health", lambda: None)
+
+    # Case 1: 探测期间并发标 repairing，迟到 OK 不得把 status 改回 ok 或覆写 tag/egress
+    health1 = {"slot-2": {"status": "unknown", "tag": None, "egress": None, "switched_at": 100.0}}
+    monkeypatch.setattr(d, "_SLOT_HEALTH", health1)
+
+    def _probe_triggers_repairing(tag, ip):
+        d._slot_mark("slot-2", "repairing", "rate429")
+        return {"verdict": "OK", "sec": 0.15}
+
+    monkeypatch.setattr(d, "_probe_line_for_slots", _probe_triggers_repairing)
+    d.assign_consumer_slots(force=False)
+    assert health1["slot-2"]["status"] == "repairing"
+    assert health1["slot-2"]["tag"] is None
+    assert health1["slot-2"]["egress"] is None
+    assert "probe_sec" not in health1["slot-2"]
+
+    # Case 2: 探测期间并发 _slot_note_switch 换到新线，迟到旧线 OK 不得把 tag/egress 覆写回旧值
+    health2 = {"slot-2": {"status": "unknown", "tag": "warp-old", "egress": "2a09:bac5:1::1", "switched_at": 100.0}}
+    monkeypatch.setattr(d, "_SLOT_HEALTH", health2)
+
+    def _probe_triggers_switch(tag, ip):
+        d._slot_note_switch(slot, "warp-old", "2a09:bac5:1::1", "warp-new", "2a09:bac5:9::9", 200.0)
+        d._slot_mark("slot-2", "ok")
+        return {"verdict": "OK", "sec": 0.25}
+
+    monkeypatch.setattr(d, "_probe_line_for_slots", _probe_triggers_switch)
+    d.assign_consumer_slots(force=False)
+    assert health2["slot-2"]["status"] == "ok"
+    assert health2["slot-2"]["tag"] == "warp-new"
+    assert health2["slot-2"]["egress"] == "2a09:bac5:9::9"
+    assert health2["slot-2"]["switched_at"] == 200.0
+    assert "probe_sec" not in health2["slot-2"]
+
+
 def test_note_client_gone_thread_safe_and_rate_limited(monkeypatch):
     """[P1-1] _note_client_gone 并发下不得丢计数，且 60s 窗内只打一次限流日志。"""
     import threading
