@@ -393,10 +393,12 @@ def _post_rotate(monkeypatch, payload, token="tok"):
 
     tmpdir = tempfile.mkdtemp(prefix="asip-test-")
     sock = os.path.join(tmpdir, "rotate.sock")
-    srv = _Srv(sock, d._RotateHandler)
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
+    srv = None
+    t = None
     try:
+        srv = _Srv(sock, d._RotateHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
         conn = http.client.HTTPConnection("localhost", timeout=10)
         conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.sock.connect(sock)
@@ -408,9 +410,11 @@ def _post_rotate(monkeypatch, payload, token="tok"):
         conn.close()
         return out
     finally:
-        srv.shutdown()
-        t.join(timeout=2)
-        srv.server_close()
+        if srv is not None:
+            if t is not None and t.is_alive():
+                srv.shutdown()
+                t.join(timeout=2)
+            srv.server_close()
         try:
             os.unlink(sock)
         except OSError:
@@ -1167,3 +1171,222 @@ def test_api_debug_state_stats_boot_only_diffs_counter_keys(monkeypatch):
     assert st["stats_boot"]["calls"] == 5
     assert "client_gone" not in st["stats_boot"]
     assert "persisted_at" not in st["stats_boot"]
+
+
+def test_pick_healthy_slot_mem_only_advances_rr_cursor_concurrently(monkeypatch):
+    """[A-P1-1] _pick_healthy_slot_mem_only 连续与并发调用必须原子推进 RR 游标并均匀分流。"""
+    import collections, threading
+
+    slots = [
+        {"name": "slot-1", "port": 7890, "api_port": 9090},
+        {"name": "slot-2", "port": 7892, "api_port": 9092},
+        {"name": "slot-3", "port": 7893, "api_port": 9093},
+        {"name": "slot-4", "port": 7894, "api_port": 9094},
+    ]
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_proxy_gate_slot", lambda: None)
+    monkeypatch.setattr(d, "_SLOT_REDIRECT_RR", {"index": 0})
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok"},
+        "slot-2": {"status": "ok"},
+        "slot-3": {"status": "ok"},
+        "slot-4": {"status": "ok"},
+    })
+
+    seq = [d._pick_healthy_slot_mem_only("slot-1")["name"] for _ in range(6)]
+    assert seq == ["slot-2", "slot-3", "slot-4", "slot-2", "slot-3", "slot-4"]
+
+    monkeypatch.setattr(d, "_SLOT_REDIRECT_RR", {"index": 0})
+    picked = []
+    picked_lock = threading.Lock()
+
+    def worker():
+        local = [d._pick_healthy_slot_mem_only("slot-1")["name"] for _ in range(15)]
+        with picked_lock:
+            picked.extend(local)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    counts = collections.Counter(picked)
+    assert counts == {"slot-2": 40, "slot-3": 40, "slot-4": 40}
+
+
+def test_fallback_to_proxy_cooldown_port_open_respects_lock_deadline(monkeypatch):
+    """[A-P1-2] _fallback_to_proxy 冷却分支的 _port_open 必须遵守 lock_deadline 并在超预算时抛 _ApiLockTimeout。"""
+    import pytest
+
+    monkeypatch.setattr(d, "_warp", lambda: {
+        "socks_host": "127.0.0.1",
+        "proxy_fallback_enabled": True,
+        "proxy_fallback_cooldown_sec": 300,
+        "members": [
+            {"tag": "WARP-CF-1", "port": 1081},
+            {"tag": "WARP-CF-2", "port": 1082},
+            {"tag": "WARP-CF-3", "port": 1083},
+        ],
+    })
+    now = time.time()
+    monkeypatch.setattr(d, "_load_proxy_fallback_ts", lambda: now - 10)
+
+    # 情况 1：预算已不足（<= 0.05），不应调用 create_connection，直接抛 _ApiLockTimeout
+    calls = []
+    def fail_connect(addr, timeout=None):
+        calls.append((addr, timeout))
+        raise AssertionError("should not attempt socket connect when deadline already expired")
+
+    monkeypatch.setattr(d.socket, "create_connection", fail_connect)
+    with pytest.raises(d._ApiLockTimeout):
+        d._fallback_to_proxy({"tag": "WARP-CF-1", "port": 1081}, "2a09::1", now,
+                             lock_deadline=time.monotonic() + 0.01)
+    assert calls == []
+
+    # 情况 2：首个不可达端口吃光预算后，立即抛 _ApiLockTimeout，绝不继续拖慢后续成员
+    seen_timeouts = []
+    def slow_timeout_connect(addr, timeout=None):
+        seen_timeouts.append((addr[1], timeout))
+        time.sleep(min(timeout or 0.5, 0.25))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(d.socket, "create_connection", slow_timeout_connect)
+    t0 = time.monotonic()
+    with pytest.raises(d._ApiLockTimeout):
+        d._fallback_to_proxy({"tag": "WARP-CF-1", "port": 1081}, "2a09::1", now,
+                             lock_deadline=t0 + 0.18)
+    elapsed = time.monotonic() - t0
+    assert len(seen_timeouts) == 1
+    assert seen_timeouts[0][0] == 1082
+    assert seen_timeouts[0][1] <= 0.18
+    assert elapsed < 0.8
+
+
+def test_rotate_server_drain_covers_get_post_and_thread_spawn_window(monkeypatch):
+    """[A-P1-3] _RotateServer 请求级计数覆盖 GET/POST、线程启动前窗口与线程创建失败回滚。"""
+    import http.client, json, os, socket, tempfile, threading
+    import pytest
+
+    monkeypatch.setattr(d, "_API_TOKEN", "tok")
+    monkeypatch.setattr(d, "_ROTATE_ACTIVE_COUNT", 0)
+    d._ROTATE_DRAIN_EVENT.set()
+
+    get_entered = threading.Event()
+    post_entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_health():
+        get_entered.set()
+        release.wait(timeout=3.0)
+        return {"ok": True}
+
+    def blocked_rotate(*a, **k):
+        post_entered.set()
+        release.wait(timeout=3.0)
+        return {"ok": True, "switched": False, "reason": "noop"}
+
+    monkeypatch.setattr(d, "_api_health_snapshot", blocked_health)
+    monkeypatch.setattr(d, "_rotate_once", blocked_rotate)
+    monkeypatch.setattr(d, "_rotate_trace_fields", lambda req, res: {})
+
+    tmpdir = tempfile.mkdtemp(prefix="asip-drain-")
+    sock = os.path.join(tmpdir, "rotate.sock")
+    srv = None
+    srv_thread = None
+    try:
+        srv = d._RotateServer(sock, d._RotateHandler)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+
+        results = {}
+
+        def do_req(key, method, path, body=None):
+            conn = http.client.HTTPConnection("localhost", timeout=5)
+            conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.sock.connect(sock)
+            headers = {"X-Asip-Token": "tok"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            results[key] = (resp.status, json.loads(resp.read()))
+            conn.close()
+
+        t_get = threading.Thread(target=do_req, args=("get", "GET", "/health"))
+        t_post = threading.Thread(target=do_req, args=("post", "POST", "/rotate", "{}"))
+        t_get.start()
+        t_post.start()
+
+        assert get_entered.wait(timeout=3.0)
+        assert post_entered.wait(timeout=3.0)
+        with d._ROTATE_ACTIVE_LOCK:
+            active_now = d._ROTATE_ACTIVE_COUNT
+        assert active_now == 2
+        assert not d._ROTATE_DRAIN_EVENT.is_set()
+
+        release.set()
+        t_get.join(timeout=3.0)
+        t_post.join(timeout=3.0)
+        assert d._ROTATE_DRAIN_EVENT.wait(timeout=2.0)
+        with d._ROTATE_ACTIVE_LOCK:
+            assert d._ROTATE_ACTIVE_COUNT == 0
+        assert results["get"][0] == 200
+        assert results["post"][0] == 200
+
+        # 线程启动前计数已递增；若线程创建失败必须立即回滚，不得泄露计数
+        observed_during_spawn = []
+        orig_super = d.socketserver.ThreadingMixIn.process_request
+
+        def failing_spawn(self, request, client_address):
+            with d._ROTATE_ACTIVE_LOCK:
+                observed_during_spawn.append((d._ROTATE_ACTIVE_COUNT, d._ROTATE_DRAIN_EVENT.is_set()))
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(d.socketserver.ThreadingMixIn, "process_request", failing_spawn)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            srv.process_request(None, None)
+        monkeypatch.setattr(d.socketserver.ThreadingMixIn, "process_request", orig_super)
+
+        assert observed_during_spawn == [(1, False)]
+        with d._ROTATE_ACTIVE_LOCK:
+            assert d._ROTATE_ACTIVE_COUNT == 0
+        assert d._ROTATE_DRAIN_EVENT.is_set()
+    finally:
+        release.set()
+        if srv is not None:
+            if srv_thread is not None and srv_thread.is_alive():
+                srv.shutdown()
+                srv_thread.join(timeout=2)
+            srv.server_close()
+        try:
+            os.unlink(sock)
+        except OSError:
+            pass
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+
+
+def test_note_client_gone_distinguishes_switched_vs_unswitched_log(monkeypatch):
+    """[B-P2-1] _note_client_gone 必须按 switched 真实区分「本次已换线」与「本次未换线」。"""
+    logs = []
+    now = [1000.0]
+    monkeypatch.setattr(d, "log", lambda msg: logs.append(msg))
+    monkeypatch.setattr(d, "_CLIENT_GONE", {"count": 0, "last_log": 0.0, "last_switched": 0})
+    monkeypatch.setitem(d._api_stats, "client_gone", 0)
+    monkeypatch.setattr(d.time, "time", lambda: now[0])
+
+    d._note_client_gone({"switched": False, "reason": "overloaded", "ms": 205})
+    assert len(logs) == 1
+    assert "本次未换线" in logs[0]
+    assert "本次已换线" not in logs[0]
+    assert "reason=overloaded" in logs[0]
+    assert "客户端已超时断开" in logs[0]
+
+    now[0] = 1070.0
+    d._note_client_gone({"switched": True, "reason": "rate429", "ms": 310})
+    assert len(logs) == 2
+    assert "本次已换线" in logs[1]
+    assert "换线生效" in logs[1]

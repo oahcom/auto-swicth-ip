@@ -1750,19 +1750,28 @@ _ROTATE_DRAIN_EVENT = threading.Event()
 _ROTATE_DRAIN_EVENT.set()
 
 
-@contextlib.contextmanager
-def _rotate_active_request():
+def _rotate_active_enter() -> None:
     global _ROTATE_ACTIVE_COUNT
     with _ROTATE_ACTIVE_LOCK:
         _ROTATE_ACTIVE_COUNT += 1
         _ROTATE_DRAIN_EVENT.clear()
+
+
+def _rotate_active_exit() -> None:
+    global _ROTATE_ACTIVE_COUNT
+    with _ROTATE_ACTIVE_LOCK:
+        _ROTATE_ACTIVE_COUNT = max(0, _ROTATE_ACTIVE_COUNT - 1)
+        if _ROTATE_ACTIVE_COUNT == 0:
+            _ROTATE_DRAIN_EVENT.set()
+
+
+@contextlib.contextmanager
+def _rotate_active_request():
+    _rotate_active_enter()
     try:
         yield
     finally:
-        with _ROTATE_ACTIVE_LOCK:
-            _ROTATE_ACTIVE_COUNT = max(0, _ROTATE_ACTIVE_COUNT - 1)
-            if _ROTATE_ACTIVE_COUNT == 0:
-                _ROTATE_DRAIN_EVENT.set()
+        _rotate_active_exit()
 
 def _cleanup_atexit():
     # M10：退出前补一次统计落盘。try 兜两层：① 本函数在模块加载早期就注册，
@@ -7800,12 +7809,18 @@ def _start_warp_prober() -> None:
     log("✓ WARP 单实例探测器已启动（状态表驱动换线）")
 
 
-def _port_open(port: int) -> bool:
+def _port_open(port: int, timeout: float = 0.5,
+               lock_deadline: float | None = None) -> bool:
     """隧道 SOCKS 端口是否在监听。本地 connect 通常 <1ms，可放进换线关键路径。"""
+    eff_timeout = timeout
+    if lock_deadline is not None:
+        eff_timeout = _remaining_api_timeout(lock_deadline, cap=timeout)
     try:
-        with socket.create_connection((_warp()["socks_host"], port), timeout=0.5):
+        with socket.create_connection((_warp()["socks_host"], port), timeout=eff_timeout):
             return True
     except OSError:
+        if lock_deadline is not None and (lock_deadline - time.monotonic()) <= 0.05:
+            raise _ApiLockTimeout()
         return False
 
 
@@ -9949,7 +9964,8 @@ def _fallback_to_proxy(active: dict | None, old_ip: str | None, now: float,
                 continue
             # 盲切：这条线的地址没探测过，传 None 而不是外面的 `ip`
             # （那是**当前**出口的地址，不是目标线的）。
-            if not _port_open(m["port"]) or not _switch_warp(m["tag"], **_deadline_kw(lock_deadline)):
+            if (not _call_deadline(_port_open, m["port"], lock_deadline=lock_deadline)
+                    or not _switch_warp(m["tag"], **_deadline_kw(lock_deadline))):
                 continue
             _begin_segment(time.time())
             _proxy_dwell_since = 0
@@ -13982,6 +13998,7 @@ _SLOT_LEDGER_LOCK = threading.Lock()
 # 都压到主出口（实测 176/305 涌向 slot-1），形成报告越多、越容易被再次撞坏的
 # 级联。这里只记「上一次从哪个位置开始找」，不改槽位数组本身。
 _SLOT_REDIRECT_RR = {"index": 0}
+_SLOT_REDIRECT_RR_LOCK = threading.Lock()
 
 
 def _slot_by_name(name):
@@ -15282,7 +15299,8 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None,
     serving = _slot_serving_name()
     t0 = time.time()
     n = len(slots)
-    start = int(_SLOT_REDIRECT_RR.get("index", 0)) % n
+    with _SLOT_REDIRECT_RR_LOCK:
+        start = int(_SLOT_REDIRECT_RR.get("index", 0)) % n
     candidates = []
     for off in range(n):
         s = slots[(start + off) % n]
@@ -15365,7 +15383,8 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None,
                                     ("%.1fs" % delay) if delay is not None else "延迟未知")
         log("· 选槽排序：%s" % " > ".join(_brief(c) for c in candidates[:3]))
     idx = slots.index(chosen[0])
-    _SLOT_REDIRECT_RR["index"] = (idx + 1) % n
+    with _SLOT_REDIRECT_RR_LOCK:
+        _SLOT_REDIRECT_RR["index"] = (idx + 1) % n
     return chosen
 
 
@@ -16159,10 +16178,16 @@ def _note_client_gone(result: dict) -> None:
             _CLIENT_GONE["last_log"] = now
             should_log = True
     if should_log:
-        log(f"· /rotate 回传超时累计 {count} 次；"
-            f"本次已换线 switched={bool(result.get('switched'))} "
-            f"reason={result.get('reason')} ms={result.get('ms')}"
-            f"（换线生效，只是没人收响应）")
+        if result.get("switched"):
+            log(f"· /rotate 回传超时累计 {count} 次；"
+                f"本次已换线 switched=True "
+                f"reason={result.get('reason')} ms={result.get('ms')}"
+                f"（换线生效，只是没人收响应）")
+        else:
+            log(f"· /rotate 回传超时累计 {count} 次；"
+                f"本次未换线 switched=False "
+                f"reason={result.get('reason')} ms={result.get('ms')}"
+                f"（客户端已超时断开）")
 
 def _slot_no_usable_gate():
     """「这次确实没有可用闸口」：只在首轮探测收敛后给出重启信号。
@@ -16662,13 +16687,16 @@ def _pick_healthy_slot_mem_only(exclude_name: str | None = None) -> dict | None:
     if not ok_names:
         return None
     n = len(slots)
-    start = int(_SLOT_REDIRECT_RR.get("index", 0)) % n
-    for off in range(n):
-        s = slots[(start + off) % n]
-        name = s.get("name")
-        if name == exclude_name or name not in ok_names or _is_pool_gate(s):
-            continue
-        return {"name": name, "port": s["port"]}
+    with _SLOT_REDIRECT_RR_LOCK:
+        start = int(_SLOT_REDIRECT_RR.get("index", 0)) % n
+        for off in range(n):
+            idx = (start + off) % n
+            s = slots[idx]
+            name = s.get("name")
+            if name == exclude_name or name not in ok_names or _is_pool_gate(s):
+                continue
+            _SLOT_REDIRECT_RR["index"] = (idx + 1) % n
+            return {"name": name, "port": s["port"]}
     gate = _proxy_gate_slot()
     if gate is not None:
         gname = gate.get("name")
@@ -16741,8 +16769,7 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
         self._send(200, _api_debug_state())
 
     def do_POST(self):
-        with _rotate_active_request():
-            self._do_POST_inner()
+        self._do_POST_inner()
 
     def _do_POST_inner(self):
         if self.path == "/state/unban":
@@ -17039,6 +17066,25 @@ def _proxy_gate_keeper() -> None:
             log("⚠ 第七闸口维护异常: %s" % e)
 
 
+class _RotateServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+    def process_request(self, request, client_address):
+        _rotate_active_enter()
+        try:
+            socketserver.ThreadingMixIn.process_request(self, request, client_address)
+        except BaseException:
+            _rotate_active_exit()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            socketserver.ThreadingMixIn.process_request_thread(self, request, client_address)
+        finally:
+            _rotate_active_exit()
+
+
 def _start_rotate_server() -> None:
     """启动 UDS 接口线程。失败不影响主循环 —— 接口是增强，不是命脉。"""
     global _API_TOKEN, _ROTATE_SERVER, _ROTATE_THREAD
@@ -17059,12 +17105,8 @@ def _start_rotate_server() -> None:
         return
     _API_TOKEN = _ensure_api_token()
 
-    class _Srv(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-        daemon_threads = True
-        request_queue_size = 64
-
     try:
-        srv = _Srv(path, _RotateHandler)
+        srv = _RotateServer(path, _RotateHandler)
     except Exception as e:
         log(f"✗ rotate 接口启动失败: {e}")
         return
