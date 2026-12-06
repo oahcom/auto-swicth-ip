@@ -91,6 +91,9 @@ except Exception as e:
     sys.exit(1)
 PY
 fi
+# WHY --local-dns --system-dns：统一在四种承载（h2/h2v6/quic6/quic4）下
+# 绕过 WARP 内置的 MASQUE DNS，改用宿主机本地/系统解析器，避免 MASQUE
+# DNS 异常导致隧道解析卡死（f990978 起全成员统一启用，四分支必须保持一致）。
 # 一行写进 journal：事后要判断"这条线当时走的是哪种承载"，只看这个。
 echo "usque-launch :$port 期望=${2:-default} 实走=$want" >&2
 

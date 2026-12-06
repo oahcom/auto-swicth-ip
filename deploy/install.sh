@@ -128,7 +128,7 @@ BUN_BIN=""
 for c in "${PROBE_BUN_BIN:-}" "$(command -v bun 2>/dev/null)" "$HOME/.bun/bin/bun"; do
     [ -n "$c" ] && [ -x "$c" ] && { BUN_BIN="$c"; break; }
 done
-if [ -z "$BUN_BIN" ] && command -v npm >/dev/null 2>&1; then
+if [ "$UNITS_ONLY" = 0 ] && [ -z "$BUN_BIN" ] && command -v npm >/dev/null 2>&1; then
     echo "→ 未找到 bun，尝试 npm i -g bun（probe_warp 的探测器）"
     npm i -g bun --no-audit --no-fund >/dev/null 2>&1 || true
     [ -x "$HOME/.bun/bin/bun" ] && BUN_BIN="$HOME/.bun/bin/bun"

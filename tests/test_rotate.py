@@ -1,6 +1,7 @@
+from pathlib import Path
 import sys, time
 
-sys.path.insert(0, '/home/administrator/dkk-projects/auto-switch-ip')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 
 import daemon as d
@@ -880,3 +881,122 @@ def test_proxy_gate_rotate_node_respects_lock_deadline(monkeypatch):
     assert nxt == "node-b"
     assert len(timeouts) == 3
     assert all(0.05 < t <= 0.45 for _, t in timeouts), timeouts
+
+
+def test_api_stats_concurrent_inc_and_snapshot(monkeypatch):
+    """[A-P1-3] _api_stats 并发自增与快照读不得丢计数或抛 RuntimeError。"""
+    import threading
+    saved = dict(d._api_stats)
+    monkeypatch.setitem(d._api_stats, "api_lock_overloaded", 0)
+    errors = []
+
+    def worker():
+        try:
+            for _ in range(200):
+                d._api_stats_inc("api_lock_overloaded")
+                _ = d._api_stats_snapshot()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    try:
+        assert not errors, errors
+        assert d._api_stats_snapshot()["api_lock_overloaded"] == 1600
+    finally:
+        with d._API_STATS_LOCK:
+            d._api_stats.clear()
+            d._api_stats.update(saved)
+
+
+def test_send_overloaded_notes_client_gone_on_disconnect(monkeypatch):
+    """[A-P2-2] _send_overloaded 在对端断连（_send 返回 False）时必须记入 client_gone。"""
+    gone = []
+    monkeypatch.setattr(d, "_note_client_gone", lambda res: gone.append(res))
+    monkeypatch.setattr(d, "_rotate_trace_fields", lambda req, out: {})
+    monkeypatch.setitem(d._api_stats, "api_lock_overloaded", 0)
+
+    h = d._RotateHandler.__new__(d._RotateHandler)
+    monkeypatch.setattr(h, "_send", lambda code, payload: False)
+    h._send_overloaded({"reason": "rate429"}, time.time())
+    assert len(gone) == 1
+    assert gone[0]["reason"] == "overloaded"
+    assert d._api_stats_snapshot()["api_lock_overloaded"] >= 1
+
+
+def test_fast_switch_to_proxy_gate_respects_lock_deadline(monkeypatch):
+    """[A-P1-2] _fast_switch_to_proxy_gate 必须把 lock_deadline 透传给池探与切线。"""
+    seen = {}
+    monkeypatch.setattr(d, "opencode_out_on_warp",
+                        lambda lock_deadline=None: seen.setdefault("on_warp", lock_deadline) is not None or True)
+    monkeypatch.setattr(d, "_proxy_pool_healthy_cached",
+                        lambda lock_deadline=None: seen.setdefault("pool", lock_deadline) is not None and True)
+    monkeypatch.setattr(d, "_switch_warp",
+                        lambda tag, ip=None, lock_deadline=None: seen.setdefault("sw", lock_deadline) is not None and True)
+    monkeypatch.setattr(d, "_pool_selector_name", lambda: "proxy")
+    monkeypatch.setattr(d, "_mark_warp_ip_used", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_write_json_atomic", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_begin_segment", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_exit_ledger_note", lambda *a, **k: None)
+
+    dl = time.monotonic() + 0.8
+    out = d._fast_switch_to_proxy_gate("rate429", "WARP-CF-1", lock_deadline=dl)
+    assert out == {"tag": "proxy", "egress": None}
+    assert seen == {"on_warp": dl, "pool": dl, "sw": dl}
+
+
+def test_cleanup_atexit_skips_db_close_when_pool_drain_times_out(monkeypatch):
+    """[A-P2-1] 线程池未在预算内排空时，_cleanup_atexit 不得强行关闭仍在使用的 _db_conn。"""
+    closed = []
+
+    class _FakeConn:
+        def close(self):
+            closed.append("closed")
+
+    class _SlowPool:
+        def shutdown(self, wait=True):
+            pass
+        def drain(self, timeout=1.0):
+            return False
+
+    monkeypatch.setattr(d, "_ROTATE_SERVER", None)
+    monkeypatch.setattr(d, "_ROTATE_THREAD", None)
+    monkeypatch.setattr(d, "_persist_api_stats", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_persist_ledger_shadow", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_health_pool", _SlowPool())
+    monkeypatch.setattr(d, "_io_pool", _SlowPool())
+    monkeypatch.setattr(d, "_db_conn", _FakeConn())
+    d._cleanup_atexit()
+    assert closed == []
+
+
+def test_check_and_handle_fallback_lifecycle_and_debug_state(monkeypatch):
+    """[B-02/B-04/B-06] 空列表不误置位；全死首轮告警；恢复记日志；/debug/state 暴露状态。"""
+    logs = []
+    monkeypatch.setattr(d, "log", lambda msg: logs.append(msg))
+    monkeypatch.setattr(d, "_ALL_DEAD_FALLBACK", False)
+    monkeypatch.setattr(d, "_DEAD_NODES", {"n1", "n2"})
+    monkeypatch.setattr(d, "active_warp_tag", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_warp_line_fresh_candidates", lambda *a, **k: [])
+    monkeypatch.setattr(d, "_slot_snapshot", lambda: [])
+
+    # 空列表不得误置 _ALL_DEAD_FALLBACK
+    assert d.check_and_handle_fallback([], "") is False
+    assert d._ALL_DEAD_FALLBACK is False
+    assert logs == []
+
+    # 全死首轮告警并置位
+    assert d.check_and_handle_fallback(["n1", "n2"], "") is True
+    assert d._ALL_DEAD_FALLBACK is True
+    assert d._api_debug_state()["all_dead_fallback"] is True
+    assert any("全部节点不可用" in m for m in logs)
+
+    # 恢复一个节点：清标志并打印恢复日志
+    d._DEAD_NODES.discard("n1")
+    assert d.check_and_handle_fallback(["n1", "n2"], "") is False
+    assert d._ALL_DEAD_FALLBACK is False
+    assert d._api_debug_state()["all_dead_fallback"] is False
+    assert any("恢复可用" in m for m in logs)
