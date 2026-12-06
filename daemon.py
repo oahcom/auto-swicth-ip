@@ -13047,7 +13047,7 @@ def check_and_handle_fallback(all_nodes: list, current: str) -> bool:
     if _ALL_DEAD_FALLBACK:
         return True  # 已经降级了
 
-    log("🚨 全部节点不可用！降级到 okz:6696")
+    log("🚨 全部节点不可用！")
     _ALL_DEAD_FALLBACK = True
     return True
 
@@ -17615,7 +17615,7 @@ def main():
                     log("✗ sing-box 启动失败，等 30s 重试")
                     time.sleep(30)
                     if not restart_singbox():
-                        log("✗ 无法启动 sing-box，降级到 okz:6696")
+                        log("✗ 无法启动 sing-box")
                         check_and_handle_fallback([], "")
                         time.sleep(60)
 
