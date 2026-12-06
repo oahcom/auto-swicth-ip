@@ -16674,17 +16674,25 @@ def _rotate_trace_fields(req: dict, payload: dict) -> dict:
             "offending_verdict": verdict, "reported_egress": reported}
 
 
-def _pick_healthy_slot_mem_only(exclude_name: str | None = None) -> dict | None:
-    """纯内存挑一台 status=='ok' 且非 exclude_name 的备槽（不碰 Clash API 与 _API_LOCK）。"""
+def _pick_healthy_slot_mem_only(exclude_name: str | None = None,
+                                avoid_egress: str | None = None) -> dict | None:
+    """纯内存挑一台 status=='ok' 且非 exclude_name、异于 avoid_egress 的备槽（不碰 Clash API 与 _API_LOCK）。"""
     slots = consumer_slots()
     if not slots:
         return None
+    avoid = (avoid_egress.strip()
+             if isinstance(avoid_egress, str) and avoid_egress.strip() else None)
     with _SLOT_STATE_LOCK:
-        ok_names = {
-            name for name, h in _SLOT_HEALTH.items()
-            if isinstance(h, dict) and h.get("status") == "ok"
-        }
-    if not ok_names:
+        ok_egress: dict[str, str | None] = {}
+        for name, h in _SLOT_HEALTH.items():
+            if not isinstance(h, dict) or h.get("status") != "ok":
+                continue
+            eg = h.get("egress")
+            eg_norm = eg.strip() if isinstance(eg, str) and eg.strip() else None
+            if avoid is not None and eg_norm == avoid:
+                continue
+            ok_egress[name] = eg_norm
+    if not ok_egress:
         return None
     n = len(slots)
     with _SLOT_REDIRECT_RR_LOCK:
@@ -16693,15 +16701,15 @@ def _pick_healthy_slot_mem_only(exclude_name: str | None = None) -> dict | None:
             idx = (start + off) % n
             s = slots[idx]
             name = s.get("name")
-            if name == exclude_name or name not in ok_names or _is_pool_gate(s):
+            if name == exclude_name or name not in ok_egress or _is_pool_gate(s):
                 continue
             _SLOT_REDIRECT_RR["index"] = (idx + 1) % n
-            return {"name": name, "port": s["port"]}
+            return {"name": name, "port": s["port"], "egress": ok_egress[name]}
     gate = _proxy_gate_slot()
     if gate is not None:
         gname = gate.get("name")
-        if gname != exclude_name and gname in ok_names:
-            return {"name": gname, "port": gate["port"]}
+        if gname != exclude_name and gname in ok_egress:
+            return {"name": gname, "port": gate["port"], "egress": ok_egress[gname]}
     return None
 
 
@@ -16733,13 +16741,15 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
         cur_slot = (_slot_by_proxy_url(req.get("egress_proxy_url"))
                     if isinstance(req, dict) else None)
         exclude_name = cur_slot["name"] if cur_slot is not None else None
-        other = _pick_healthy_slot_mem_only(exclude_name)
+        avoid_egress = req.get("egress_ip") if isinstance(req, dict) else None
+        other = _pick_healthy_slot_mem_only(exclude_name, avoid_egress=avoid_egress)
         out = {"ok": False, "switched": False, "reason": "overloaded",
                "line_unknown": True, "switched_at": _last_rotate_ts,
                "retry_after_ms": 500,
                "switch_to": other["name"] if other is not None else None,
                "switch_to_url": (("http://127.0.0.1:%d" % other["port"])
                                  if other is not None else None),
+               "switch_to_egress": other.get("egress") if other is not None else None,
                "ms": int((time.time() - t_req) * 1000)}
         if not self._send(200, out):
             _note_client_gone(out)

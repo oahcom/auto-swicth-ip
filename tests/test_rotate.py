@@ -395,6 +395,7 @@ def _post_rotate(monkeypatch, payload, token="tok"):
     sock = os.path.join(tmpdir, "rotate.sock")
     srv = None
     t = None
+    conn = None
     try:
         srv = _Srv(sock, d._RotateHandler)
         t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -406,10 +407,10 @@ def _post_rotate(monkeypatch, payload, token="tok"):
                      headers={"X-Asip-Token": token,
                               "Content-Type": "application/json"})
         resp = conn.getresponse()
-        out = (resp.status, json.loads(resp.read()))
-        conn.close()
-        return out
+        return resp.status, json.loads(resp.read())
     finally:
+        if conn is not None:
+            conn.close()
         if srv is not None:
             if t is not None and t.is_alive():
                 srv.shutdown()
@@ -1061,6 +1062,57 @@ def test_send_overloaded_picks_mem_only_standby_and_skips_trace(monkeypatch):
     _, body2 = sent[1]
     assert body2["switch_to"] is None
     assert body2["switch_to_url"] is None
+    assert body2["switch_to_egress"] is None
+
+
+def test_send_overloaded_skips_same_egress_and_returns_switch_to_egress(monkeypatch):
+    """overloaded 快选必须跳过与请求 egress_ip 同址的健康备槽，并回传 switch_to_egress。"""
+    slots = [
+        {"name": "slot-1", "port": 7890, "api_port": 9090},
+        {"name": "slot-2", "port": 7892, "api_port": 9092},
+        {"name": "slot-3", "port": 7893, "api_port": 9093},
+    ]
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_proxy_gate_slot", lambda: None)
+    monkeypatch.setattr(d, "_SLOT_REDIRECT_RR", {"index": 0})
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok", "egress": "1.1.1.1"},
+        "slot-2": {"status": "ok", "egress": "1.1.1.1"},
+        "slot-3": {"status": "ok", "egress": "2.2.2.2"},
+    })
+
+    sent = []
+    h = d._RotateHandler.__new__(d._RotateHandler)
+    monkeypatch.setattr(h, "_send", lambda code, payload: sent.append((code, payload)) or True)
+
+    # slot-2 虽然 status=='ok' 但与请求 egress_ip 同址，应跳过并选出 slot-3
+    h._send_overloaded(
+        {"egress_proxy_url": "http://127.0.0.1:7890", "egress_ip": "1.1.1.1"},
+        time.time(),
+    )
+    assert len(sent) == 1
+    code, body = sent[0]
+    assert code == 200
+    assert body["reason"] == "overloaded"
+    assert body["switch_to"] == "slot-3"
+    assert body["switch_to_url"] == "http://127.0.0.1:7893"
+    assert body["switch_to_egress"] == "2.2.2.2"
+
+    # 所有其它 ok 备槽均同址时返回 None
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok", "egress": "1.1.1.1"},
+        "slot-2": {"status": "ok", "egress": "1.1.1.1"},
+        "slot-3": {"status": "ok", "egress": "1.1.1.1"},
+    })
+    h._send_overloaded(
+        {"egress_proxy_url": "http://127.0.0.1:7890", "egress_ip": "1.1.1.1"},
+        time.time(),
+    )
+    assert len(sent) == 2
+    _, body2 = sent[1]
+    assert body2["switch_to"] is None
+    assert body2["switch_to_url"] is None
+    assert body2["switch_to_egress"] is None
 
 
 def test_note_client_gone_thread_safe_and_rate_limited(monkeypatch):
