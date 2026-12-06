@@ -1115,6 +1115,83 @@ def test_send_overloaded_skips_same_egress_and_returns_switch_to_egress(monkeypa
     assert body2["switch_to_egress"] is None
 
 
+def test_send_overloaded_fail_closed_ipv6_norm_and_gate_fallback(monkeypatch):
+    """avoid_egress 非空时：常规槽 egress=None 须 fail-closed 跳过、IPv6 规范化去重、第七闸口合法兜底。"""
+    gate = {"name": "proxy-gate", "port": 7899, "api_port": 9099, "kind": "proxy_gate"}
+    slots = [
+        {"name": "slot-1", "port": 7890, "api_port": 9090},
+        {"name": "slot-2", "port": 7892, "api_port": 9092},
+        {"name": "slot-3", "port": 7893, "api_port": 9093},
+        {"name": "slot-4", "port": 7894, "api_port": 9094},
+        gate,
+    ]
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_proxy_gate_slot", lambda: gate)
+    monkeypatch.setattr(d, "_is_pool_gate", lambda s: s.get("kind") == "proxy_gate")
+    monkeypatch.setattr(d, "_SLOT_REDIRECT_RR", {"index": 0})
+
+    sent = []
+    h = d._RotateHandler.__new__(d._RotateHandler)
+    monkeypatch.setattr(h, "_send", lambda code, payload: sent.append((code, payload)) or True)
+
+    # slot-2 egress=None（fail-closed 跳过），slot-3 IPv6 非压缩/大写同址（去重跳过），应选出 slot-4
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok", "egress": "2a09:bac5:1::1"},
+        "slot-2": {"status": "ok", "egress": None},
+        "slot-3": {"status": "ok", "egress": "2A09:BAC5:0001::1"},
+        "slot-4": {"status": "ok", "egress": "2a09:bac5:2::2"},
+        "proxy-gate": {"status": "ok", "egress": None},
+    })
+    h._send_overloaded(
+        {"egress_proxy_url": "http://127.0.0.1:7890", "egress_ip": "2a09:bac5:1::1"},
+        time.time(),
+    )
+    assert len(sent) == 1
+    _, body = sent[0]
+    assert body["switch_to"] == "slot-4"
+    assert body["switch_to_url"] == "http://127.0.0.1:7894"
+    assert body["switch_to_egress"] == "2a09:bac5:2::2"
+
+    # 所有常规槽要么 egress=None 要么同址，第七闸口 status='ok', egress=None 应作为合法兜底返回
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok", "egress": "2a09:bac5:1::1"},
+        "slot-2": {"status": "ok", "egress": ""},
+        "slot-3": {"status": "ok", "egress": "2A09:BAC5:0001::1"},
+        "slot-4": {"status": "ok", "egress": None},
+        "proxy-gate": {"status": "ok", "egress": None},
+    })
+    h._send_overloaded(
+        {"egress_proxy_url": "http://127.0.0.1:7890", "egress_ip": "2a09:bac5:1::1"},
+        time.time(),
+    )
+    assert len(sent) == 2
+    _, body2 = sent[1]
+    assert body2["switch_to"] == "proxy-gate"
+    assert body2["switch_to_url"] == "http://127.0.0.1:7899"
+    assert body2["switch_to_egress"] is None
+
+
+def test_assign_consumer_slots_ok_probe_backfills_tag_and_egress(monkeypatch):
+    """assign_consumer_slots 复探返回 OK 标 ok 时，必须同步回填 tag 与 egress。"""
+    slots = [{"name": "slot-2", "port": 7892, "api_port": 9092}]
+    health = {"slot-2": {"status": "unknown", "tag": None, "egress": None}}
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_slot_serving_name", lambda: "slot-1")
+    monkeypatch.setattr(d, "active_warp_tag", lambda: "warp-1")
+    monkeypatch.setattr(d, "_is_pool_gate", lambda s: False)
+    monkeypatch.setattr(d, "_slot_current", lambda s: ("warp-2", "2a09:bac5:2::2"))
+    monkeypatch.setattr(d, "_warp_ip_is_blocked", lambda ip: False)
+    monkeypatch.setattr(d, "_SLOT_HEALTH", health)
+    monkeypatch.setattr(d, "_probe_line_for_slots", lambda tag, ip: {"verdict": "OK", "ms": 120})
+    monkeypatch.setattr(d, "_save_slot_health", lambda: None)
+
+    d.assign_consumer_slots(force=False)
+
+    assert health["slot-2"]["status"] == "ok"
+    assert health["slot-2"]["tag"] == "warp-2"
+    assert health["slot-2"]["egress"] == "2a09:bac5:2::2"
+
+
 def test_note_client_gone_thread_safe_and_rate_limited(monkeypatch):
     """[P1-1] _note_client_gone 并发下不得丢计数，且 60s 窗内只打一次限流日志。"""
     import threading

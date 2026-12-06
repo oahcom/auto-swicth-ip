@@ -14092,10 +14092,11 @@ def _slot_note_switch(slot, old_tag, old_ip, new_tag, new_ip, ts):
     反而得不到修整。
     """
     name = slot["name"]
-    h = _slot_health(name)
-    h["tag"] = new_tag
-    h["egress"] = new_ip
-    h["switched_at"] = float(ts)
+    with _SLOT_STATE_LOCK:
+        h = _slot_health(name)
+        h["tag"] = new_tag
+        h["egress"] = new_ip
+        h["switched_at"] = float(ts)
     if old_tag == new_tag and old_ip == new_ip:
         return
     # 排空台账（2026-11-11）：旧线从此刻起「退役」，排空后才允许回收重启；
@@ -14358,6 +14359,11 @@ def assign_consumer_slots(force=False):
                 probed = _probe_line_for_slots(tag, ip)
                 verdict = (probed or {}).get("verdict")
                 if verdict == "OK":
+                    with _SLOT_STATE_LOCK:
+                        if tag:
+                            h["tag"] = tag
+                        if ip:
+                            h["egress"] = ip
                     _slot_mark(name, "ok")
                     _slot_note_probe(name, probed)
                     continue
@@ -16674,24 +16680,34 @@ def _rotate_trace_fields(req: dict, payload: dict) -> dict:
             "offending_verdict": verdict, "reported_egress": reported}
 
 
+def _norm_egress_ip(ip) -> str | None:
+    """规范化出口 IP（IPv6 统一压缩小写，解析失败退回 strip().lower()）。"""
+    if not isinstance(ip, str):
+        return None
+    s = ip.strip()
+    if not s:
+        return None
+    try:
+        return ipaddress.ip_address(s).compressed
+    except ValueError:
+        return s.lower()
+
+
 def _pick_healthy_slot_mem_only(exclude_name: str | None = None,
                                 avoid_egress: str | None = None) -> dict | None:
     """纯内存挑一台 status=='ok' 且非 exclude_name、异于 avoid_egress 的备槽（不碰 Clash API 与 _API_LOCK）。"""
     slots = consumer_slots()
     if not slots:
         return None
-    avoid = (avoid_egress.strip()
-             if isinstance(avoid_egress, str) and avoid_egress.strip() else None)
+    avoid_norm = _norm_egress_ip(avoid_egress)
     with _SLOT_STATE_LOCK:
-        ok_egress: dict[str, str | None] = {}
+        ok_egress: dict[str, tuple[str | None, str | None]] = {}
         for name, h in _SLOT_HEALTH.items():
             if not isinstance(h, dict) or h.get("status") != "ok":
                 continue
             eg = h.get("egress")
-            eg_norm = eg.strip() if isinstance(eg, str) and eg.strip() else None
-            if avoid is not None and eg_norm == avoid:
-                continue
-            ok_egress[name] = eg_norm
+            eg_raw = eg.strip() if isinstance(eg, str) and eg.strip() else None
+            ok_egress[name] = (eg_raw, _norm_egress_ip(eg_raw))
     if not ok_egress:
         return None
     n = len(slots)
@@ -16703,13 +16719,18 @@ def _pick_healthy_slot_mem_only(exclude_name: str | None = None,
             name = s.get("name")
             if name == exclude_name or name not in ok_egress or _is_pool_gate(s):
                 continue
+            eg_raw, eg_norm = ok_egress[name]
+            if avoid_norm is not None and (eg_norm is None or eg_norm == avoid_norm):
+                continue
             _SLOT_REDIRECT_RR["index"] = (idx + 1) % n
-            return {"name": name, "port": s["port"], "egress": ok_egress[name]}
+            return {"name": name, "port": s["port"], "egress": eg_raw}
     gate = _proxy_gate_slot()
     if gate is not None:
         gname = gate.get("name")
         if gname != exclude_name and gname in ok_egress:
-            return {"name": gname, "port": gate["port"], "egress": ok_egress[gname]}
+            eg_raw, eg_norm = ok_egress[gname]
+            if avoid_norm is None or eg_norm is None or eg_norm != avoid_norm:
+                return {"name": gname, "port": gate["port"], "egress": eg_raw}
     return None
 
 
