@@ -2534,10 +2534,6 @@ def _load_shared_bad_nodes() -> dict[str, float]:
     with _state_lock:
         return dict(_shared_bad_cache)
 
-def _expected_proxy_url() -> str:
-    """Expected proxy URL: always sing-box mixed port."""
-    return f"http://127.0.0.1:{MIXED_PORT}"
-
 
 def _probe_9router(path: str, timeout: float) -> int | None:
     """GET 9router 的一个端点，返回 HTTP 状态码；传输层失败返回 None。
@@ -2574,51 +2570,6 @@ def check_9router_health(timeout: float = 5.0) -> bool:
         log(f"⚠ 9router v1 models API 返回 {status}")
         return False
     return status is not None
-
-
-def check_9router_outbound_proxy() -> bool:
-    """Ensure OpenCode Free proxyPool URL is correct. Never touch global outboundProxy."""
-    expected_url = _expected_proxy_url()
-    changed = False
-    try:
-        with _db_lock:
-            c = _get_db()
-            row = c.execute('SELECT data FROM settings WHERE id=1').fetchone()
-            if not row:
-                return True
-            s = json.loads(row[0]) if row and row[0] else {}
-            pool_id = s.get("providerStrategies", {}).get(OPENCODE_FREE_PROVIDER, {}).get("proxyPoolId")
-            if not pool_id:
-                return True
-
-            # 1. 检查 proxyPool 当前代理地址（仅在 provider 真的绑定了 pool 时）
-            if pool_id:
-                pool_row = c.execute('SELECT data FROM proxyPools WHERE id=?', (pool_id,)).fetchone()
-                if not pool_row:
-                    log(f"⚠ proxyPool {pool_id} 不存在，跳过池地址校验")
-                else:
-                    pool = json.loads(pool_row[0])
-                    url = pool.get("proxyUrl", "")
-                    if url != expected_url:
-                        log(f"⚠ opencode proxyPool 异常 (url={url})，修复为 {expected_url}...")
-                        pool["proxyUrl"] = expected_url
-                        c.execute('UPDATE proxyPools SET data = ? WHERE id = ?', (json.dumps(pool), pool_id))
-                        changed = True
-
-            if changed:
-                c.commit()
-                log(f"✓ opencode proxyPool 已修复 -> url={expected_url}")
-            else:
-                return True
-    except Exception as e:
-        log(f"✗ 检查代理配置失败: {e}")
-        return False
-
-    # 健康检查放在 _db_lock 之外：它是一次网络请求（最长 15s），持锁会挡住
-    # 主循环的错误查询。配置已提交，检查失败只记日志、不回滚。
-    if changed and not check_9router_health():
-        log("⚠ 9router 配置修复后健康检查失败")
-    return True
 
 # ============= Sing-box 操作 =============
 def singbox_api(path: str, method: str = "GET", body: dict | None = None,
@@ -17934,7 +17885,6 @@ def main():
     # 之后按 1h 周期。代价是一次额外 fetch，收益是新节点最晚 1 小时内进块。
     last_sub_refresh = 0
     last_node_info_cleanup = time.time()
-    last_proxy_check = 0
     last_summary_ts = 0
     last_proactive_rotate = 0
     last_config_check = 0.0
@@ -18066,14 +18016,6 @@ def main():
             # 而健康检查/池轮换用的是它。只在有新行时读的话，没有流量的时段里
             # 订阅刷新进来的新节点永远进不了列表。
             cached_all_nodes, cached_current_proxy = _pool_snapshot()
-
-            # ---- 0. 9router 代理配置检查 (每 60s) ----
-            # SQLite 读写，不在热路径上，但也不该让循环等它 —— 丢后台。
-            # blind 模式跳过：9router 停用（或不跑）时这项检查只会每 60s 刷
-            # 一条配置不匹配的 warning，除误导外没有任何产出。
-            if observe and now - last_proxy_check > CFG["intervals"]["proxy_check_sec"]:
-                last_proxy_check = now
-                _submit_once("proxy-config", check_9router_outbound_proxy)
 
             # ---- H2 Colo 日志驱动再平衡（每 5 分钟后台评估） ----
             # 日常迁移要求真实 429 压力 + 模型层 OK/quota 证据；08:00 回归基线

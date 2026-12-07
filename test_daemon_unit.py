@@ -5388,32 +5388,13 @@ def test_free_usage_limit_quota_triggers_ip_refresh(monkeypatch):
     assert daemon._probe_ttl("quota", 43103) >= 43103
 
 
-def test_check_9router_outbound_proxy_still_repairs_pool_when_all_dead_fallback(monkeypatch):
-    """移除全局 outboundProxy 降级后，_ALL_DEAD_FALLBACK=True 也不得跳过 opencode proxyPool URL 校验。"""
-    import json as _json
-    import sqlite3 as _sqlite3
+def test_daemon_does_not_mutate_9router_sqlite_proxy_config():
+    """daemon 不得持有或调用 check_9router_outbound_proxy，也不得改写 9router SQLite 的 proxyPools/settings。"""
+    import pathlib
+    import re
 
-    conn = _sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, data TEXT)")
-    conn.execute("CREATE TABLE proxyPools (id TEXT PRIMARY KEY, data TEXT)")
-    conn.execute(
-        "INSERT INTO settings(id, data) VALUES(1, ?)",
-        (_json.dumps({"providerStrategies": {daemon.OPENCODE_FREE_PROVIDER: {"proxyPoolId": "pool-1"}}}),),
-    )
-    conn.execute(
-        "INSERT INTO proxyPools(id, data) VALUES('pool-1', ?)",
-        (_json.dumps({"proxyUrl": "http://127.0.0.1:9999"}),),
-    )
-    conn.commit()
+    assert not hasattr(daemon, "check_9router_outbound_proxy")
+    assert not hasattr(daemon, "_expected_proxy_url")
 
-    monkeypatch.setattr(daemon, "_ALL_DEAD_FALLBACK", True)
-    monkeypatch.setattr(daemon, "_get_db", lambda: conn)
-    monkeypatch.setattr(daemon, "_expected_proxy_url", lambda: "http://127.0.0.1:7890")
-    monkeypatch.setattr(daemon, "check_9router_health", lambda: True)
-
-    try:
-        assert daemon.check_9router_outbound_proxy() is True
-        repaired = _json.loads(conn.execute("SELECT data FROM proxyPools WHERE id='pool-1'").fetchone()[0])
-        assert repaired["proxyUrl"] == "http://127.0.0.1:7890", repaired
-    finally:
-        conn.close()
+    src = pathlib.Path(daemon.__file__).read_text(encoding="utf-8")
+    assert not re.search(r"\b(?:UPDATE|INSERT\s+INTO|DELETE\s+FROM)\s+(?:proxyPools|settings)\b", src, re.IGNORECASE)
