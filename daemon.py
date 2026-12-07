@@ -1412,6 +1412,16 @@ def _probe_cache_forget(ip: str | None) -> None:
             del _PROBE_BLOCKED_AT[k]
 
 
+def _probe_cache_invalidate_ok(ips: set[str]) -> None:
+    """仅作废指定 IP 的 OK 探测缓存（不写墓碑、不标脏），触发后台重探验证。"""
+    if not ips:
+        return
+    with _WARP_REFRESH_LOCK:
+        for k in [k for k, v in _WARP_PROBE_SEEN.items()
+                  if k[1] in ips and v and v[0] in _WARP_PROBE_OK]:
+            del _WARP_PROBE_SEEN[k]
+
+
 # 每条线「离开主渠道」的时刻与此后累计的隧道重启次数。刷新日志据此回答
 # 用户要的三件事：谁在刷、为什么刷、刷了几次 —— 计数从上次离开主渠道起算，
 # 切回主渠道即清零（语义由用户指定）。
@@ -6950,11 +6960,13 @@ def _warp_line_note_ok(tag: str, ip: str, ts: float) -> None:
 
 
 def _warp_line_invalidate(ip: str | None, now: float | None = None) -> None:
-    """某地址被生产流量标脏：所有持有它的线立即失去 OK，等待重探。"""
+    """某地址被生产流量标脏：持有该 /128 的线立即失效；同 /64 其他隧道只清缓存不拉黑。"""
     if not ip:
         return
     if now is None:
         now = time.time()
+    net = _warp_ip_prefix_cached(ip)
+    sibling_ips: set[str] = set()
     with _WARP_LINE_CV:
         for st in _WARP_LINE_STATE.values():
             if st.get("ip") == ip or st.get("last_ok_ip") == ip:
@@ -6965,7 +6977,24 @@ def _warp_line_invalidate(ip: str | None, now: float | None = None) -> None:
                     st["next_probe_ts"] = min(
                         float(st.get("next_probe_ts") or now),
                         now + _line_unknown_retry())
+            elif net:
+                st_ip = st.get("ip")
+                st_ok_ip = st.get("last_ok_ip")
+                same_net = (
+                    (st_ip and _warp_ip_prefix_cached(st_ip) == net)
+                    or (st_ok_ip and _warp_ip_prefix_cached(st_ok_ip) == net)
+                )
+                if same_net:
+                    # P0-1 层 1：同 /64 其他隧道绝不拉黑，只清 last_ok_ts 缓存触发重探
+                    st["last_ok_ts"] = 0.0
+                    st["last_ok_ip"] = None
+                    if st_ip:
+                        sibling_ips.add(st_ip)
+                    if st_ok_ip:
+                        sibling_ips.add(st_ok_ip)
         _WARP_LINE_CV.notify_all()
+    if sibling_ips:
+        _probe_cache_invalidate_ok(sibling_ips)
     _save_warp_line_state()
 
 
@@ -6999,8 +7028,20 @@ def _warp_line_fresh_candidates(exclude_tag: str | None,
             continue
         seen.add(ip)
         deduped.append((m, ip))
-    deduped.sort(key=lambda p: _warp_ip_rank(p[1], now, guard))
-    return deduped
+    # P0-1 层 3：软休眠 /64 过滤 + 安全水位兜底（<6 条时冷段优先、热段垫后）
+    min_cands = int(_warp().get("prefix_soft_rest_min_candidates", 6))
+    cold: list[tuple[dict, str]] = []
+    resting: list[tuple[dict, str]] = []
+    for item in deduped:
+        if _warp_prefix_is_soft_resting(item[1], now):
+            resting.append(item)
+        else:
+            cold.append(item)
+    cold.sort(key=lambda p: _warp_ip_rank(p[1], now, guard))
+    if len(cold) >= min_cands or not resting:
+        return cold
+    resting.sort(key=lambda p: _warp_ip_rank(p[1], now, guard))
+    return cold + resting
 
 
 def _warp_line_wait_fresh(exclude_tag: str | None,
@@ -8503,6 +8544,52 @@ def _warp_ip_prefix_cached(ip: str) -> str | None:
     return _warp_ip_prefix(ip)
 
 
+_PREFIX_429_LOCK = threading.Lock()
+_PREFIX_429_HITS: dict[str, dict[str, float]] = {}
+_PREFIX_SOFT_REST: dict[str, float] = {}
+
+
+def _record_prefix_429(ip: str | None, now: float) -> bool:
+    """P0-1 层 2：记录 /128 撞 429；观测窗内同 /64 有 >=2 个不同 /128 时施加短休眠。"""
+    net = _warp_ip_prefix_cached(ip) if ip else None
+    if not net:
+        return False
+    w = _warp()
+    win = float(w.get("prefix_429_window_sec", 600))
+    min_ips = max(2, int(w.get("prefix_429_min_ips", 2)))
+    rest_sec = float(w.get("prefix_soft_rest_sec", 300))
+    if win <= 0 or rest_sec <= 0:
+        return False
+    cutoff = now - win
+    with _PREFIX_429_LOCK:
+        hits = _PREFIX_429_HITS.setdefault(net, {})
+        for old_ip in [k for k, ts in hits.items() if ts < cutoff]:
+            del hits[old_ip]
+        hits[ip] = max(hits.get(ip, 0.0), now)
+        for old_net in [k for k, until in _PREFIX_SOFT_REST.items() if until <= now]:
+            del _PREFIX_SOFT_REST[old_net]
+        if len(hits) >= min_ips:
+            until = now + rest_sec
+            if until > _PREFIX_SOFT_REST.get(net, 0.0):
+                _PREFIX_SOFT_REST[net] = until
+            return True
+    return False
+
+
+def _warp_prefix_is_soft_resting(ip: str | None, now: float) -> bool:
+    """该 IP 所属 /64 是否处于双证据软休眠期。"""
+    net = _warp_ip_prefix_cached(ip) if ip else None
+    if not net:
+        return False
+    with _PREFIX_429_LOCK:
+        until = _PREFIX_SOFT_REST.get(net, 0.0)
+        if until > now:
+            return True
+        if until:
+            _PREFIX_SOFT_REST.pop(net, None)
+    return False
+
+
 def _warp_prefix_rest(ip: str | None, now: float) -> float | None:
     """同一 /64 内最近一次使用距今的秒数；该段从未用过返回 None。
 
@@ -8560,7 +8647,8 @@ def _warp_ip_rank(ip: str | None, now: float, window: float) -> tuple[int, int, 
     if entry is None:
         return (0, hot, 0.0)
     probe_ok = entry.get("probe_ok_ts") if isinstance(entry, dict) else None
-    if probe_ok:
+    probe_ttl = float(_warp().get("probe_ok_ttl_sec", 1800))
+    if probe_ok and (now - float(probe_ok)) <= probe_ttl:
         # 越新越优先：取正，调用方用 min()，刚验出来的 OK 排序值最小。
         #
         # 档内「最新成功证据」取 max(probe_ok, last_ok)：探针结论会陈旧，生产
@@ -8743,6 +8831,8 @@ def _mark_warp_ip_used(ip: str | None, now: float, blocked: bool = False,
     if blocked and forget_probe:
         _probe_cache_forget(ip)
     if blocked:
+        if kind in (None, "rate429"):
+            _record_prefix_429(ip, now)
         _warp_line_invalidate(ip, now)
     # 历史记在锁外：只追加文件，不碰 _WARP_IP_USED，让磁盘 I/O 不挡换线线程。
     # 只有本函数写历史 —— 每请求成功采样路径也调 _warp_ip_used_locked（为补
@@ -8782,6 +8872,13 @@ def _warp_ip_used_locked(ip: str, now: float, blocked: bool,
     ban_extended = False
     new_round = False
     if blocked:
+        # P0-3：标脏立即清空 probe_ok_ts，防止被 429 烧过的旧 IP 满期复活回档 1
+        entry["probe_ok_ts"] = None
+        _ttl_for_release = ledger_policy.make_ttl(_warp())
+        _prev_release = (
+            ledger_policy.block_release_ts(entry, _ttl_for_release)
+            if entry.get("blocked") else 0.0
+        )
         # 已满期的类型先剔除：它属于上一轮，重新标记要开新一轮。
         # 只在已标记时读旧起点 —— 干净地址没有惩罚起点，回退链会把 last_ok_ts
         # 当成起点，让本轮惩罚期从上次成功时刻起算。
@@ -8825,6 +8922,10 @@ def _warp_ip_used_locked(ip: str, now: float, blocked: bool,
                     ban_extended = True
                 entry["ban_until"] = new_until
                 entry["ban_kind"] = "rate429"
+        # P1-2：任何推进 block_release_ts 的标脏（含 transport 300s 叠加）都续命
+        _new_release = ledger_policy.block_release_ts(entry, _ttl_for_release)
+        if _new_release > _prev_release:
+            ban_extended = True
     entry["blocked"] = entry.get("blocked", False) or blocked
     # ---- P1 双写 expires_at + P0 影子统计（§3.3 事件契约） ----
     if not blocked:
@@ -15316,6 +15417,20 @@ def _cool_egress_after_recheck(ip, tag, reason="transport"):
                      daemon=True, name="egress-recheck").start()
 
 
+def _slot_stale_ok_info(tag: str | None, ip: str | None) -> tuple[bool, float, float]:
+    """纯内存检测槽位探针 OK 证明是否早于该 IP 上次使用时刻（不引入阻塞 I/O）。"""
+    if not ip:
+        return False, 0.0, 0.0
+    with _WARP_REFRESH_LOCK:
+        raw = _WARP_PROBE_SEEN.get((tag, ip))
+    if raw and raw[0] in _WARP_PROBE_OK:
+        ok_ts = float(raw[1])
+        used_ts = _warp_ip_last_ts(ip)
+        if used_ts and used_ts > ok_ts:
+            return True, ok_ts, used_ts
+    return False, 0.0, 0.0
+
+
 def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None,
                        lock_deadline: float | None = None):
     """挑一台当前健康、且不是刚失败那台的 sing-box，返回 (slot, tag, ip)。
@@ -15389,31 +15504,36 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None,
                     "（池节点=%s）" % gtag)
                 return gate, gtag, None
         return None, None, None
-    # 排序而不是「跳过 serving 后取第一个」：新鲜度第一、延迟第二（见
-    # _slot_pick_key）。candidates 本身是轮询顺序，稳定排序下键完全相同的
-    # 候选仍按游标轮换 —— 不会永远压同一个槽位。
-    candidates.sort(key=lambda c: _slot_pick_key(c[0], c[1], c[2], t0, serving))
-    chosen = candidates[0]
-    # 只观测，不改选择：这台备槽的「OK 证明」有多旧、以及它在证明之后有没有
-    # 被当过出口。被切过去就是在服务真实流量，额度在消耗，而探针下一轮可能
-    # 还没到 —— 这段窗口里台账上的 OK 已经是事实上的过期结论。
-    # 不直接收紧选择条件，是因为没有任何数据说明窗口该多宽；先量出来。
+    # P0-2：纯内存检测 stale_ok_pick（used_ts > ok_ts），优先选择非 stale 健康槽位，
+    # 仅当全部候选都 stale 时才垫底返回，并记录日志/唤醒后台复探（无阻塞 I/O）。
     # 注意不能调 _probe_cache_lookup：它会 +_PROBE_STATS["hit"]，污染探测命中率。
-    try:
-        _c_tag, _c_ip = chosen[1], chosen[2]
-        if _c_ip:
-            with _WARP_REFRESH_LOCK:
-                _raw = _WARP_PROBE_SEEN.get((_c_tag, _c_ip))
-            if _raw and _raw[0] in _WARP_PROBE_OK:
-                _ok_ts = float(_raw[1])
-                _used_ts = _warp_ip_last_ts(_c_ip)
-                if _used_ts and _used_ts > _ok_ts:
-                    _api_stats_inc("stale_ok_pick")
-                    log("· 选槽 %s 出口=%s 的 OK 证明（%.0fs 前）早于它上次被切"
-                        "（%.0fs 前），期间未复验"
-                        % (chosen[0]["name"], _c_ip, t0 - _ok_ts, t0 - _used_ts))
-    except Exception as _e:
-        log("· 选槽证据年龄观测失败（不影响选择）：%s" % _e)
+    stale_info: dict[tuple[str, str | None, str | None], tuple[bool, float, float]] = {}
+    for c in candidates:
+        k = (c[0]["name"], c[1], c[2])
+        try:
+            stale_info[k] = _slot_stale_ok_info(c[1], c[2])
+        except Exception as _e:
+            stale_info[k] = (False, 0.0, 0.0)
+            log("· 选槽证据年龄观测失败（不影响选择）：%s" % _e)
+    candidates.sort(key=lambda c: (
+        1 if stale_info.get((c[0]["name"], c[1], c[2]), (False, 0.0, 0.0))[0] else 0,
+        _slot_pick_key(c[0], c[1], c[2], t0, serving),
+    ))
+    chosen = candidates[0]
+    _c_stale, _ok_ts, _used_ts = stale_info.get(
+        (chosen[0]["name"], chosen[1], chosen[2]), (False, 0.0, 0.0))
+    if _c_stale:
+        _api_stats_inc("stale_ok_pick")
+        log("· 选槽 %s 出口=%s 的 OK 证明（%.0fs 前）早于它上次被切"
+            "（%.0fs 前），期间未复验（全候选均 stale，垫底返回并标记后台复探）"
+            % (chosen[0]["name"], chosen[2], t0 - _ok_ts, t0 - _used_ts))
+        try:
+            with _WARP_LINE_CV:
+                _st = _warp_line_state_locked(chosen[1])
+                _st["next_probe_ts"] = 0.0
+                _WARP_LINE_CV.notify_all()
+        except Exception:
+            pass
     if len(candidates) > 1:
         def _brief(c):
             rank = _warp_ip_rank(c[2], t0, _warp_guard_for_reason("rate429"))
