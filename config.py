@@ -747,7 +747,9 @@ CFG = {
         #     拉长只是少探已验过的地址。地址真被烧时生产侧 `_probe_cache_forget`
         #     会立即作废 OK，不靠这个 TTL 兜底。
         "probe_transient_ttl_sec": 120,
-        "probe_ok_ttl_sec": 1800,
+        # 2026-12-07 P1-1：与 line_fresh_sec=300 对齐，杜绝 300s 重探被 1800s 旧 OK 缓存洗白。
+        "probe_ok_ttl_sec": 300,
+        "transport_line_ok_window_sec": 300,
         # 与探测节奏同量级。旧值 21600 是第二道停探闸：结论一落缓存，
         # 这条地址 6 小时内不再被观测 —— 而那正是最该持续看的对象。
         # 重复探测的代价已被入口的惩罚期短路挡住（判脏地址根本不探）。

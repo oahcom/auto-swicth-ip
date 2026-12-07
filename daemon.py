@@ -1189,7 +1189,7 @@ def _probe_ttl(verdict: str, retry_after: float | None = None) -> float:
         fallback = float(w.get("probe_persistent_ttl_sec", 21600))
         return max(fallback, float(retry_after or 0.0)) if verdict == "quota" else fallback
     if verdict in _WARP_PROBE_OK:
-        return float(w.get("probe_ok_ttl_sec", 1800))
+        return float(w.get("probe_ok_ttl_sec", 300))
     return float(w.get("probe_transient_ttl_sec", 120))
 
 
@@ -1306,7 +1306,7 @@ def _probe_ok_recent(ip: str | None, now: float, window_sec: float) -> bool:
     """该地址是否在 window_sec 内被探针判过 OK（D1 的 line_ok 早退判据）。
 
     只认地址级 OK 且只要「新近」：transport 报障后若探针刚说 OK，换下去的
-    多半是好线（实测 88.7% 会回来服务）。窗口默认 1800s（对齐
+    多半是好线（实测 88.7% 会回来服务）。窗口默认 300s（对齐
     probe_ok_ttl_sec，旧默认 30s 已废止；真故障由二击出局兜底）。查两张表（_WARP_PROBE_SEEN 与换线前实测的
     _PROBE_BEFORE_ROTATE），与 _probe_verdict_for_ip 同源。
     """
@@ -8547,6 +8547,7 @@ def _warp_ip_prefix_cached(ip: str) -> str | None:
 _PREFIX_429_LOCK = threading.Lock()
 _PREFIX_429_HITS: dict[str, dict[str, float]] = {}
 _PREFIX_SOFT_REST: dict[str, float] = {}
+_PREFIX_429_MAX_PREFIXES = 4096
 
 
 def _record_prefix_429(ip: str | None, now: float) -> bool:
@@ -8558,6 +8559,7 @@ def _record_prefix_429(ip: str | None, now: float) -> bool:
     win = float(w.get("prefix_429_window_sec", 600))
     min_ips = max(2, int(w.get("prefix_429_min_ips", 2)))
     rest_sec = float(w.get("prefix_soft_rest_sec", 300))
+    max_prefixes = max(1, int(w.get("prefix_429_max_prefixes", _PREFIX_429_MAX_PREFIXES)))
     if win <= 0 or rest_sec <= 0:
         return False
     cutoff = now - win
@@ -8566,6 +8568,21 @@ def _record_prefix_429(ip: str | None, now: float) -> bool:
         for old_ip in [k for k, ts in hits.items() if ts < cutoff]:
             del hits[old_ip]
         hits[ip] = max(hits.get(ip, 0.0), now)
+        # P2-1：跨前缀过期清理 + 容量上限兜底，防止长期运行字典无界增长
+        for other_net in [
+            k for k, v in _PREFIX_429_HITS.items()
+            if k != net and max(v.values(), default=0.0) < cutoff
+        ]:
+            del _PREFIX_429_HITS[other_net]
+        if len(_PREFIX_429_HITS) > max_prefixes:
+            excess = len(_PREFIX_429_HITS) - max_prefixes
+            victims = sorted(
+                (k for k in _PREFIX_429_HITS if k != net),
+                key=lambda k: max(_PREFIX_429_HITS[k].values(), default=0.0),
+            )[:excess]
+            for k in victims:
+                del _PREFIX_429_HITS[k]
+                _PREFIX_SOFT_REST.pop(k, None)
         for old_net in [k for k, until in _PREFIX_SOFT_REST.items() if until <= now]:
             del _PREFIX_SOFT_REST[old_net]
         if len(hits) >= min_ips:
@@ -8647,7 +8664,7 @@ def _warp_ip_rank(ip: str | None, now: float, window: float) -> tuple[int, int, 
     if entry is None:
         return (0, hot, 0.0)
     probe_ok = entry.get("probe_ok_ts") if isinstance(entry, dict) else None
-    probe_ttl = float(_warp().get("probe_ok_ttl_sec", 1800))
+    probe_ttl = min(float(_warp().get("probe_ok_ttl_sec", 300)), _line_fresh_sec())
     if probe_ok and (now - float(probe_ok)) <= probe_ttl:
         # 越新越优先：取正，调用方用 min()，刚验出来的 OK 排序值最小。
         #
@@ -9036,7 +9053,7 @@ def _warp_model_usable(member: dict, ip: str) -> bool:
     # 切上去，实测每轮换线后的 429 爆发都落在这种线上。主人 2026-10-28 明确说
     # 「600 秒的 OK 会让已被烧掉的地址被切上去，这个是可以接受的」—— 权衡是
     # 省配额优先，代价是复用被烧地址的概率。要收回来就删掉这一段。
-    if cached == "OK":
+    if cached == "OK" and (time.time() - float(hit[1])) <= _line_fresh_sec():
         _PROBE_LAST_VERDICT[tag] = cached
         # 结论可能来自另一条线（同址跨线复用），日志必须说清来源，
         # 否则排障时会把「别的线验过」当成「这条线验过」。
@@ -15530,10 +15547,16 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None,
         try:
             with _WARP_LINE_CV:
                 _st = _warp_line_state_locked(chosen[1])
-                _st["next_probe_ts"] = 0.0
+                _st["last_ok_ts"] = 0.0
+                _st["last_probe_ts"] = 0.0
                 _WARP_LINE_CV.notify_all()
         except Exception:
             pass
+        if chosen[2]:
+            try:
+                _probe_cache_invalidate_ok({chosen[2]})
+            except Exception:
+                pass
     if len(candidates) > 1:
         def _brief(c):
             rank = _warp_ip_rank(c[2], t0, _warp_guard_for_reason("rate429"))
@@ -16653,7 +16676,7 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
         # 防「小探针过、大请求挂」的坏线拿旧 OK 结论长期占坑，代价收敛为
         # 最多牺牲 1 个请求（重放失败即 503，第 2 击正常换线）。
         if reason == "transport" and cur_ip:
-            _okwin = float(cfg.get("transport_line_ok_window_sec", 1800))
+            _okwin = float(cfg.get("transport_line_ok_window_sec", 300))
             _strikes = _line_ok_strike_add(cur_ip, t0)
             if (_strikes <= int(cfg.get("transport_line_ok_max_strikes", 1))
                     and _probe_ok_recent(cur_ip, t0, _okwin)):

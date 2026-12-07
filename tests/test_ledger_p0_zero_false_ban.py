@@ -243,11 +243,85 @@ def test_p0_2_pick_healthy_slot_demotes_stale_ok_pick(monkeypatch):
 
     # 全部候选都 stale 时才垫底返回，并记录 stale_ok_pick 且唤醒后台复探
     daemon._WARP_IP_USED[ip_fresh] = {"ts": now - 5, "blocked": False}
-    daemon._WARP_LINE_STATE["WARP-STALE"] = {"next_probe_ts": now + 999}
+    daemon._WARP_LINE_STATE["WARP-STALE"] = {
+        "ip": ip_stale, "last_ok_ip": ip_stale,
+        "last_ok_ts": now - 10, "last_probe_ts": now - 10,
+    }
     s2, tag2, ip2 = daemon._pick_healthy_slot("slot-1")
     assert s2["name"] == "slot-2" and tag2 == "WARP-STALE" and ip2 == ip_stale
     assert daemon._api_stats.get("stale_ok_pick", 0) == before_cnt + 1
-    assert daemon._WARP_LINE_STATE["WARP-STALE"]["next_probe_ts"] == 0.0
+    assert daemon._WARP_LINE_STATE["WARP-STALE"]["last_ok_ts"] == 0.0
+    assert daemon._WARP_LINE_STATE["WARP-STALE"]["last_probe_ts"] == 0.0
+    needs_probe, _ = daemon._warp_line_needs_probe("WARP-STALE", now)
+    assert needs_probe is True
+    assert ("WARP-STALE", ip_stale) not in daemon._WARP_PROBE_SEEN
+
+
+# ---- 7) 第 1 轮审查 P1-1: probe_ok_ttl_sec=line_fresh_sec=300，301s 不得命中缓存洗白 ----
+
+def test_r1_p1_1_probe_ok_ttl_aligned_and_301s_does_not_whitewash(monkeypatch):
+    assert config.CFG["warp"]["line_fresh_sec"] == 300
+    assert config.CFG["warp"]["probe_ok_ttl_sec"] == 300
+    assert config.CFG["warp"]["transport_line_ok_window_sec"] == 300
+
+    now = 1_800_000_000.0
+    ip = "2a09:bac5:8001:dddd::1"
+    tag = "WARP-TTL-CHECK"
+    daemon._WARP_PROBE_SEEN[(tag, ip)] = ("OK", now - 301.0)
+
+    # 301s 后 _probe_cache_lookup 过期，不得命中
+    assert daemon._probe_cache_lookup(tag, ip, now=now) is None
+
+    # 即使人为调大 probe_ok_ttl_sec=1800 而 line_fresh_sec=300，
+    # _warp_model_usable 在 301s 后也绝不得用旧 OK 缓存跳过实测并洗白 last_ok_ts
+    monkeypatch.setitem(daemon.CFG, "warp", {
+        **daemon.CFG["warp"],
+        "probe_ok_ttl_sec": 1800,
+        "line_fresh_sec": 300,
+        "refresh_model_check": True,
+    })
+    daemon._WARP_PROBE_SEEN[(tag, ip)] = ("OK", now - 301.0)
+    monkeypatch.setattr(daemon.time, "time", lambda: now)
+    monkeypatch.setattr(daemon, "_warp_probe_blind", lambda *a, **k: False)
+    probed = []
+    import probe_warp
+    monkeypatch.setattr(
+        probe_warp, "probe",
+        lambda port, timeout, ip=None: (
+            probed.append((port, ip)), ("quota", 0.2, "mock-quota", None)
+        )[1],
+    )
+    ok = daemon._warp_model_usable({"tag": tag, "port": 2300}, ip)
+    assert ok is False
+    assert probed == [(2300, ip)], "301s 旧 OK 不得跳过实测洗白"
+
+
+# ---- 8) 第 1 轮审查 P2-1: _PREFIX_429_HITS 跨前缀过期清理与容量上限 ----
+
+def test_r1_p2_1_prefix_429_hits_prunes_expired_and_caps_capacity(monkeypatch):
+    now = 1_800_000_000.0
+    monkeypatch.setitem(daemon.CFG, "warp", {
+        **daemon.CFG["warp"],
+        "prefix_429_window_sec": 600,
+        "prefix_429_max_prefixes": 3,
+    })
+
+    # 先写入 2 个已过期的旧 /64
+    daemon._record_prefix_429("2a09:bac5:9001:1::1", now - 1000)
+    daemon._record_prefix_429("2a09:bac5:9001:2::1", now - 900)
+    assert len(daemon._PREFIX_429_HITS) == 2
+
+    # 写入新 /64 时应自动清掉所有已过期的其他 /64
+    daemon._record_prefix_429("2a09:bac5:9001:3::1", now)
+    assert list(daemon._PREFIX_429_HITS.keys()) == ["2a09:bac5:9001:3::/64"]
+
+    # 连续写入超过 max_prefixes=3 的活跃 /64，应按最旧淘汰并保持上限 <= 3
+    daemon._record_prefix_429("2a09:bac5:9001:4::1", now + 1)
+    daemon._record_prefix_429("2a09:bac5:9001:5::1", now + 2)
+    daemon._record_prefix_429("2a09:bac5:9001:6::1", now + 3)
+    assert len(daemon._PREFIX_429_HITS) == 3
+    assert "2a09:bac5:9001:3::/64" not in daemon._PREFIX_429_HITS
+    assert "2a09:bac5:9001:6::/64" in daemon._PREFIX_429_HITS
 
 
 # ---- 6) P1-2: transport 300s 叠加标脏不违背 INV-1 ----
