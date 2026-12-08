@@ -101,7 +101,7 @@ def verify_egress(proxy_url=None):
                 "http": proxy_url, "https": proxy_url
             })
         )
-    loc = colo = None
+    loc = colo = egress_ip = None
     status = "unavailable"
     headers = {"User-Agent": USER_AGENT, "Accept": "text/plain"}
     try:
@@ -113,13 +113,14 @@ def verify_egress(proxy_url=None):
         )
         loc = fields.get("loc", "").strip().upper() or None
         colo = fields.get("colo", "").strip().upper() or None
+        egress_ip = fields.get("ip", "").strip() or None
     except Exception as exc:
-        return False, loc, colo, status, f"trace failure: {exc}"
+        return False, loc, colo, status, f"trace failure: {exc}", egress_ip
 
     if not loc:
-        return False, loc, colo, status, "unreadable location"
+        return False, loc, colo, status, "unreadable location", egress_ip
     if loc in BLOCKED_LOCS:
-        return False, loc, colo, status, f"blocked loc={loc}"
+        return False, loc, colo, status, f"blocked loc={loc}", egress_ip
 
     request = urllib.request.Request(
         REQUIREMENTS_URL,
@@ -140,10 +141,19 @@ def verify_egress(proxy_url=None):
     except urllib.error.HTTPError as exc:
         status = exc.code
         if status in (403, 429):
-            return False, loc, colo, status, f"chat-requirements HTTP {status}"
+            return (
+                False, loc, colo, status,
+                f"chat-requirements HTTP {status}", egress_ip,
+            )
     except Exception as exc:
-        return False, loc, colo, status, f"requirements failure: {exc}"
-    return True, loc, colo, status, "verified"
+        return False, loc, colo, status, f"requirements failure: {exc}", egress_ip
+    return True, loc, colo, status, "verified", egress_ip
+
+
+def _unpack_egress(result):
+    if len(result) >= 6:
+        return result[0], result[1], result[2], result[3], result[4], result[5]
+    return result[0], result[1], result[2], result[3], result[4], None
 
 
 def ensure_state(state):
@@ -237,10 +247,16 @@ def _prepare_delay_cache(names, state, cache):
     return cache
 
 
-def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
+def _check_account_slots(
+    state, delay_cache=None, occupied=None, proxies=None,
+    occupied_ips=None, slot_ips=None,
+):
     prepare_cache = delay_cache is None
     delay_cache = delay_cache if delay_cache is not None else {}
     occupied = occupied if occupied is not None else set()
+    occupied_ips = occupied_ips if occupied_ips is not None else set()
+    slot_ips = slot_ips if slot_ips is not None else {}
+    node_ips = {}
     if proxies is None:
         try:
             proxies = req("/proxies").get("proxies", {})
@@ -290,7 +306,11 @@ def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
         duplicate = bool(current and current in occupied)
         is_bad_name = _bad_name(current)
         delay = delay_cache.get(current) if current else None
-        ok, loc, colo, status, reason = verify_egress(_proxy_url(index))
+        ok, loc, colo, status, reason, egress_ip = _unpack_egress(
+            verify_egress(_proxy_url(index))
+        )
+        if current and egress_ip:
+            node_ips[current] = egress_ip
         if current and loc in BLOCKED_LOCS:
             state["blocked_region"][current] = loc or True
             ok = False
@@ -299,20 +319,19 @@ def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
             or quarantined(state, current)
             or current in state["blocked_region"]
         )
-        bad = unhealthy or duplicate
+        duplicate_ip = bool(
+            not unhealthy and egress_ip and egress_ip in occupied_ips
+        )
+        bad = unhealthy or duplicate or duplicate_ip
         log(
             f"{tag}: current={current} delay={delay}ms loc={loc or 'unknown'} "
-            f"colo={colo or 'unknown'} status={status} egress_ok={ok} "
-            f"duplicate={duplicate}"
+            f"colo={colo or 'unknown'} ip={egress_ip or 'unknown'} "
+            f"status={status} egress_ok={ok} "
+            f"duplicate={duplicate} duplicate_ip={duplicate_ip}"
         )
 
-        if bad:
-            why = (
-                "duplicate acct assignment" if duplicate else
-                "HK/WARP name" if is_bad_name else
-                reason if not ok else
-                "quarantined" if current else "missing current node"
-            )
+        high_latency_trigger = False
+        if unhealthy or duplicate:
             if current and (is_bad_name or not ok):
                 quarantine(
                     state, current,
@@ -320,10 +339,21 @@ def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
                     loc, colo, status,
                 )
             slot_state["high_delay_streak"] = 0
+        elif duplicate_ip:
+            if delay is not None and delay > MAX_ACCEPTABLE_MS:
+                slot_state["high_delay_streak"] += 1
+                high_latency_trigger = (
+                    slot_state["high_delay_streak"] >= HIGH_DELAY_STREAK_LIMIT
+                )
+            else:
+                slot_state["high_delay_streak"] = 0
         elif delay is not None and delay <= MAX_ACCEPTABLE_MS:
             slot_state["high_delay_streak"] = 0
             if current:
                 occupied.add(current)
+            if egress_ip:
+                occupied_ips.add(egress_ip)
+                slot_ips[tag] = egress_ip
             continue
         elif delay is not None:
             slot_state["high_delay_streak"] += 1
@@ -335,13 +365,21 @@ def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
                 )
                 if current:
                     occupied.add(current)
+                if egress_ip:
+                    occupied_ips.add(egress_ip)
+                    slot_ips[tag] = egress_ip
                 continue
+            high_latency_trigger = True
         else:
             slot_state["high_delay_streak"] = 0
             if current:
                 occupied.add(current)
+            if egress_ip:
+                occupied_ips.add(egress_ip)
+                slot_ips[tag] = egress_ip
             continue
 
+        must_switch = unhealthy or duplicate or high_latency_trigger
         unique = [
             name for name in info.get("all", [])
             if isinstance(name, str) and name and name != current
@@ -367,19 +405,23 @@ def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
         if unhealthy:
             groups.append((shared, True))
         switched = False
+        fallback_candidate = None
+        last_put = current
         for candidates, is_shared in groups:
             probed = []
             for name in candidates:
                 candidate_delay = delay_cache.get(name)
-                if candidate_delay is None:
+                if candidate_delay is None or candidate_delay > MAX_ACCEPTABLE_MS:
                     continue
                 if not bad and delay is not None and (
-                    candidate_delay > MAX_ACCEPTABLE_MS
-                    or candidate_delay >= delay
+                    candidate_delay >= delay
                 ):
                     continue
-                probed.append((candidate_delay, name))
-            for candidate_delay, name in sorted(probed):
+                if not must_switch and node_ips.get(name) in occupied_ips:
+                    continue
+                ip_known_dup = 1 if node_ips.get(name) in occupied_ips else 0
+                probed.append((ip_known_dup, candidate_delay, name))
+            for _, candidate_delay, name in sorted(probed):
                 if not is_shared and (
                     name in other_occupied or name in occupied
                 ):
@@ -393,13 +435,16 @@ def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
                     continue
                 try:
                     req(f"/proxies/{tag}", method="PUT", data={"name": name})
+                    last_put = name
                 except Exception as exc:
                     log(f"{tag}: switch failed {current} -> {name}: {exc}")
                     continue
 
-                new_ok, new_loc, new_colo, new_status, new_reason = (
-                    verify_egress(_proxy_url(index))
+                new_ok, new_loc, new_colo, new_status, new_reason, new_ip = (
+                    _unpack_egress(verify_egress(_proxy_url(index)))
                 )
+                if new_ip:
+                    node_ips[name] = new_ip
                 if not new_ok or new_loc in BLOCKED_LOCS:
                     if new_loc in BLOCKED_LOCS:
                         state["blocked_region"][name] = new_loc or True
@@ -418,13 +463,25 @@ def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
                                 f"/proxies/{tag}", method="PUT",
                                 data={"name": current}
                             )
+                            last_put = current
                         except Exception as exc:
                             log(f"{tag}: restore failed: {exc}")
+                    continue
+
+                if new_ip and new_ip in occupied_ips:
+                    if must_switch and fallback_candidate is None:
+                        fallback_candidate = (
+                            name, candidate_delay, confirm,
+                            new_loc, new_colo, new_status, new_ip,
+                        )
                     continue
 
                 slot_state["node"] = name
                 slot_state["high_delay_streak"] = 0
                 occupied.add(name)
+                if new_ip:
+                    occupied_ips.add(new_ip)
+                    slot_ips[tag] = new_ip
                 assigned[tag] = name
                 info["now"] = name
                 item["current"] = name
@@ -432,15 +489,57 @@ def _check_account_slots(state, delay_cache=None, occupied=None, proxies=None):
                 log(
                     f"{tag}: rotated {current} ({delay}ms) -> {name} "
                     f"({candidate_delay}ms confirm={confirm}ms; "
-                    f"loc={new_loc} colo={new_colo} status={new_status})"
+                    f"loc={new_loc} colo={new_colo} ip={new_ip or 'unknown'} "
+                    f"status={new_status})"
                 )
                 break
             if switched:
                 break
 
+        if not switched and fallback_candidate is not None:
+            (
+                fb_name, fb_delay, fb_confirm,
+                fb_loc, fb_colo, fb_status, fb_ip,
+            ) = fallback_candidate
+            applied = last_put == fb_name
+            if not applied:
+                try:
+                    req(f"/proxies/{tag}", method="PUT", data={"name": fb_name})
+                    applied = True
+                except Exception as exc:
+                    log(
+                        f"{tag}: fallback switch failed "
+                        f"{current} -> {fb_name}: {exc}"
+                    )
+            if applied:
+                slot_state["node"] = fb_name
+                slot_state["high_delay_streak"] = 0
+                occupied.add(fb_name)
+                if fb_ip:
+                    occupied_ips.add(fb_ip)
+                    slot_ips[tag] = fb_ip
+                assigned[tag] = fb_name
+                info["now"] = fb_name
+                item["current"] = fb_name
+                switched = True
+                log(
+                    f"{tag}: rotated {current} ({delay}ms) -> {fb_name} "
+                    f"({fb_delay}ms confirm={fb_confirm}ms; "
+                    f"loc={fb_loc} colo={fb_colo} ip={fb_ip or 'unknown'} "
+                    f"status={fb_status} shared_ip=True)"
+                )
+
         if not switched:
+            if current and last_put != current and not quarantined(state, current):
+                try:
+                    req(f"/proxies/{tag}", method="PUT", data={"name": current})
+                except Exception as exc:
+                    log(f"{tag}: restore failed: {exc}")
             if current:
                 occupied.add(current)
+            if egress_ip:
+                occupied_ips.add(egress_ip)
+                slot_ips[tag] = egress_ip
             log(f"{tag}: rotation exhausted; keeping {current or 'unknown'}")
 
 
@@ -448,6 +547,7 @@ def check_once(state=None):
     state = ensure_state(state)
     started = time.monotonic()
     proxies = {}
+    slot_ips = {}
     try:
         prune(state)
         try:
@@ -476,12 +576,18 @@ def check_once(state=None):
         cache = {}
         _prepare_delay_cache(names, state, cache)
         occupied = {current} if current else set()
+        occupied_ips = set()
         if proxies:
-            _check_account_slots(state, cache, occupied, proxies)
+            _check_account_slots(
+                state, cache, occupied, proxies,
+                occupied_ips=occupied_ips, slot_ips=slot_ips,
+            )
 
         is_hk = _bad_name(current)
         cur_delay = cache.get(current) if current else None
-        ok, loc, colo, status, reason = verify_egress()
+        ok, loc, colo, status, reason, cur_ip = _unpack_egress(verify_egress())
+        if cur_ip:
+            slot_ips["proxy"] = cur_ip
         if current and loc in BLOCKED_LOCS:
             state["blocked_region"][current] = loc or True
             ok = False
@@ -491,7 +597,8 @@ def check_once(state=None):
         )
         log(
             f"current: {current} delay={cur_delay}ms loc={loc or 'unknown'} "
-            f"colo={colo or 'unknown'} status={status} egress_ok={ok}"
+            f"colo={colo or 'unknown'} ip={cur_ip or 'unknown'} "
+            f"status={status} egress_ok={ok}"
         )
         if bad:
             if current and (is_hk or not ok):
@@ -548,7 +655,9 @@ def check_once(state=None):
             except Exception as exc:
                 log(f"switch failed: {name}: {exc}")
                 continue
-            verified, new_loc, new_colo, new_status, new_reason = verify_egress()
+            verified, new_loc, new_colo, new_status, new_reason, new_ip = (
+                _unpack_egress(verify_egress())
+            )
             if not verified or new_loc in BLOCKED_LOCS:
                 if new_loc in BLOCKED_LOCS:
                     state["blocked_region"][name] = new_loc or True
@@ -568,10 +677,15 @@ def check_once(state=None):
             state["node"] = name
             state["high_delay_streak"] = 0
             proxies["proxy"] = {"now": name}
+            if new_ip:
+                slot_ips["proxy"] = new_ip
+            else:
+                slot_ips.pop("proxy", None)
             log(
                 f"rotated: {current} ({cur_delay}ms loc={loc} colo={colo} "
-                f"status={status}) -> {name} ({best_delay}ms "
-                f"loc={new_loc} colo={new_colo} status={new_status})"
+                f"ip={cur_ip or 'unknown'} status={status}) -> {name} "
+                f"({best_delay}ms loc={new_loc} colo={new_colo} "
+                f"ip={new_ip or 'unknown'} status={new_status})"
             )
             break
     finally:
@@ -583,9 +697,11 @@ def check_once(state=None):
         counts = {}
         for name in selected:
             counts[name] = counts.get(name, 0) + 1
+        unique_ips = len({ip for ip in slot_ips.values() if ip})
         log(
             f"cycle_sec={time.monotonic() - started:.2f} "
             f"slots={len(selected)} unique_nodes={len(counts)} "
+            f"unique_ips={unique_ips} "
             f"max_shared={max(counts.values(), default=0)}"
         )
 
