@@ -8,7 +8,7 @@ import slot7_latency_rotate as rotate
 
 
 @pytest.mark.parametrize("status", [429, 403])
-def test_verify_egress_http_errors_return_five_tuple(monkeypatch, status):
+def test_verify_egress_http_errors_return_six_tuple(monkeypatch, status):
     trace = MagicMock()
     trace.__enter__.return_value.read.return_value = b"loc=US\ncolo=SJC\n"
     error = urllib.error.HTTPError(
@@ -19,10 +19,10 @@ def test_verify_egress_http_errors_return_five_tuple(monkeypatch, status):
         rotate.PROXY_OPENER, "open", MagicMock(side_effect=[trace, error])
     )
     result = rotate.verify_egress()
-    assert len(result) == 5
+    assert len(result) == 6
     assert result == (
         False, "US", "SJC", status,
-        f"chat-requirements HTTP {status}",
+        f"chat-requirements HTTP {status}", None,
     )
 
 
@@ -794,3 +794,210 @@ def test_state_is_json_serializable_after_check_once(monkeypatch):
     restored = rotate.ensure_state(json.loads(json.dumps(state)))
     assert restored["blocked_region"]["old-hk"] == "HK"
     assert "dead" in restored["dead_cache"]
+
+
+def test_verify_egress_extracts_ip_and_handles_missing_ip(monkeypatch):
+    trace_with_ip = MagicMock()
+    trace_with_ip.__enter__.return_value.read.return_value = (
+        b"fl=12f34\nip=203.0.113.42\nloc=US\ncolo=SJC\n"
+    )
+    ok_resp_1 = MagicMock()
+    ok_resp_1.__enter__.return_value.getcode.return_value = 200
+    ok_resp_1.__enter__.return_value.read.return_value = b"{}"
+    monkeypatch.setattr(
+        rotate.PROXY_OPENER, "open",
+        MagicMock(side_effect=[trace_with_ip, ok_resp_1]),
+    )
+    assert rotate.verify_egress() == (
+        True, "US", "SJC", 200, "verified", "203.0.113.42",
+    )
+
+    trace_no_ip = MagicMock()
+    trace_no_ip.__enter__.return_value.read.return_value = b"loc=US\ncolo=SJC\n"
+    ok_resp_2 = MagicMock()
+    ok_resp_2.__enter__.return_value.getcode.return_value = 200
+    ok_resp_2.__enter__.return_value.read.return_value = b"{}"
+    monkeypatch.setattr(
+        rotate.PROXY_OPENER, "open",
+        MagicMock(side_effect=[trace_no_ip, ok_resp_2]),
+    )
+    assert rotate.verify_egress() == (
+        True, "US", "SJC", 200, "verified", None,
+    )
+
+
+def test_acct_slots_dedup_same_egress_ip_when_low_latency_available(
+    monkeypatch, capsys,
+):
+    selected = {
+        "proxy": "main-node",
+        "proxy-acct1": "node-1",
+        "proxy-acct2": "node-2",
+    }
+    all_nodes = ["main-node", "node-1", "node-2", "node-3", "node-4"]
+    node_ip_map = {
+        "main-node": "198.51.100.10",
+        "node-1": "203.0.113.1",
+        "node-2": "203.0.113.1",
+        "node-3": "203.0.113.2",
+        "node-4": "203.0.113.3",
+    }
+
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                tag: {"now": name, "all": all_nodes}
+                for tag, name in selected.items()
+            }}
+        tag = path.rsplit("/", 1)[-1]
+        if method == "PUT":
+            selected[tag] = data["name"]
+            return {}
+        return {"now": selected[tag], "all": all_nodes}
+
+    def fake_verify(url=None):
+        if url == "http://127.0.0.1:7901":
+            node = selected["proxy-acct1"]
+        elif url == "http://127.0.0.1:7902":
+            node = selected["proxy-acct2"]
+        else:
+            node = selected["proxy"]
+        return True, "US", "SJC", 200, "verified", node_ip_map[node]
+
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", lambda name: 60)
+    monkeypatch.setattr(rotate, "verify_egress", fake_verify)
+    state = rotate.ensure_state({
+        "node": "main-node", "high_delay_streak": 0,
+        "quarantine": {}, "acct_slots": {},
+    })
+    rotate.check_once(state)
+    output = capsys.readouterr().out
+
+    assert selected["proxy-acct1"] == "node-1"
+    assert selected["proxy-acct2"] == "node-3"
+    assert "node-2" not in state["quarantine"]
+    assert "unique_ips=3" in output
+
+
+def test_acct_slots_allow_duplicate_ip_when_low_latency_exhausted(
+    monkeypatch, capsys,
+):
+    selected = {
+        "proxy": "main-node",
+        "proxy-acct1": "node-1",
+        "proxy-acct2": "node-2",
+        "proxy-acct3": "node-3",
+    }
+    all_nodes = [
+        "main-node", "node-1", "node-2", "node-3", "node-4", "slow-unique",
+    ]
+    delays = {
+        "main-node": 50,
+        "node-1": 50,
+        "node-2": 60,
+        "node-3": 70,
+        "node-4": 80,
+        "slow-unique": 2500,
+    }
+    node_ip_map = {
+        "main-node": "203.0.113.1",
+        "node-1": "203.0.113.1",
+        "node-2": "203.0.113.1",
+        "node-3": "203.0.113.1",
+        "node-4": "203.0.113.1",
+        "slow-unique": "198.51.100.99",
+    }
+    verify_calls = 0
+
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                tag: {"now": name, "all": all_nodes}
+                for tag, name in selected.items()
+            }}
+        tag = path.rsplit("/", 1)[-1]
+        if method == "PUT":
+            selected[tag] = data["name"]
+            return {}
+        return {"now": selected[tag], "all": all_nodes}
+
+    def fake_verify(url=None):
+        nonlocal verify_calls
+        verify_calls += 1
+        if url == "http://127.0.0.1:7901":
+            node = selected["proxy-acct1"]
+        elif url == "http://127.0.0.1:7902":
+            node = selected["proxy-acct2"]
+        elif url == "http://127.0.0.1:7903":
+            node = selected["proxy-acct3"]
+        else:
+            node = selected["proxy"]
+        return True, "US", "SJC", 200, "verified", node_ip_map[node]
+
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", lambda name: delays[name])
+    monkeypatch.setattr(rotate, "verify_egress", fake_verify)
+    state = rotate.ensure_state({
+        "node": "main-node", "high_delay_streak": 0,
+        "quarantine": {}, "acct_slots": {},
+    })
+    rotate.check_once(state)
+    output = capsys.readouterr().out
+
+    assert selected["proxy-acct1"] == "node-1"
+    assert selected["proxy-acct2"] == "node-2"
+    assert selected["proxy-acct3"] == "node-3"
+    assert "slow-unique" not in selected.values()
+    assert not state["quarantine"]
+    assert verify_calls <= 6
+    assert "unique_ips=1" in output
+
+
+def test_unhealthy_slot_falls_back_to_shared_ip_low_latency_node(monkeypatch):
+    selected = {
+        "proxy": "main-node",
+        "proxy-acct1": "node-1",
+        "proxy-acct2": "bad-node",
+    }
+    all_nodes = ["main-node", "node-1", "bad-node", "node-2", "slow-unique"]
+    delays = {
+        "main-node": 50,
+        "node-1": 50,
+        "bad-node": 50,
+        "node-2": 60,
+        "slow-unique": 2500,
+    }
+
+    def fake_req(path, method="GET", data=None, timeout=6):
+        if path == "/proxies":
+            return {"proxies": {
+                tag: {"now": name, "all": all_nodes}
+                for tag, name in selected.items()
+            }}
+        tag = path.rsplit("/", 1)[-1]
+        if method == "PUT":
+            selected[tag] = data["name"]
+            return {}
+        return {"now": selected[tag], "all": all_nodes}
+
+    def fake_verify(url=None):
+        if url == "http://127.0.0.1:7902" and selected["proxy-acct2"] == "bad-node":
+            return False, "US", "SJC", 403, "chat-requirements HTTP 403", "203.0.113.9"
+        if url == "http://127.0.0.1:7902" and selected["proxy-acct2"] == "slow-unique":
+            return True, "US", "SJC", 200, "verified", "198.51.100.99"
+        return True, "US", "SJC", 200, "verified", "203.0.113.1"
+
+    monkeypatch.setattr(rotate, "req", fake_req)
+    monkeypatch.setattr(rotate, "measure", lambda name: delays[name])
+    monkeypatch.setattr(rotate, "verify_egress", fake_verify)
+    state = rotate.ensure_state({
+        "node": "main-node", "high_delay_streak": 0,
+        "quarantine": {}, "acct_slots": {},
+    })
+    rotate.check_once(state)
+
+    assert selected["proxy-acct1"] == "node-1"
+    assert selected["proxy-acct2"] == "node-2"
+    assert rotate.quarantined(state, "bad-node")
+    assert not rotate.quarantined(state, "node-2")
