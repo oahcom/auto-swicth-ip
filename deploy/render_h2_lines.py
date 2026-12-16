@@ -537,7 +537,7 @@ def _render_unlocked(print_only: bool = False) -> int:
         print("⚠ 读不到 singbox-config.json 的 dns，用最小 DNS 段兜底"
               "（先跑 parse_subscription.py 可消除此告警）", file=sys.stderr)
         prod_dns = {"servers": [
-            {"type": "https", "tag": "dns-airport", "server": "custom.juhazf.cn",
+            {"type": "https", "tag": "dns-airport", "server": "hao.juhazf.cn",
              "path": "/inst", "domain_resolver": "dns-default"},
             {"type": "local", "tag": "dns-default"},
         ]}
@@ -657,7 +657,7 @@ def _render_unlocked(print_only: bool = False) -> int:
     # **设备不够就自动建**（用户规则 2026-11-05）。新块冒出来时渠道数会超过
     # 设备数，过去这一步靠人跑 h2-add-devices.sh，于是新 colo 永远停在
     # 「块有了、线没有」。--print 不注册：那是只读预览，注册会消耗 CF 配额。
-    if want_n > len(devs) and not print_only:
+    if want_n > len(devs) and not print_only and not (PROJECT / ".warp" / "registration.paused").exists():
         short = want_n - len(devs)
         print(f"＋ 设备不足（需要 {want_n} 台，现有 {len(devs)} 台），"
               f"自动注册 {short} 台…", file=sys.stderr)

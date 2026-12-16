@@ -4286,6 +4286,13 @@ def _warp_line_state_path() -> str:
     return (os.environ.get("WARP_LINE_STATE_FILE_PATH")
             or _WARP_LINE_STATE_FILE)
 
+# 注册暂停闸：只停自动注册，不停 daemon/隧道/换线。删掉哨兵即恢复。
+_REGISTRATION_PAUSE_FILE = os.path.join(_PROJECT, ".warp", "registration.paused")
+
+
+def _warp_registration_paused() -> bool:
+    return os.path.exists(_REGISTRATION_PAUSE_FILE)
+
 
 def _warp_line_state_locked(tag: str) -> dict:
     st = _WARP_LINE_STATE.get(tag)
@@ -6028,6 +6035,8 @@ def _ensure_backfill_line(max_new: int = 1) -> list[int]:
         return []
 
     # ② 一台储量都没有：注册新设备，接着最大槽位往后编。
+    if _warp_registration_paused():
+        return []
     registered = [i for i in range(1, 100)
                   if (warp_wg.line_dir(i) / "profile.conf").exists()]
     if len(registered) >= _WG_MAX_LINES:
@@ -12558,6 +12567,8 @@ def _ensure_spare_devices(want: int = 2, max_new: int = 3) -> list[int]:
     30/90/240s 退避，撞上了就等下一轮（`_AUTODIAG_MIN_GAP`=30min），不在
     本地硬撑重试 —— 那只会把限流窗口越拉越长。
     """
+    if _warp_registration_paused():
+        return []
     try:
         import warp_diag
         import warp_wg
@@ -12659,6 +12670,8 @@ def _reregister_noaddr_devices() -> None:
     WireGuard 密钥注册到 CF。根因明确（>30min 无地址）就该自动恢复，
     不该等人工介入（2026-11-14 用户指令）。
     """
+    if _warp_registration_paused():
+        return
     now = time.time()
     threshold = 30 * 60  # 30 分钟
     # Honour the same path override as the state loader/saver. Hard-coding the
@@ -12674,36 +12687,69 @@ def _reregister_noaddr_devices() -> None:
     if not lines:
         return
 
-    # 找出无地址超 30 分钟的线
+    # 找出无地址超 30 分钟的线（附 6h 单线冷却 + 每轮最多 2 台上限，避免把上游/DNS 故障当账号问题狂注册）
+    rereg_cooldown = 6 * 3600
     victims = []
     for tag, st in lines.items():
         if not isinstance(st, dict):
             continue
         since = float(st.get("ban_noaddr_since") or 0)
-        if since and (now - since) > threshold:
-            victims.append((tag, st, now - since))
+        last_rereg = float(st.get("last_reregister_ts") or 0)
+        if since and (now - since) > threshold and (now - last_rereg) > rereg_cooldown:
+            victims.append((tag, st, (now - since) / 60.0))
 
     if not victims:
         return
 
-    log(f"🔧 自动恢复 {len(victims)} 条无地址线（>30min）")
-
-    # 找 tag → unit name 的映射（与 channel_report._service_of_tag 同逻辑）
-    # 简化：从 /etc/systemd/system 扫 usque-h2-* 单元的 WorkingDirectory
-    # 匹配设备目录，再通过 device config.json 判断是哪条线。
-    # 实际用 tag → unit 的映射更精确，但 daemon 里已有 svc_of 逻辑。
-    # 这里直接按 tag 找 usque-h2-* 单元（tag 里的数字 → unit 序号）。
     import re as _re
     proj = _PROJECT
     usque_bin = os.path.join(proj, ".warp", "usque", "usque")
 
+    _TRANSPORT_ERR_MARKERS = (
+        "connection reset by peer",
+        "connection refused",
+        "i/o timeout",
+        "nxdomain",
+        "no such host",
+        "broken pipe",
+        "context deadline exceeded",
+        "network is unreachable",
+    )
+    _CRED_ERR_MARKERS = (
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "revoked",
+        "invalid token",
+        "socks closed during negotiation",
+    )
+
+    attempted = 0
+    skipped_non_cred = 0
     for tag, st, age_min in victims:
+        if attempted >= 2:
+            break
         # 从 tag 提取序号（如 WARP-H2-SLC-14 → usque-h2-14）
         m = _re.search(r'(\d+)$', tag)
         if not m:
             continue
         idx = m.group(1)
         unit_name = f"usque-h2-{idx}.service"
+
+        # 根因门禁：查 usque 近期日志，明确排除上游代理/DNS/网络故障；
+        # 只有出现凭据/认证失效特征且无传输层断连时才允许重注册账号。
+        try:
+            jr = subprocess.run(
+                ["journalctl", "-u", unit_name, "-n", "30", "--no-pager"],
+                capture_output=True, text=True, timeout=5)
+            jlog = (jr.stdout or "").lower()
+        except (OSError, subprocess.TimeoutExpired):
+            skipped_non_cred += 1
+            continue
+        if any(mk in jlog for mk in _TRANSPORT_ERR_MARKERS) or not any(mk in jlog for mk in _CRED_ERR_MARKERS):
+            skipped_non_cred += 1
+            continue
 
         # 找设备目录（从单元 WorkingDirectory 或已知设备映射）
         # 用 systemctl show 拿 WorkingDirectory
@@ -12721,7 +12767,9 @@ def _reregister_noaddr_devices() -> None:
         if not os.path.exists(config):
             continue
 
-        log(f"  ↻ 重注册 {tag}（无地址 {age_min:.0f}min）→ {wd}")
+        attempted += 1
+        st["last_reregister_ts"] = now
+        log(f"  ↻ 重注册 {tag}（无地址 {age_min:.0f}min，已核实凭据错误）→ {wd}")
 
         # 1. 备份旧配置
         try:

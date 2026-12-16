@@ -541,6 +541,23 @@ def test_clash_transport_roundtrip():
             f"{ptype} {net} transport 丢失: URL={url}"
 
 
+def test_clash_anytls_dialer_proxy_roundtrip():
+    """Clash anytls + dialer-proxy 必须保留密码/ALPN，并把中转节点名解析为 detour tag。"""
+    proxies = [
+        {"type": "vless", "name": "relay", "server": "1.2.3.4", "port": 80,
+         "uuid": "u", "tls": False, "network": "ws"},
+        {"type": "anytls", "name": "node", "server": "5.6.7.8", "port": 443,
+         "password": "p@ss", "sni": "s.example.com", "alpn": ["h2", "http/1.1"],
+         "client-fingerprint": "chrome", "dialer-proxy": "relay"},
+    ]
+    name_to_tag = {p["name"]: ps._clash_proxy_tag(p) for p in proxies}
+    url = ps._clash_proxy_to_url(proxies[1], name_to_tag)
+    out = ps.parse_anytls(url)
+    assert out["detour"] == "1.2.3.4:80-vl"
+    assert out["password"] == "p@ss"
+    assert out["tls"]["alpn"] == ["h2", "http/1.1"]
+
+
 def test_stderr_reason_picks_exception_line():
     """traceback 的异常行可能不在最后（后续警告会淹没它）。"""
     s = "Traceback:\n  File x\nNameError: boom\ntrailing warning"

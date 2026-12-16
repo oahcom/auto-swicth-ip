@@ -54,7 +54,7 @@ BASE_NODE_PORT = 20000
 BASE_BRIDGE_PORT = 44400
 BASE_OUT_PORT = 11400
 
-DOH_SERVER = "custom.juhazf.cn"
+DOH_SERVER = "hao.juhazf.cn"
 DOH_PATH = "/inst"
 
 

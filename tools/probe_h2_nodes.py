@@ -98,7 +98,7 @@ def h2_singbox(node: dict, inbound_port: int) -> dict:
         dns = json.loads((PROJECT / "singbox-config.json").read_text())["dns"]
     except (OSError, ValueError, KeyError):
         dns = {"servers": [
-            {"type": "https", "tag": "dns-airport", "server": "custom.juhazf.cn",
+            {"type": "https", "tag": "dns-airport", "server": "hao.juhazf.cn",
              "path": "/inst", "domain_resolver": "dns-default"},
             {"type": "local", "tag": "dns-default"}]}
     return {

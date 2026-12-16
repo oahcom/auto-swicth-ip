@@ -1256,9 +1256,9 @@ SUBSCRIPTION_KEYS = ("okz", "hd23n", "dasho", "dasho_alt")
 # 都是这个死法（`us.bing.com`、`hk-aws-*.acczzz.com`、`unamecf*`）。
 AIRPORT_DNS_SUFFIXES = ("okzdns.com", "juhazf.cn", "hi2026.net", "acczzz.com",
                         "bing.com")
-AIRPORT_DNS_URL = "https://custom.juhazf.cn/inst"
+AIRPORT_DNS_URL = "https://hao.juhazf.cn/inst"
 AIRPORT_DNS_TAG = "dns-airport"
-AIRPORT_DNS_HOST = "custom.juhazf.cn"
+AIRPORT_DNS_HOST = "hao.juhazf.cn"
 AIRPORT_DNS_PATH = "/inst"
 
 
