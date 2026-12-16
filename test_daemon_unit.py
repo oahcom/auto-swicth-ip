@@ -4167,8 +4167,18 @@ def test_refresh_has_no_pool_wide_cap(monkeypatch):
         "已有 19 条在重启时第 20 条仍须放行"
 
 
+<<<<<<< HEAD
+<<<<<<< Updated upstream
+def test_classify_egress_error_separates_provider_quota_from_egress_rate_limit():
+    """Free usage limit reached 跨独立代理出口仍返回同一 Retry-After，不是 IP 故障。"""
+=======
 def test_classify_egress_error_treats_free_usage_limit_as_ip_rate_limit():
     """Free usage limit reached 是出口 IP 级限流，必须触发 rate429。"""
+>>>>>>> Stashed changes
+=======
+def test_classify_egress_error_treats_free_usage_limit_as_ip_rate_limit():
+    """Free usage limit reached 是出口 IP 级限流，必须触发 rate429。"""
+>>>>>>> 1f1d577b7031f1c0a0177e2ea62823511035f274
     new_wording = ('{"type":"error","error":{"type":"FreeUsageLimitError",'
                    '"message":"Free usage limit reached. Subscribe to OpenCode Go '
                    'to keep going: https://opencode.ai/go"}}')
@@ -5374,6 +5384,7 @@ def test_pool_should_rotate_only_when_pool_is_carrying_live_traffic():
         "池当前节点死了必须换（否则 :7890 的其它 provider 全失败）"
     assert not daemon._pool_should_rotate(on_warp=True, pool_current_dead=False), \
         "opencode 在 WARP、池健康时不该换：池是兜底资源，轮换只是烧配额"
+
 
 
 def test_free_usage_limit_quota_triggers_ip_refresh(monkeypatch):

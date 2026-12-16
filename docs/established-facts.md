@@ -1792,8 +1792,6 @@ test_warp_wg.py` 里两条「只应有 3 条 WG 线」的用例看到 22 条而�
 
 ### 39. 429 绑定的是出口 IP，不是会话；回收 IP 继承封禁（2026-11-14 trackE 实测）
 
-**看起来像**：429 是会话级/账号级限流，换会话或重连就能解。
-
 **实际是**（同会话跨出口、换会话不解封、回收 IP 三组对照实验）：
 - 同一请求会话跨不同出口：Retry-After 窗口**各自独立跟随出口 IP**。
 - 换新会话打同一 IP：**照样 429**（封禁窗 ~13.8h 不随会话/重连重置）。
@@ -1810,7 +1808,7 @@ test_warp_wg.py` 里两条「只应有 3 条 WG 线」的用例看到 22 条而�
 - **A2（311 个）**：opencode.js 的 `rotateEgress` 被 `if (retryBody || typeof args.body === "string")` 条件门挡住，非字符串 body 的记账整个消失。
 - **borrowed 恒误标（修复 A1/A2 后 36/57 ERROR 429 仍是 borrowed_skip）**：三发循环跨端口重试用 `requestProxyUrl`（executeInner 开头的原始端口，循环内从不更新）判借道，跨端口恒判 borrowed=1 → daemon 走 borrowed_skip **不标脏不换线**（defer_verdict 只短冷却）→ 被限 IP 不进 24h 台账，后续请求反复撞墙。而三发循环的重试已 sessionRotate 重建凭据，不是 D14 定义的借道。
 
-**修法**（均已部署）：chatCore 429 出口补 `rotateEgress`（A1）+ `isAsipLocalGateProxy` 判据（环回+可换端口才记账，防把非本机闸口的账号级 429 喂给 /rotate 误标脏主出口）；A2 移出条件门；borrowed 按 credsRebuilt/本闸失败记账（三发循环恒 false，重放路径按凭据是否重建）。
+**修法**（均已部署）：chatCore 429 出口补 `rotateEgress`（A1）+ `isAsipLocalGateProxy` 判据（环回+可换端口才记账，防把非本机闸口返回的 429 误记到主出口）；A2 移出条件门；borrowed 按 credsRebuilt/本闸失败记账（三发循环恒 false，重放路径按凭据是否重建）。
 
 **改了会怎样**：漏一个口子 = 被限 IP 继续接流量、429 反复出现；borrowed 误标 = 应判死的 IP 不判死。测试：chatcore-429-gate-accounting 7 例、asip/429 簇 101+ 全绿。
 

@@ -177,7 +177,7 @@ log 是持久、结构化、带 `session.id` 的唯一可靠面。pane 扫描可
 
 | 风险 | 为何重要 | 前置验证 |
 |---|---|---|
-| 「Free usage limit reached」是否真按 IP 计？ | 若是账号级，换 IP 无效，整条链白做 | 既有事实 `CLAUDE.md:966` 说可以；但**动手前必须实测**：同一账号、换 IP 前后各发一发，看 429 是否解除 |
+| 「Free usage limit reached」归因 | 统一按出口 IP 级 429 处理；必须进入出口惩罚与换线链路 | 运行时不设置其他归因分支 |
 | 共享一个闸口 → 换 IP 会否掐断全部在途会话 | 用户明说共享，掉线面很大 | 必须走 `reconnect_warp` 型「不中断」路径；实测换线时并发 N 个流式请求不掉 |
 | opencode `HTTPS_PROXY` 对**流式**响应是否透传 | 429 出现在 `stream error`，代理必须支持 SSE/chunked | 起闸口后发一发流式请求实测 |
 | `session.id → 角色` 映射是否稳定 | 监测器靠它定位要唤醒谁 | 查 `opencode.db.session` 的 `directory` 与 ccs 工作区路径的对应 |

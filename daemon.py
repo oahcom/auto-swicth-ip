@@ -60,6 +60,8 @@ from asip import ledger_policy
 from asip.h2_colo_policy import (
     analyze_log_quality as _analyze_h2_log_quality,
     balanced_assignment as _balanced_h2_assignment,
+    can_empty_source_for_daily_reset as _can_empty_h2_source_for_daily_reset,
+    filter_preloaded_target_pools as _filter_h2_preloaded_target_pools,
     build_channel_meta as _build_h2_channel_meta,
     parse_model_verdict_lines as _parse_h2_model_verdict_lines,
     plan_log_rebalance as _plan_h2_log_rebalance,
@@ -5375,6 +5377,7 @@ def _h2_policy_apply_move(
     now: float,
     *,
     daily_reset: bool = False,
+    baseline_assignments: dict[str, str] | None = None,
 ) -> bool:
     """Selector-only H2 Colo move + atomic ledger update; no tunnel/unit restart."""
     import copy
@@ -5408,7 +5411,20 @@ def _h2_policy_apply_move(
                 return parts[2].upper() if len(parts) > 3 else ""
             source_rows = sum(1 for candidate in rows if _ledger_colo(candidate) == current_colo)
             if source_rows <= 1:
-                return False
+                if not daily_reset or not _can_empty_h2_source_for_daily_reset(
+                        current_colo, tag, baseline_assignments):
+                    return False
+            if not daily_reset and isinstance(baseline_assignments, dict):
+                source_home_rows = [
+                    candidate for candidate in rows
+                    if _ledger_colo(candidate) == current_colo
+                    and str(baseline_assignments.get(
+                        str(candidate.get("member_tag") or candidate.get("channel") or ""), ""
+                    )).upper() == current_colo
+                ]
+                if (str(baseline_assignments.get(tag) or "").upper() == current_colo
+                        and len(source_home_rows) <= 1):
+                    return False
             old_row = copy.deepcopy(row)
             member = _warp_member(tag)
             if not member or member.get("kind") != "h2":
@@ -5495,21 +5511,31 @@ def _run_h2_colo_rebalance() -> bool:
         return False
 
     conflicted_units = _h2_policy_conflicted_units(rows, active_units)
-    now_logs = _h2_policy_model_evidence(now, recent_hours)
-    if not now_logs:
-        return False
     target_pools, node_colo = _h2_policy_node_map()
     try:
         selectors = _h2_policy_selector_snapshot(h2_members)
     except Exception as exc:
         log(f"⚠ H2 colo 读取 selector 失败，本轮保持原配置：{exc}")
         return False
-
-    meta = _build_h2_channel_meta(rows, [], {})
-    domains = _analyze_h2_log_quality(
-        meta, now_logs["evidence"], active_units,
-        conflicted_units=conflicted_units,
+    expected_selector_tags = {
+        str(member.get("tag") or "") for member in h2_members if member.get("tag")
+    }
+    missing_selector_tags = expected_selector_tags - set(selectors)
+    if not expected_selector_tags or missing_selector_tags:
+        log(
+            f"⚠ H2 colo selector 快照不完整：缺 {len(missing_selector_tags)} 条；"
+            "本轮不建立基线、不迁移、不执行 08:00 回归"
+        )
+        return False
+    target_pools = _filter_h2_preloaded_target_pools(
+        target_pools,
+        [selectors[tag].get("nodes") or set() for tag in sorted(expected_selector_tags)],
     )
+    node_colo = {node: colo for colo, nodes in target_pools.items() for node in nodes}
+    if not target_pools:
+        log("⚠ H2 colo 没有所有 selector 共同预载的目标节点；本轮 fail closed")
+        return False
+
     state = _h2_policy_read_json(_H2_COLO_REBALANCE_STATE, {})
     if not isinstance(state, dict):
         state = {}
@@ -5584,7 +5610,8 @@ def _run_h2_colo_rebalance() -> bool:
             old_colo = str(row.get("colo") or tag.split("-")[2]).upper()
             if _h2_policy_apply_move(
                     tag, baseline[tag], baseline[tag], node, target_pool,
-                    old_node, now, daily_reset=True):
+                    old_node, now, daily_reset=True,
+                    baseline_assignments=baseline):
                 selected_counts[old_node] = max(0, selected_counts.get(old_node, 1) - 1)
                 selected_counts[node] = selected_counts.get(node, 0) + 1
                 moved += 1
@@ -5608,10 +5635,23 @@ def _run_h2_colo_rebalance() -> bool:
     if not pressure_ok:
         return False
 
+    # Model evidence is needed only for pressure-driven moves. Daily baseline
+    # recovery above is independent of both 429 pressure and log availability.
+    # Do not let an asip/journal read failure block the 08:00 reset path.
+    now_logs = _h2_policy_model_evidence(now, recent_hours)
+    if not now_logs:
+        return False
+    meta = _build_h2_channel_meta(rows, [], {})
+    domains = _analyze_h2_log_quality(
+        meta, now_logs["evidence"], active_units,
+        conflicted_units=conflicted_units,
+    )
+
     plan = _plan_h2_log_rebalance(
         domains, now, float(state.get("last_move_ts") or 0.0),
         cooldown_sec=int(cfg.get("h2_colo_rebalance_cooldown_sec", 1800)),
         underprovisioned_factor=float(cfg.get("h2_colo_rebalance_underprovisioned_factor", 0.5)),
+        baseline_assignments=baseline,
     )
     if not plan:
         if now - float(state.get("last_status_log_ts") or 0.0) >= 1800:
@@ -5663,7 +5703,9 @@ def _run_h2_colo_rebalance() -> bool:
             "需等待下一次受控 H2 配置安装，不能直接改 JSON 或重启生产隧道"
         )
         return False
-    if _h2_policy_apply_move(tag, plan["to"], baseline.get(tag, plan["from"]), node, target_pool, old_node, now):
+    if _h2_policy_apply_move(
+            tag, plan["to"], baseline.get(tag, plan["from"]), node, target_pool,
+            old_node, now, baseline_assignments=baseline):
         state["last_move_ts"] = now
         history = list(state.get("history") or [])
         history.append({
