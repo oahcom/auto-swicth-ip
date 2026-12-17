@@ -23,6 +23,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -103,7 +104,19 @@ def set_default(name: str) -> None:
             o["default"] = name
             changed = True
     if changed:
-        CONFIG.write_text(json.dumps(c, ensure_ascii=False, indent=1))
+        fd, tmp = tempfile.mkstemp(prefix=".singbox-config.", suffix=".tmp", dir=str(CONFIG.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(c, fh, ensure_ascii=False, indent=1)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, CONFIG)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     headers = {"Content-Type": "application/json"}
     if CLASH_API_TOKEN:
         headers["Authorization"] = f"Bearer {CLASH_API_TOKEN}"
@@ -166,9 +179,19 @@ def cmd_status() -> None:
     print(f"出口默认: {dflt}")
 
 
+def _is_enabled(argv: list[str]) -> bool:
+    if "--force" in argv:
+        return True
+    return os.environ.get("ASIP_CF_DAY_MODE_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def main() -> int:
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    args = [a for a in sys.argv[1:] if a != "--force"]
+    cmd = args[0] if args else "status"
     try:
+        if cmd in ("on", "off") and not _is_enabled(sys.argv[1:]):
+            log(f"跳过 cf_day_mode {cmd}：未启用 ASIP_CF_DAY_MODE_ENABLED=1（或传 --force）")
+            return 0
         if cmd == "on":
             cmd_on()
         elif cmd == "off":
@@ -176,7 +199,7 @@ def main() -> int:
         elif cmd == "status":
             cmd_status()
         else:
-            print("用法: cf_day_mode.py on|off|status")
+            print("用法: cf_day_mode.py on|off|status [--force]")
             return 1
     except RuntimeError as exc:
         print(f"失败：{exc}", file=sys.stderr)

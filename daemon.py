@@ -7,9 +7,9 @@ auto-switch-ip daemon v2 - 加固版
   2. 每 30 秒主动轮换节点（IP 快速洗换）
   3. 节点延迟测试，过滤死节点（并发 10 个，10s 超时）
   4. sing-box watchdog（Clash API 200 黄金标准）
-  5. 9router outboundProxyUrl 检查 + 自动修复
+  5. 多端口 sing-box 槽位健康检查 + 自动修复
   6. 订阅过期检测 + 自动刷新
-  7. 所有节点全死 -> fallback 到 okz:6696
+  7. 所有节点全死 -> 记录全节点不可用状态（_ALL_DEAD_FALLBACK）并告警
   8. node|IP|地区 映射存储与展示
 """
 import fcntl
@@ -20,6 +20,7 @@ import os
 import sys
 import time
 import sqlite3
+import contextlib
 import threading
 import random as _random
 import requests
@@ -442,7 +443,7 @@ _dead_fail_count: dict[str, int] = {}  # 节点连续失败计数
 _RESTART_COUNT = 0          # sing-box 连续重启计数（受 _restart_lock 保护）
 _RESTART_LOCK = threading.Lock()  # 保护 _RESTART_COUNT 的线程安全读写
 _LAST_HEALTH_LOG = 0        # 健康状态最后打印时间（防刷屏）
-_ALL_DEAD_FALLBACK = False  # 全部节点死时是否已经切到了 okz
+_ALL_DEAD_FALLBACK = False  # 全部已知节点不可用状态锁存（仅告警与观测，不再切 okz）
 _last_successful_switch_ts: float = 0  # 上次成功切换的 epoch 秒，用于切分错误检测窗口
 # WARP 隧道重连状态（opencode 专用出口，与节点轮换无关）
 _WARP_LOCK = threading.Lock()
@@ -1208,7 +1209,7 @@ def _probe_ttl(verdict: str, retry_after: float | None = None) -> float:
         fallback = float(w.get("probe_persistent_ttl_sec", 21600))
         return max(fallback, float(retry_after or 0.0)) if verdict == "quota" else fallback
     if verdict in _WARP_PROBE_OK:
-        return float(w.get("probe_ok_ttl_sec", 1800))
+        return float(w.get("probe_ok_ttl_sec", 300))
     return float(w.get("probe_transient_ttl_sec", 120))
 
 
@@ -1325,7 +1326,7 @@ def _probe_ok_recent(ip: str | None, now: float, window_sec: float) -> bool:
     """该地址是否在 window_sec 内被探针判过 OK（D1 的 line_ok 早退判据）。
 
     只认地址级 OK 且只要「新近」：transport 报障后若探针刚说 OK，换下去的
-    多半是好线（实测 88.7% 会回来服务）。窗口默认 1800s（对齐
+    多半是好线（实测 88.7% 会回来服务）。窗口默认 300s（对齐
     probe_ok_ttl_sec，旧默认 30s 已废止；真故障由二击出局兜底）。查两张表（_WARP_PROBE_SEEN 与换线前实测的
     _PROBE_BEFORE_ROTATE），与 _probe_verdict_for_ip 同源。
     """
@@ -1429,6 +1430,16 @@ def _probe_cache_forget(ip: str | None) -> None:
         keep = now - _probe_ttl("quota")
         for k in [k for k, ts in _PROBE_BLOCKED_AT.items() if ts < keep]:
             del _PROBE_BLOCKED_AT[k]
+
+
+def _probe_cache_invalidate_ok(ips: set[str]) -> None:
+    """仅作废指定 IP 的 OK 探测缓存（不写墓碑、不标脏），触发后台重探验证。"""
+    if not ips:
+        return
+    with _WARP_REFRESH_LOCK:
+        for k in [k for k, v in _WARP_PROBE_SEEN.items()
+                  if k[1] in ips and v and v[0] in _WARP_PROBE_OK]:
+            del _WARP_PROBE_SEEN[k]
 
 
 # 每条线「离开主渠道」的时刻与此后累计的隧道重启次数。刷新日志据此回答
@@ -1678,24 +1689,30 @@ class _BoundedPool:
     随订阅增长（实测 2026-11-03 已到 122 个）。队列深度按 worker 数推导时，
     122 个任务打 120 个名额，启动那一秒固定丢 2 个，节点延迟表就缺两条。
     """
-    __slots__ = ('_executor', '_sem', '_name', '_capacity')
+    __slots__ = ('_executor', '_sem', '_name', '_capacity', '_closed', '_state_lock')
     def __init__(self, max_workers: int, name_prefix: str, queue: int | None = None):
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=name_prefix)
         self._capacity = queue if queue is not None else max_workers * 2
         self._sem = threading.Semaphore(self._capacity)
         self._name = name_prefix
+        self._closed = False
+        self._state_lock = threading.Lock()
     def submit(self, fn, /, *args, **kwargs):
         if not self._sem.acquire(blocking=False):
             log(f"⚠ {self._name} 线程池队列已满，拒绝任务 {fn.__name__}")
             return None
+        submitted = False
         try:
-            f = self._executor.submit(fn, *args, **kwargs)
-        except Exception:
-            self._sem.release()
-            raise
-        f.add_done_callback(lambda _: self._sem.release())
-        return f
-
+            with self._state_lock:
+                if self._closed:
+                    return None
+                f = self._executor.submit(fn, *args, **kwargs)
+                submitted = True
+            f.add_done_callback(lambda _: self._sem.release())
+            return f
+        finally:
+            if not submitted:
+                self._sem.release()
     def stats(self) -> dict:
         """健康端点用的队列快照。depth = 已占用名额（排队 + 在跑）。
 
@@ -1707,8 +1724,20 @@ class _BoundedPool:
         return {"capacity": self._capacity,
                 "depth": self._capacity - available,
                 "available": available}
-    def shutdown(self, wait=True):
-        self._executor.shutdown(wait=wait)
+    def shutdown(self, wait=True, cancel_futures=False):
+        with self._state_lock:
+            self._closed = True
+        self._executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    def drain(self, timeout: float = 1.0) -> bool:
+        with self._state_lock:
+            self._closed = True
+        deadline = time.monotonic() + max(0.0, timeout)
+        while self.stats()["depth"] > 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
 
 # 增加 worker 数和队列深度：支持并发测试 90+ 节点不丢任务
 # 队列给到 4×worker：首轮会把订阅里的**全部**节点一次性提交，队列深度必须
@@ -1723,29 +1752,8 @@ _rotate_pool = _BoundedPool(
     queue=16,
 )
 
-# /rotate 客户端超时 2s。实测单次换线 p50 1090 / p90 1314 / max 1374 ms。
-# 不接纳必须排队的请求：排队时间 + 执行时间一旦越过客户端超时，asip 这边
-# 还在换线、客户端已经销毁请求并在旧隧道上重试，出口却变了——正是这种错位。
-# _BoundedPool.stats()["depth"] 是「排队 + 在跑」的总数，所以阈值取 worker 数。
-_ROTATE_ADMISSION_MAX_INFLIGHT = 8
-_ROTATE_ADMISSION_LOCK = threading.Lock()
-
-
-def _submit_rotate_with_budget(req):
-    """只接纳能立刻进入 worker 的 /rotate，不把请求排进等待队列。
-
-    stats 与 submit 必须在同一把锁内：否则两个并发请求可能同时读到
-    depth==7 并都通过准入，配额就形同虚设。池自身 16 的硬上限保持不变，
-    接入层 32 个线程槽位也不变。
-    """
-    with _ROTATE_ADMISSION_LOCK:
-        depth = int(_rotate_pool.stats()["depth"])
-        if depth >= _ROTATE_ADMISSION_MAX_INFLIGHT:
-            return None
-        return _rotate_pool.submit(_execute_rotate_request, req)
-
 # WARP 探测硬上限，配置只能进一步降低
-_WARP_PROBE_CONCURRENCY_MAX = 4
+_WARP_PROBE_CONCURRENCY_MAX = 32
 _warp_probe_pool = _BoundedPool(
     max_workers=_WARP_PROBE_CONCURRENCY_MAX,
     name_prefix="warp-probe",
@@ -1780,6 +1788,38 @@ def _submit_once(key: str, fn, *args) -> bool:
 
     threading.Thread(target=_run, daemon=True, name=f"bg-{key}").start()
     return True
+_ROTATE_SERVER = None
+_ROTATE_THREAD = None
+_ROTATE_STOP_EVENT = threading.Event()
+_ROTATE_ACTIVE_LOCK = threading.Lock()
+_ROTATE_ACTIVE_COUNT = 0
+_ROTATE_DRAIN_EVENT = threading.Event()
+_ROTATE_DRAIN_EVENT.set()
+
+
+def _rotate_active_enter() -> None:
+    global _ROTATE_ACTIVE_COUNT
+    with _ROTATE_ACTIVE_LOCK:
+        _ROTATE_ACTIVE_COUNT += 1
+        _ROTATE_DRAIN_EVENT.clear()
+
+
+def _rotate_active_exit() -> None:
+    global _ROTATE_ACTIVE_COUNT
+    with _ROTATE_ACTIVE_LOCK:
+        _ROTATE_ACTIVE_COUNT = max(0, _ROTATE_ACTIVE_COUNT - 1)
+        if _ROTATE_ACTIVE_COUNT == 0:
+            _ROTATE_DRAIN_EVENT.set()
+
+
+@contextlib.contextmanager
+def _rotate_active_request():
+    _rotate_active_enter()
+    try:
+        yield
+    finally:
+        _rotate_active_exit()
+
 def _cleanup_atexit():
     # M10：退出前补一次统计落盘。try 兜两层：① 本函数在模块加载早期就注册，
     # 若 import 在 12285 行之后才失败，_persist_api_stats 尚未定义（NameError）；
@@ -1793,12 +1833,28 @@ def _cleanup_atexit():
         _persist_ledger_shadow()
     except Exception:
         pass
-    _health_pool.shutdown(wait=True)
-    _io_pool.shutdown(wait=True)
-    with _db_lock:
-        if _db_conn:
-            try: _db_conn.close()
-            except Exception: pass
+    _ROTATE_STOP_EVENT.set()
+    t_rot = _ROTATE_THREAD
+    if t_rot is not None and t_rot.is_alive():
+        t_rot.join(timeout=1.5)
+    srv = _ROTATE_SERVER
+    if srv is not None:
+        try:
+            srv.server_close()
+        except Exception:
+            pass
+    rot_drained = _ROTATE_DRAIN_EVENT.wait(timeout=1.5)
+    _health_pool.shutdown(wait=False)
+    _io_pool.shutdown(wait=False)
+    drained = bool(rot_drained)
+    for _pool in (_health_pool, _io_pool):
+        if hasattr(_pool, "drain") and not _pool.drain(timeout=1.0):
+            drained = False
+    if drained:
+        with _db_lock:
+            if _db_conn:
+                try: _db_conn.close()
+                except Exception: pass
 
 atexit.register(_cleanup_atexit)
 
@@ -2516,10 +2572,6 @@ def _load_shared_bad_nodes() -> dict[str, float]:
     with _state_lock:
         return dict(_shared_bad_cache)
 
-def _expected_proxy_url() -> str:
-    """Expected proxy URL: always sing-box mixed port."""
-    return f"http://127.0.0.1:{MIXED_PORT}"
-
 
 def _probe_9router(path: str, timeout: float) -> int | None:
     """GET 9router 的一个端点，返回 HTTP 状态码；传输层失败返回 None。
@@ -2556,75 +2608,6 @@ def check_9router_health(timeout: float = 5.0) -> bool:
         log(f"⚠ 9router v1 models API 返回 {status}")
         return False
     return status is not None
-
-
-def check_9router_outbound_proxy() -> bool:
-    """Ensure OpenCode Free proxyPool + outboundProxyEnabled correct. Skip during fallback."""
-    with _state_lock:
-        if _ALL_DEAD_FALLBACK:
-            return True  # 已降级到 okz，不覆盖
-    expected_url = _expected_proxy_url()
-    changed = False
-    try:
-        with _db_lock:
-            c = _get_db()
-            # 获取 opencode 的 proxyPoolId
-            # 全新 9router 的 settings 表是空的：initDatabase 只建表，默认值由
-            # mergeWithDefaults 在内存里补。以前这里直接 return False，于是下面的
-            # 全局 outboundProxyUrl 永远不会被写 —— 表现为「部署脚本说指到 7890 了」，
-            # 实际 9router 一直走直连。只写我们关心的两个键，其余交给 9router 自己的
-            # DEFAULT_SETTINGS 合并（不在这里复制一份，避免上游加字段后漂移）。
-            row = c.execute('SELECT data FROM settings WHERE id=1').fetchone()
-            if not row:
-                log("ℹ settings 表无行，写入 outboundProxy 初值")
-                c.execute("INSERT INTO settings(id, data) VALUES(1, '{}')")
-                row = ("{}",)
-            s = json.loads(row[0]) if row and row[0] else {}
-            pool_id = s.get("providerStrategies", {}).get(OPENCODE_FREE_PROVIDER, {}).get("proxyPoolId")
-            if not pool_id:
-                # 没有 per-provider pool 不代表全局出站代理没生效：outboundProxyUrl
-                # 是设置级的，opencode 未单独绑定 pool 时走它。缺 pool 只提示，不早退。
-                log(f"ℹ {OPENCODE_FREE_PROVIDER} 未绑定 proxyPool（走全局 outboundProxy）")
-
-            # 1. 检查 proxyPool 当前代理地址（仅在 provider 真的绑定了 pool 时）
-            if pool_id:
-                pool_row = c.execute('SELECT data FROM proxyPools WHERE id=?', (pool_id,)).fetchone()
-                if not pool_row:
-                    log(f"⚠ proxyPool {pool_id} 不存在，跳过池地址校验")
-                else:
-                    pool = json.loads(pool_row[0])
-                    url = pool.get("proxyUrl", "")
-                    if url != expected_url:
-                        log(f"⚠ opencode proxyPool 异常 (url={url})，修复为 {expected_url}...")
-                        pool["proxyUrl"] = expected_url
-                        c.execute('UPDATE proxyPools SET data = ? WHERE id = ?', (json.dumps(pool), pool_id))
-                        changed = True
-
-            # 2. 全局 outboundProxyUrl / outboundProxyEnabled
-            # 默认值是 false + 空串（见 9router DEFAULT_SETTINGS），所以首次部署必然
-            # 走进这里。这一条才是「把 9router 出口指到 7890」真正的落点。
-            if s.get("outboundProxyUrl") != expected_url or not s.get("outboundProxyEnabled"):
-                log(f"⚠ outboundProxy 异常 (url={s.get('outboundProxyUrl')!r}, "
-                    f"enabled={s.get('outboundProxyEnabled')})，修复为 {expected_url}")
-                s["outboundProxyUrl"] = expected_url
-                s["outboundProxyEnabled"] = True
-                c.execute('UPDATE settings SET data=? WHERE id=1', (json.dumps(s),))
-                changed = True
-
-            if changed:
-                c.commit()
-                log(f"✓ 代理配置已修复 -> url={expected_url}, outboundProxyEnabled=True")
-            else:
-                return True
-    except Exception as e:
-        log(f"✗ 检查代理配置失败: {e}")
-        return False
-
-    # 健康检查放在 _db_lock 之外：它是一次网络请求（最长 15s），持锁会挡住
-    # 主循环的错误查询。配置已提交，检查失败只记日志、不回滚。
-    if changed and not check_9router_health():
-        log("⚠ 9router 配置修复后健康检查失败")
-    return True
 
 # ============= Sing-box 操作 =============
 def singbox_api(path: str, method: str = "GET", body: dict | None = None,
@@ -2989,7 +2972,7 @@ def _warp_member(tag: str | None) -> dict | None:
     return next((m for m in _warp()["members"] if m["tag"] == tag), None)
 
 
-def active_warp_tag() -> str | None:
+def active_warp_tag(lock_deadline: float | None = None) -> str | None:
     """opencode-out 当前指向的 WARP 成员 tag；指向轮换池 proxy 时返回 None。
 
     优先读后台快照（见 `_clash_snapshot_loop`）：selector 只由本进程改，最多
@@ -3000,13 +2983,15 @@ def active_warp_tag() -> str | None:
     if snap is not None:
         now = snap.get("now")
     else:
-        _, data = singbox_api(f'/proxies/{_warp()["selector"]}', silent=True)
+        _, data = singbox_api(
+            f'/proxies/{_warp()["selector"]}', silent=True,
+            **_timeout_kw(lock_deadline=lock_deadline))
         now = data.get("now") if data else None
     return now if _warp_member(now) else None
 
 
-def opencode_out_on_warp() -> bool:
-    return active_warp_tag() is not None
+def opencode_out_on_warp(lock_deadline: float | None = None) -> bool:
+    return _call_deadline(active_warp_tag, lock_deadline=lock_deadline) is not None
 
 
 # Clash selector 快照：后台线程每 clash_poll_sec(0.5s) 把两个 selector 各刷一次，
@@ -3287,7 +3272,7 @@ def count_dsv4_ok_since(ts: float) -> int:
     return int(row[0] if row else 0)
 
 
-def _current_mode() -> tuple[str, str | None]:
+def _current_mode(timeout: float | None = None) -> tuple[str, str | None]:
     """(模式, 当前 tag)：warp / proxy / unknown。
 
     直查 sing-box，查不到才退回 0.5s 快照：快照固定滞后，连切两次时会漏打一次
@@ -3295,7 +3280,7 @@ def _current_mode() -> tuple[str, str | None]:
     已知模式是唯一能用来恢复出口的信息。两者都没有才是 unknown —— **不能并进
     proxy**，否则一次重启就把 WARP 静默换成轮换池。
     """
-    _, data = singbox_api(f'/proxies/{_warp()["selector"]}', silent=True)
+    _, data = singbox_api(f'/proxies/{_warp()["selector"]}', silent=True, **_timeout_kw(timeout))
     if data:
         now = data.get("now")
     else:
@@ -3306,7 +3291,8 @@ def _current_mode() -> tuple[str, str | None]:
     return ("warp", now) if _warp_member(now) else ("proxy", None)
 
 
-def _switch_warp(tag: str, *, ip: str | None = None) -> bool:
+def _switch_warp(tag: str, *, ip: str | None = None, timeout: float | None = None,
+                 lock_deadline: float | None = None) -> bool:
     """翻转 opencode-out selector。在途请求不会因换线而断。
 
     只改 selector 不会迁移已建立的连接：9router / opencode 用 HTTP/2 长连接，
@@ -3335,8 +3321,9 @@ def _switch_warp(tag: str, *, ip: str | None = None) -> bool:
     before 由 `_current_mode()` 直查 sing-box（只在查不到时才退回快照）：快照固定
     滞后 0.5s，连切两次时会漏打一次模式日志。
     """
-    before = _current_mode()
-    r, _ = singbox_api(f'/proxies/{_warp()["selector"]}', method="PUT", body={"name": tag})
+    before = _current_mode(**_timeout_kw(timeout, lock_deadline=lock_deadline))
+    r, _ = singbox_api(f'/proxies/{_warp()["selector"]}', method="PUT", body={"name": tag},
+                       **_timeout_kw(timeout, lock_deadline=lock_deadline))
     if r not in (200, 204):
         log(f"✗ 切换 WARP 线路失败 ({tag}): status={r}")
         return False
@@ -4343,6 +4330,13 @@ def _warp_line_state_path() -> str:
     return (os.environ.get("WARP_LINE_STATE_FILE_PATH")
             or _WARP_LINE_STATE_FILE)
 
+# 注册暂停闸：只停自动注册，不停 daemon/隧道/换线。删掉哨兵即恢复。
+_REGISTRATION_PAUSE_FILE = os.path.join(_PROJECT, ".warp", "registration.paused")
+
+
+def _warp_registration_paused() -> bool:
+    return os.path.exists(_REGISTRATION_PAUSE_FILE)
+
 
 def _warp_line_state_locked(tag: str) -> dict:
     st = _WARP_LINE_STATE.get(tag)
@@ -4433,15 +4427,14 @@ def _save_warp_line_state(force: bool = False) -> None:
         alert=_alerting)
 
 
-# Same-IP history is bounded independently from the penalty-streak fuse.
-# The latter is configured by restart_ip_stuck_fuse (currently 100); it must
-# not silently disable this separate, short-history same-IP detector.
+# 同 IP 历史存储上限：与 restart_ip_stuck_fuse 共用阈值，但存储上限独立封顶，
+# 避免配置大阈值（如 100 / 999999）时 restart_ip_hist 无界增长打爆状态文件。
 _RESTART_SAME_IP_HIST_MAX = 64
 
 
 def _restart_same_ip_fuse_policy() -> tuple[bool, int, int]:
     """→ (判定是否启用, 生效 fuse, 历史存储上限) for same-IP detection."""
-    configured = max(2, int(_warp().get("restart_same_ip_fuse", 3)))
+    configured = max(2, int(_warp().get("restart_ip_stuck_fuse", 3)))
     if configured <= _RESTART_SAME_IP_HIST_MAX:
         return True, configured, configured
     return False, 0, _RESTART_SAME_IP_HIST_MAX
@@ -5606,13 +5599,15 @@ def _run_native_channel_probe() -> bool:
             except BlockingIOError:
                 log("· H2 原生渠道探测已有批次运行，本轮跳过")
                 return False
-            # Never let a successful-but-nonproducing child inherit a previous
-            # batch's JSON as if it were this run's result. The flock serializes
-            # daemon writers; unlink under that lock before launching the child.
+            # Do NOT unlink probe_output before launching the child: hot-path
+            # _pick_healthy_slot reads channel_latency.json during the probe run
+            # and on failure/timeout. Track pre-run stat instead to detect a
+            # non-producing child without deleting existing latency data.
             try:
-                os.unlink(probe_output)
+                _prev_st = os.stat(probe_output)
+                prev_sig = (_prev_st.st_ino, _prev_st.st_mtime_ns, _prev_st.st_size)
             except FileNotFoundError:
-                pass
+                prev_sig = None
             completed = subprocess.run(
                 [sys.executable, probe_script, "health", "-n", "1",
                  "--channel-workers", str(channel_workers),
@@ -5622,6 +5617,14 @@ def _run_native_channel_probe() -> bool:
             if completed.returncode != 0:
                 detail = (completed.stderr or completed.stdout or "").strip()[-800:]
                 log(f"⚠ H2 原生渠道探测失败 (rc={completed.returncode}): {detail}")
+                return False
+            try:
+                _cur_st = os.stat(probe_output)
+                cur_sig = (_cur_st.st_ino, _cur_st.st_mtime_ns, _cur_st.st_size)
+            except FileNotFoundError:
+                cur_sig = None
+            if cur_sig is None or (prev_sig is not None and cur_sig == prev_sig):
+                log("⚠ H2 原生渠道探测未更新 JSON 文件，本轮不更新健康证据")
                 return False
             data = _h2_policy_read_json(probe_output, None)
             if not isinstance(data, dict):
@@ -6325,6 +6328,8 @@ def _ensure_backfill_line(max_new: int = 1) -> list[int]:
         return []
 
     # ② 一台储量都没有：注册新设备，接着最大槽位往后编。
+    if _warp_registration_paused():
+        return []
     registered = [i for i in range(1, 100)
                   if (warp_wg.line_dir(i) / "profile.conf").exists()]
     if len(registered) >= _WG_MAX_LINES:
@@ -7208,11 +7213,13 @@ def _warp_line_note_ok(tag: str, ip: str, ts: float) -> None:
 
 
 def _warp_line_invalidate(ip: str | None, now: float | None = None) -> None:
-    """某地址被生产流量标脏：所有持有它的线立即失去 OK，等待重探。"""
+    """某地址被生产流量标脏：持有该 /128 的线立即失效；同 /64 其他隧道只清缓存不拉黑。"""
     if not ip:
         return
     if now is None:
         now = time.time()
+    net = _warp_ip_prefix_cached(ip)
+    sibling_ips: set[str] = set()
     with _WARP_LINE_CV:
         for st in _WARP_LINE_STATE.values():
             if st.get("ip") == ip or st.get("last_ok_ip") == ip:
@@ -7223,7 +7230,24 @@ def _warp_line_invalidate(ip: str | None, now: float | None = None) -> None:
                     st["next_probe_ts"] = min(
                         float(st.get("next_probe_ts") or now),
                         now + _line_unknown_retry())
+            elif net:
+                st_ip = st.get("ip")
+                st_ok_ip = st.get("last_ok_ip")
+                same_net = (
+                    (st_ip and _warp_ip_prefix_cached(st_ip) == net)
+                    or (st_ok_ip and _warp_ip_prefix_cached(st_ok_ip) == net)
+                )
+                if same_net:
+                    # P0-1 层 1：同 /64 其他隧道绝不拉黑，只清 last_ok_ts 缓存触发重探
+                    st["last_ok_ts"] = 0.0
+                    st["last_ok_ip"] = None
+                    if st_ip:
+                        sibling_ips.add(st_ip)
+                    if st_ok_ip:
+                        sibling_ips.add(st_ok_ip)
         _WARP_LINE_CV.notify_all()
+    if sibling_ips:
+        _probe_cache_invalidate_ok(sibling_ips)
     _save_warp_line_state()
 
 
@@ -7257,8 +7281,20 @@ def _warp_line_fresh_candidates(exclude_tag: str | None,
             continue
         seen.add(ip)
         deduped.append((m, ip))
-    deduped.sort(key=lambda p: _warp_ip_rank(p[1], now, guard))
-    return deduped
+    # P0-1 层 3：软休眠 /64 过滤 + 安全水位兜底（<6 条时冷段优先、热段垫后）
+    min_cands = int(_warp().get("prefix_soft_rest_min_candidates", 6))
+    cold: list[tuple[dict, str]] = []
+    resting: list[tuple[dict, str]] = []
+    for item in deduped:
+        if _warp_prefix_is_soft_resting(item[1], now):
+            resting.append(item)
+        else:
+            cold.append(item)
+    cold.sort(key=lambda p: _warp_ip_rank(p[1], now, guard))
+    if len(cold) >= min_cands or not resting:
+        return cold
+    resting.sort(key=lambda p: _warp_ip_rank(p[1], now, guard))
+    return cold + resting
 
 
 def _warp_line_wait_fresh(exclude_tag: str | None,
@@ -7514,23 +7550,27 @@ def _warp_line_restart(member: dict, reason: str,
             penalty_ip = _st.get("ip")
 
         if penalty_latched:
-            # 已闩锁但没有当前 IP 属于未知状态：保持闩锁并拒绝，
-            # 不能把「没有证据」当作「惩罚已经解除」。
+            # 若当前已无出口 IP（例如重启未拿到地址或 daemon 启动清掉了陈旧 IP），
+            # 必须清闩放行，避免该线永久死锁无法重启。
             if not isinstance(penalty_ip, str) or not penalty_ip.strip():
-                return False
-            try:
-                penalty_blocked = _warp_ip_is_blocked(penalty_ip, time.time())
-            except Exception as e:
-                log(f"  ⚠ {tag} 惩罚状态检查异常，保持重启闩锁: {e}")
-                return False
-            if penalty_blocked:
-                return False
-            # 只有同一个当前 IP 被明确判定 unblocked 才清闩
-            with _WARP_LINE_CV:
-                _st = _warp_line_state_locked(tag)
-                if _st.get("ip") != penalty_ip:
+                with _WARP_LINE_CV:
+                    _st = _warp_line_state_locked(tag)
+                    if not (_st.get("ip") or "").strip():
+                        _st["penalty_restart_latched"] = False
+            else:
+                try:
+                    penalty_blocked = _warp_ip_is_blocked(penalty_ip, time.time())
+                except Exception as e:
+                    log(f"  ⚠ {tag} 惩罚状态检查异常，保持重启闩锁: {e}")
                     return False
-                _st["penalty_restart_latched"] = False
+                if penalty_blocked:
+                    return False
+                # 只有同一个当前 IP 被明确判定 unblocked 才清闩
+                with _WARP_LINE_CV:
+                    _st = _warp_line_state_locked(tag)
+                    if _st.get("ip") != penalty_ip:
+                        return False
+                    _st["penalty_restart_latched"] = False
 
     # 排空闸（2026-11-11）：刚被换下的线必须按字节流事实判空才允许回收。
     # 放在策略层（夜间/渠道锁/额度/档位）之后 —— 策略拒绝优先于排空，被策略
@@ -7679,6 +7719,7 @@ def _warp_line_restart(member: dict, reason: str,
         ip = _probe_refresh_egress(member["port"])
         now = time.time()
         stuck_until_new = 0.0
+        block_left = _line_block_remaining(ip, now) if ip else 0.0
         # 重启后的地址若在台账里仍处惩罚期，停探到确切解禁：这条地址已经
         # 被判脏，再探只是把同一结论再买一次。
         with _WARP_LINE_CV:
@@ -7695,8 +7736,11 @@ def _warp_line_restart(member: dict, reason: str,
             # 重启的目的是换一个能用地址，所以必须马上知道新地址的结果。
             # 停探只保留「同一地址刚从台账读到惩罚期」这一种：那不是猜测，
             # 是台账里的确定事实，探它等于把同一结论再买一次。
-            # Blocked is checked against the local ledger; do not defer probing until ban_until.
-            st["next_probe_ts"] = now + _line_unknown_retry()
+            if block_left > 0:
+                st["next_probe_ts"] = max(
+                    float(st.get("next_probe_ts") or 0.0), now + block_left)
+            else:
+                st["next_probe_ts"] = now + _line_unknown_retry()
             old_ip = st.get("ip")
             if ip:
                 st["ip"] = ip
@@ -8238,12 +8282,18 @@ def _start_warp_prober() -> None:
     log("✓ WARP 单实例探测器已启动（状态表驱动换线）")
 
 
-def _port_open(port: int) -> bool:
+def _port_open(port: int, timeout: float = 0.5,
+               lock_deadline: float | None = None) -> bool:
     """隧道 SOCKS 端口是否在监听。本地 connect 通常 <1ms，可放进换线关键路径。"""
+    eff_timeout = timeout
+    if lock_deadline is not None:
+        eff_timeout = _remaining_api_timeout(lock_deadline, cap=timeout)
     try:
-        with socket.create_connection((_warp()["socks_host"], port), timeout=0.5):
+        with socket.create_connection((_warp()["socks_host"], port), timeout=eff_timeout):
             return True
     except OSError:
+        if lock_deadline is not None and (lock_deadline - time.monotonic()) <= 0.05:
+            raise _ApiLockTimeout()
         return False
 
 
@@ -8926,6 +8976,69 @@ def _warp_ip_prefix_cached(ip: str) -> str | None:
     return _warp_ip_prefix(ip)
 
 
+_PREFIX_429_LOCK = threading.Lock()
+_PREFIX_429_HITS: dict[str, dict[str, float]] = {}
+_PREFIX_SOFT_REST: dict[str, float] = {}
+_PREFIX_429_MAX_PREFIXES = 4096
+
+
+def _record_prefix_429(ip: str | None, now: float) -> bool:
+    """P0-1 层 2：记录 /128 撞 429；观测窗内同 /64 有 >=2 个不同 /128 时施加短休眠。"""
+    net = _warp_ip_prefix_cached(ip) if ip else None
+    if not net:
+        return False
+    w = _warp()
+    win = float(w.get("prefix_429_window_sec", 600))
+    min_ips = max(2, int(w.get("prefix_429_min_ips", 2)))
+    rest_sec = float(w.get("prefix_soft_rest_sec", 300))
+    max_prefixes = max(1, int(w.get("prefix_429_max_prefixes", _PREFIX_429_MAX_PREFIXES)))
+    if win <= 0 or rest_sec <= 0:
+        return False
+    cutoff = now - win
+    with _PREFIX_429_LOCK:
+        hits = _PREFIX_429_HITS.setdefault(net, {})
+        for old_ip in [k for k, ts in hits.items() if ts < cutoff]:
+            del hits[old_ip]
+        hits[ip] = max(hits.get(ip, 0.0), now)
+        # P2-1：跨前缀过期清理 + 容量上限兜底，防止长期运行字典无界增长
+        for other_net in [
+            k for k, v in _PREFIX_429_HITS.items()
+            if k != net and max(v.values(), default=0.0) < cutoff
+        ]:
+            del _PREFIX_429_HITS[other_net]
+        if len(_PREFIX_429_HITS) > max_prefixes:
+            excess = len(_PREFIX_429_HITS) - max_prefixes
+            victims = sorted(
+                (k for k in _PREFIX_429_HITS if k != net),
+                key=lambda k: max(_PREFIX_429_HITS[k].values(), default=0.0),
+            )[:excess]
+            for k in victims:
+                del _PREFIX_429_HITS[k]
+                _PREFIX_SOFT_REST.pop(k, None)
+        for old_net in [k for k, until in _PREFIX_SOFT_REST.items() if until <= now]:
+            del _PREFIX_SOFT_REST[old_net]
+        if len(hits) >= min_ips:
+            until = now + rest_sec
+            if until > _PREFIX_SOFT_REST.get(net, 0.0):
+                _PREFIX_SOFT_REST[net] = until
+            return True
+    return False
+
+
+def _warp_prefix_is_soft_resting(ip: str | None, now: float) -> bool:
+    """该 IP 所属 /64 是否处于双证据软休眠期。"""
+    net = _warp_ip_prefix_cached(ip) if ip else None
+    if not net:
+        return False
+    with _PREFIX_429_LOCK:
+        until = _PREFIX_SOFT_REST.get(net, 0.0)
+        if until > now:
+            return True
+        if until:
+            _PREFIX_SOFT_REST.pop(net, None)
+    return False
+
+
 def _warp_prefix_rest(ip: str | None, now: float) -> float | None:
     """同一 /64 内最近一次使用距今的秒数；该段从未用过返回 None。
 
@@ -8983,7 +9096,8 @@ def _warp_ip_rank(ip: str | None, now: float, window: float) -> tuple[int, int, 
     if entry is None:
         return (0, hot, 0.0)
     probe_ok = entry.get("probe_ok_ts") if isinstance(entry, dict) else None
-    if probe_ok:
+    probe_ttl = min(float(_warp().get("probe_ok_ttl_sec", 300)), _line_fresh_sec())
+    if probe_ok and (now - float(probe_ok)) <= probe_ttl:
         # 越新越优先：取正，调用方用 min()，刚验出来的 OK 排序值最小。
         #
         # 档内「最新成功证据」取 max(probe_ok, last_ok)：探针结论会陈旧，生产
@@ -9166,6 +9280,8 @@ def _mark_warp_ip_used(ip: str | None, now: float, blocked: bool = False,
     if blocked and forget_probe:
         _probe_cache_forget(ip)
     if blocked:
+        if kind in (None, "rate429"):
+            _record_prefix_429(ip, now)
         _warp_line_invalidate(ip, now)
     # 历史记在锁外：只追加文件，不碰 _WARP_IP_USED，让磁盘 I/O 不挡换线线程。
     # 只有本函数写历史 —— 每请求成功采样路径也调 _warp_ip_used_locked（为补
@@ -9205,6 +9321,13 @@ def _warp_ip_used_locked(ip: str, now: float, blocked: bool,
     ban_extended = False
     new_round = False
     if blocked:
+        # P0-3：标脏立即清空 probe_ok_ts，防止被 429 烧过的旧 IP 满期复活回档 1
+        entry["probe_ok_ts"] = None
+        _ttl_for_release = ledger_policy.make_ttl(_warp())
+        _prev_release = (
+            ledger_policy.block_release_ts(entry, _ttl_for_release)
+            if entry.get("blocked") else 0.0
+        )
         # 已满期的类型先剔除：它属于上一轮，重新标记要开新一轮。
         # 只在已标记时读旧起点 —— 干净地址没有惩罚起点，回退链会把 last_ok_ts
         # 当成起点，让本轮惩罚期从上次成功时刻起算。
@@ -9248,6 +9371,10 @@ def _warp_ip_used_locked(ip: str, now: float, blocked: bool,
                     ban_extended = True
                 entry["ban_until"] = new_until
                 entry["ban_kind"] = "rate429"
+        # P1-2：任何推进 block_release_ts 的标脏（含 transport 300s 叠加）都续命
+        _new_release = ledger_policy.block_release_ts(entry, _ttl_for_release)
+        if _new_release > _prev_release:
+            ban_extended = True
     entry["blocked"] = entry.get("blocked", False) or blocked
     # ---- P1 双写 expires_at + P0 影子统计（§3.3 事件契约） ----
     if not blocked:
@@ -9358,7 +9485,7 @@ def _warp_model_usable(member: dict, ip: str) -> bool:
     # 切上去，实测每轮换线后的 429 爆发都落在这种线上。主人 2026-10-28 明确说
     # 「600 秒的 OK 会让已被烧掉的地址被切上去，这个是可以接受的」—— 权衡是
     # 省配额优先，代价是复用被烧地址的概率。要收回来就删掉这一段。
-    if cached == "OK":
+    if cached == "OK" and (time.time() - float(hit[1])) <= _line_fresh_sec():
         _PROBE_LAST_VERDICT[tag] = cached
         # 结论可能来自另一条线（同址跨线复用），日志必须说清来源，
         # 否则排障时会把「别的线验过」当成「这条线验过」。
@@ -10122,10 +10249,14 @@ def _is_pool_node(tag: str | None) -> bool:
     return not tag.startswith("WARP-") and _warp_member(tag) is None
 
 
-def _pool_nodes() -> list[str] | None:
+def _pool_nodes(lock_deadline: float | None = None) -> list[str] | None:
     """轮换池节点列表（排除 WARP 成员与 direct）；查询失败返回 None。"""
     try:
-        _, data = singbox_api(f'/proxies/{CFG["singbox"]["selector"]}', silent=True)
+        _, data = singbox_api(
+            f'/proxies/{CFG["singbox"]["selector"]}', silent=True,
+            **_timeout_kw(lock_deadline=lock_deadline))
+    except _ApiLockTimeout:
+        raise
     except Exception:
         return None
     if not data:
@@ -10134,7 +10265,8 @@ def _pool_nodes() -> list[str] | None:
 
 
 def _proxy_pool_healthy(sample: int = 3, nodes: list[str] | None = None,
-                        timeout_ms: int | None = None) -> bool | None:
+                        timeout_ms: int | None = None,
+                        lock_deadline: float | None = None) -> bool | None:
     """轮换池是否还能服务 opencode 流量；样本全失败才算不可用，查不到返回 None。
 
     全池 83 个逐个探测代价过高（每个 15s 超时），只取样本；但样本必须随机、
@@ -10146,7 +10278,7 @@ def _proxy_pool_healthy(sample: int = 3, nodes: list[str] | None = None,
     timeout_ms 供落池路径覆盖：那条路在 `_WARP_LOCK` 内，不能按 15s 等。
     """
     if nodes is None:
-        nodes = _pool_nodes()
+        nodes = _pool_nodes(**_deadline_kw(lock_deadline))
         if nodes is None:
             return None
     if not nodes:
@@ -10154,6 +10286,10 @@ def _proxy_pool_healthy(sample: int = 3, nodes: list[str] | None = None,
     picked = _random.sample(nodes, min(sample, len(nodes)))
     timeout_ms = (CFG["thresholds"]["node_test_timeout_ms"] if timeout_ms is None
                   else int(timeout_ms))
+    if lock_deadline is not None:
+        rem_s = _remaining_api_timeout(
+            lock_deadline, cap=min(1.0, timeout_ms / 1000.0))
+        timeout_ms = max(50, int(rem_s * 1000))
 
     def _probe(node: str):
         try:
@@ -10161,16 +10297,38 @@ def _proxy_pool_healthy(sample: int = 3, nodes: list[str] | None = None,
         except Exception:
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(
-            max_workers=len(picked), thread_name_prefix="pool-probe") as ex:
+    ex = concurrent.futures.ThreadPoolExecutor(
+        max_workers=len(picked), thread_name_prefix="pool-probe")
+    try:
         futs = [ex.submit(_probe, n) for n in picked]
-        for f in futs:
-            try:
-                if f.result() is not None:
-                    return True
-            except Exception as e:
-                log(f"  ✗ 池探测异常: {e}")
-                continue
+        if lock_deadline is None:
+            for f in concurrent.futures.as_completed(futs):
+                try:
+                    if f.result() is not None:
+                        return True
+                except Exception as e:
+                    log(f"  ✗ 池探测异常: {e}")
+                    continue
+        else:
+            pending = set(futs)
+            while pending:
+                rem = lock_deadline - time.monotonic()
+                if rem <= 0.05:
+                    raise _ApiLockTimeout()
+                done, pending = concurrent.futures.wait(
+                    pending, timeout=rem,
+                    return_when=concurrent.futures.FIRST_COMPLETED)
+                if not done:
+                    raise _ApiLockTimeout()
+                for f in done:
+                    try:
+                        if f.result() is not None:
+                            return True
+                    except Exception as e:
+                        log(f"  ✗ 池探测异常: {e}")
+                        continue
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     # 采样全失败 = 池不可用。缺这一行时函数隐式返回 None，而调用方判
     # `is False`（None = 查询失败，不得据此判定不可用）→ 池全死却永不切回
     # WARP，正是 INC-002 的失败模式：故障态伪装成未知态。
@@ -10180,7 +10338,8 @@ def _proxy_pool_healthy(sample: int = 3, nodes: list[str] | None = None,
 _PROXY_HEALTH_CACHE: tuple[float, bool | None] | None = None
 
 
-def _proxy_pool_healthy_cached(now: float | None = None) -> bool | None:
+def _proxy_pool_healthy_cached(now: float | None = None,
+                               lock_deadline: float | None = None) -> bool | None:
     """落池前那次池健康实探，带节流缓存。
 
     WHY 必须节流：`_fallback_to_proxy` 在 `_WARP_LOCK` 内被调用，而健康判定
@@ -10197,8 +10356,8 @@ def _proxy_pool_healthy_cached(now: float | None = None) -> bool | None:
     ttl = float(_warp().get("proxy_health_cache_sec", 120))
     if _PROXY_HEALTH_CACHE is not None and now - _PROXY_HEALTH_CACHE[0] < ttl:
         return _PROXY_HEALTH_CACHE[1]
-    # 单节点超时压到 5s：3 个并发，最坏 ~5s 出结论，而不是 15s。
-    ok = _proxy_pool_healthy(timeout_ms=5000)
+    # 单节点超时压到 5s：3 个并发，最坏 ~5s 出结论，而不是 15s（持 _API_LOCK 时受 lock_deadline 约束）。
+    ok = _proxy_pool_healthy(timeout_ms=5000, **_deadline_kw(lock_deadline))
     _PROXY_HEALTH_CACHE = (now, ok)
     return ok
 
@@ -10316,7 +10475,8 @@ def _maybe_failback_to_warp(now: float) -> bool:
     return started
 
 
-def _fallback_to_proxy(active: dict | None, old_ip: str | None, now: float) -> bool:
+def _fallback_to_proxy(active: dict | None, old_ip: str | None, now: float,
+                       lock_deadline: float | None = None) -> bool:
     """所有隧道都不可用时切到轮换池 proxy —— 不重启隧道，所以不掐断在途连接。
 
     WHY 优于原地重连：原地重连要 `systemctl restart usque-*`，有几秒静默；
@@ -10337,6 +10497,8 @@ def _fallback_to_proxy(active: dict | None, old_ip: str | None, now: float) -> b
         log("⚠ 落池已禁用，改为原地重连 WARP 线")
         if active is None:
             return False
+        if lock_deadline is not None:
+            return False
         return _restart_warp_inplace(active, old_ip)
     cooldown = _warp()["proxy_fallback_cooldown_sec"]
     last_ts = _load_proxy_fallback_ts()
@@ -10352,13 +10514,14 @@ def _fallback_to_proxy(active: dict | None, old_ip: str | None, now: float) -> b
                 continue
             # 盲切：这条线的地址没探测过，传 None 而不是外面的 `ip`
             # （那是**当前**出口的地址，不是目标线的）。
-            if not _port_open(m["port"]) or not _switch_warp(m["tag"]):
+            if (not _call_deadline(_port_open, m["port"], lock_deadline=lock_deadline)
+                    or not _switch_warp(m["tag"], **_deadline_kw(lock_deadline))):
                 continue
             _begin_segment(time.time())
             _proxy_dwell_since = 0
             log(f"↻ 轮换池冷却中（剩 {remain_min}min），改切 WARP 隧道 {m['tag']}")
             return True
-        if active is None:
+        if active is None or lock_deadline is not None:
             return False
         return _restart_warp_inplace(active, old_ip)
     # 落池前实测池还能不能服务：2026-10-26 就是因为池内节点全 connection reset，
@@ -10366,15 +10529,15 @@ def _fallback_to_proxy(active: dict | None, old_ip: str | None, now: float) -> b
     # 随机抽 3 条真探一遍，只有 True 才落池；None（Clash API 抖动查不到）与
     # False 都按不可用处理 —— 宁可原地重连，也不把流量甩给一个死池。
     # 只在「冷却已过、确实要落池」这一步付这次的探测成本。
-    pool_ok = _proxy_pool_healthy_cached()
+    pool_ok = _call_deadline(_proxy_pool_healthy_cached, lock_deadline=lock_deadline)
     if pool_ok is not True:
         log(f"⚠ 池健康探测未通过（{pool_ok}），不落池，改为原地重连")
-        if active is None:
+        if active is None or lock_deadline is not None:
             return False
         return _restart_warp_inplace(active, old_ip)
-    if not _switch_warp("proxy"):
+    if not _switch_warp("proxy", **_deadline_kw(lock_deadline)):
         log("  ✗ 切轮换池失败，退回原地重连")
-        if active is None:
+        if active is None or lock_deadline is not None:
             return False
         return _restart_warp_inplace(active, old_ip)
     # 用切换生效时刻，不用调用方传入的 now：reconnect_warp 的 now 取自探测/重启
@@ -10463,7 +10626,8 @@ def _warp_switch_wait_deadline(now: float) -> float:
 
 
 def _warp_exhaustion_escape(reason: str, active: dict | None,
-                            old_ip: str | None, now: float) -> bool:
+                            old_ip: str | None, now: float,
+                            lock_deadline: float | None = None) -> bool:
     """全池换不出 OK 时的最后一条路：把流量甩到机场池（**另一个 IP 空间**）。
 
     WHY 必须有这条路 —— 备线的判据是「120s 内出现过 OK 的样本」
@@ -10511,7 +10675,7 @@ def _warp_exhaustion_escape(reason: str, active: dict | None,
         return False
     # 走到这里 = 连续多次换不出 OK，且开关允许落池。`_fallback_to_proxy`
     # 内部还会再判一次池健康（第 3 条），两道闸各自独立。
-    started = _fallback_to_proxy(active, old_ip, now)
+    started = _fallback_to_proxy(active, old_ip, now, **_deadline_kw(lock_deadline))
     if started:
         _WARP_EXHAUST_STREAK = 0
         log(f"✓ 全池换不出配额（连续 {streak} 次），已改由机场池承载（{reason}）")
@@ -10527,11 +10691,12 @@ def _reset_warp_exhaust_streak() -> None:
 
 
 def _reconnect_warp_by_table(reason: str, interrupt: bool = True,
-                              out: dict | None = None) -> bool:
+                              out: dict | None = None,
+                              lock_deadline: float | None = None) -> bool:
     """只读状态表换线：无 120s 内 OK 就等待，不现场探测、不重启、不落池。"""
     global _ACTIVE_WARP_IP, _proxy_dwell_since, _last_warp_switch_ok_ts
     now = time.time()
-    active = _warp_member(active_warp_tag())
+    active = _warp_member(_call_deadline(active_warp_tag, lock_deadline=lock_deadline))
     old_ip = _ACTIVE_WARP_IP if active else None
     if active:
         _mark_warp_ip_used(old_ip, now)
@@ -10547,6 +10712,9 @@ def _reconnect_warp_by_table(reason: str, interrupt: bool = True,
         with _WARP_LINE_CV:
             _WARP_LINE_CV.notify_all()
         deadline = _warp_switch_wait_deadline(now)
+        if lock_deadline is not None:
+            rem = _remaining_api_timeout(lock_deadline, cap=_SWITCH_WAIT_CAP_SEC)
+            deadline = min(deadline, now + max(0.0, rem - 0.1))
         log("  · 暂无 120s 内 OK 的备线，已催探测器，短等写入")
         cands = _warp_line_wait_fresh(
             active["tag"] if active else None, deadline)
@@ -10555,7 +10723,7 @@ def _reconnect_warp_by_table(reason: str, interrupt: bool = True,
         # 内 OK 的备线」是自锁条件：没有线 OK 就永远没有备线。2026-11-09
         # 21:00–23:00 实测 937 次换线全卡死在这里（成功 4 次），同期 432 条
         # 503。逃生路径见 `_warp_exhaustion_escape`（连续多次才落池）。
-        return _warp_exhaustion_escape(reason, active, old_ip, now)
+        return _warp_exhaustion_escape(reason, active, old_ip, now, **_deadline_kw(lock_deadline))
     _reset_warp_exhaust_streak()
     cands = [(m, ip) for m, ip in cands if ip != old_ip]
     if not cands:
@@ -10581,9 +10749,9 @@ def _reconnect_warp_by_table(reason: str, interrupt: bool = True,
                 continue
             if _warp_ip_is_blocked(ip, time.time()):
                 continue
-            if m["tag"] == active_warp_tag():
+            if m["tag"] == _call_deadline(active_warp_tag, lock_deadline=lock_deadline):
                 continue
-            if not _switch_warp(m["tag"], ip=ip):
+            if not _call_deadline(_switch_warp, m["tag"], ip=ip, lock_deadline=lock_deadline):
                 continue
             switched_at = time.time()
             _mark_warp_ip_used(ip, switched_at)
@@ -12408,45 +12576,6 @@ def _probe_singbox_with_retry() -> bool:
 
 _restart_lock = threading.Lock()
 
-def _set_outbound_proxy(url: str = "", enabled: bool = False,
-                        attempts: int = 3) -> bool:
-    """设置 9router 出站代理，失败重试；返回是否最终成功。
-
-    调用点在重启窗口前后：这里静默失败会让 9router 继续走已停的隧道（或
-    绕过代理裸奔），而调用方无从判断。数据库偶发 locked 值得重试，不该
-    一次失败就放弃。
-
-    blind 模式 = 9router 停用或不跑：库里没有 settings 表，写它只会每 60s 刷
-    一条 "no such table: settings"。其余 9router 写路径同样受 _observe_9router() 门控。
-    """
-    if not _observe_9router():
-        return False
-    enabled_int = 1 if enabled else 0
-    for attempt in range(max(1, attempts)):
-        try:
-            with _db_lock:
-                c = _get_db()
-                # 全新 9router 的 settings 表是空的（初始化时 mergeWithDefaults 走内存默认
-                # 值，不落行）。纯 UPDATE 在这种情况下静默影响 0 行、json_set 也不报错，
-                # 于是「已把 9router 出口指到 7890」是一句假话 —— 实测首次部署后 rowcount=0。
-                c.execute("INSERT OR IGNORE INTO settings(id, data) VALUES(1, '{}')")
-                cur = c.execute("""
-                    UPDATE settings SET data = json_set(COALESCE(data, "{}"),
-                        "$.outboundProxyUrl", ?,
-                        "$.outboundProxyEnabled", ?
-                    ) WHERE id=1
-                """, (url, enabled_int))
-                c.commit()
-                if cur.rowcount == 0:
-                    log("设置 outboundProxy 影响 0 行 (settings 无 id=1 行)")
-            return True
-        except Exception as e:
-            if attempt + 1 >= max(1, attempts):
-                log(f"设置 outboundProxy 失败（已重试 {attempts} 次）: {e}")
-                return False
-            time.sleep(0.2 * (attempt + 1))
-    return False
-
 def _singbox_pkill_argv() -> list[str]:
     """只杀主 sing-box 的 pkill 参数。纯函数，回归测试直接验它。
 
@@ -12476,8 +12605,6 @@ def restart_singbox() -> bool:
         # 而看门狗重启前的 sing-box 往往正好是死的 —— 那种情况下不该动出口。
         prev_mode, prev_warp = _current_mode()
 
-        # 停服前绕过代理，避免重启窗口请求报错
-        _set_outbound_proxy(enabled=False)
         singbox_bin = CFG["singbox"]["binary"]
         config_file = CFG["singbox"]["config_file"]
         # 只杀主进程。WARP-WG 线各自跑一份 `sing-box run -c .../lineN/singbox.json`，
@@ -12541,8 +12668,6 @@ def restart_singbox() -> bool:
             with _RESTART_LOCK:
                 _RESTART_COUNT = 0
             log("✓ sing-box 重启成功")
-            # 恢复代理
-            _set_outbound_proxy(url=_expected_proxy_url(), enabled=True)
             if prev_warp and prev_warp != _warp()["members"][0]["tag"]:
                 # 不传 ip：sing-box 刚重启，隧道会话已重开，`_ACTIVE_WARP_IP`
                 # 是重启前那个会话的地址，对恢复后的这条线不成立。
@@ -12569,15 +12694,11 @@ def restart_singbox() -> bool:
                 _RESTART_COUNT += 1
                 cur_rc = _RESTART_COUNT
             log(f"✗ sing-box 重启失败 (第 {cur_rc} 次)")
-            # 重启失败也要恢复代理，避免 9router 裸奔
-            _set_outbound_proxy(url=_expected_proxy_url(), enabled=True)
             return False
     except Exception as e:
         with _RESTART_LOCK:
             _RESTART_COUNT += 1
         log(f"✗ sing-box 重启异常: {e}")
-        # 异常分支也要恢复代理
-        _set_outbound_proxy(url=_expected_proxy_url(), enabled=True)
         return False
     finally:
         _restart_lock.release()
@@ -12598,7 +12719,7 @@ def _clash_api() -> tuple[str, str] | None:
 
 
 def reload_singbox_config(path: str | None = None, slot: dict | None = None) -> bool:
-    """用 Clash API 热重载配置：不杀进程、不关端口、不禁用 outboundProxyUrl。
+    """用 Clash API 热重载配置：不杀进程、不关端口、不中断在途连接。
 
     实测 sing-box 1.13.0（本机，2026-11-09）：
       PUT /configs?force=true  → 204，耗时 0.01s，50ms 粒度探测 7890 全程 0 次失败。
@@ -13197,6 +13318,8 @@ def _ensure_spare_devices(want: int = 2, max_new: int = 3) -> list[int]:
     30/90/240s 退避，撞上了就等下一轮（`_AUTODIAG_MIN_GAP`=30min），不在
     本地硬撑重试 —— 那只会把限流窗口越拉越长。
     """
+    if _warp_registration_paused():
+        return []
     try:
         import warp_diag
         import warp_wg
@@ -13298,6 +13421,8 @@ def _reregister_noaddr_devices() -> None:
     WireGuard 密钥注册到 CF。根因明确（>30min 无地址）就该自动恢复，
     不该等人工介入（2026-11-14 用户指令）。
     """
+    if _warp_registration_paused():
+        return
     now = time.time()
     threshold = 30 * 60  # 30 分钟
     # Honour the same path override as the state loader/saver. Hard-coding the
@@ -13313,36 +13438,69 @@ def _reregister_noaddr_devices() -> None:
     if not lines:
         return
 
-    # 找出无地址超 30 分钟的线
+    # 找出无地址超 30 分钟的线（附 6h 单线冷却 + 每轮最多 2 台上限，避免把上游/DNS 故障当账号问题狂注册）
+    rereg_cooldown = 6 * 3600
     victims = []
     for tag, st in lines.items():
         if not isinstance(st, dict):
             continue
         since = float(st.get("ban_noaddr_since") or 0)
-        if since and (now - since) > threshold:
-            victims.append((tag, st, now - since))
+        last_rereg = float(st.get("last_reregister_ts") or 0)
+        if since and (now - since) > threshold and (now - last_rereg) > rereg_cooldown:
+            victims.append((tag, st, (now - since) / 60.0))
 
     if not victims:
         return
 
-    log(f"🔧 自动恢复 {len(victims)} 条无地址线（>30min）")
-
-    # 找 tag → unit name 的映射（与 channel_report._service_of_tag 同逻辑）
-    # 简化：从 /etc/systemd/system 扫 usque-h2-* 单元的 WorkingDirectory
-    # 匹配设备目录，再通过 device config.json 判断是哪条线。
-    # 实际用 tag → unit 的映射更精确，但 daemon 里已有 svc_of 逻辑。
-    # 这里直接按 tag 找 usque-h2-* 单元（tag 里的数字 → unit 序号）。
     import re as _re
     proj = _PROJECT
     usque_bin = os.path.join(proj, ".warp", "usque", "usque")
 
+    _TRANSPORT_ERR_MARKERS = (
+        "connection reset by peer",
+        "connection refused",
+        "i/o timeout",
+        "nxdomain",
+        "no such host",
+        "broken pipe",
+        "context deadline exceeded",
+        "network is unreachable",
+    )
+    _CRED_ERR_MARKERS = (
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "revoked",
+        "invalid token",
+        "socks closed during negotiation",
+    )
+
+    attempted = 0
+    skipped_non_cred = 0
     for tag, st, age_min in victims:
+        if attempted >= 2:
+            break
         # 从 tag 提取序号（如 WARP-H2-SLC-14 → usque-h2-14）
         m = _re.search(r'(\d+)$', tag)
         if not m:
             continue
         idx = m.group(1)
         unit_name = f"usque-h2-{idx}.service"
+
+        # 根因门禁：查 usque 近期日志，明确排除上游代理/DNS/网络故障；
+        # 只有出现凭据/认证失效特征且无传输层断连时才允许重注册账号。
+        try:
+            jr = subprocess.run(
+                ["journalctl", "-u", unit_name, "-n", "30", "--no-pager"],
+                capture_output=True, text=True, timeout=5)
+            jlog = (jr.stdout or "").lower()
+        except (OSError, subprocess.TimeoutExpired):
+            skipped_non_cred += 1
+            continue
+        if any(mk in jlog for mk in _TRANSPORT_ERR_MARKERS) or not any(mk in jlog for mk in _CRED_ERR_MARKERS):
+            skipped_non_cred += 1
+            continue
 
         # 找设备目录（从单元 WorkingDirectory 或已知设备映射）
         # 用 systemctl show 拿 WorkingDirectory
@@ -13360,7 +13518,9 @@ def _reregister_noaddr_devices() -> None:
         if not os.path.exists(config):
             continue
 
-        log(f"  ↻ 重注册 {tag}（无地址 {age_min:.0f}min）→ {wd}")
+        attempted += 1
+        st["last_reregister_ts"] = now
+        log(f"  ↻ 重注册 {tag}（无地址 {age_min:.0f}min，已核实凭据错误）→ {wd}")
 
         # 1. 备份旧配置
         try:
@@ -13815,42 +13975,38 @@ def _refresh_subscription_locked(reason: str = "") -> bool:
 
 # ============= 降级逻辑 =============
 def check_and_handle_fallback(all_nodes: list, current: str) -> bool:
-    """检查是否全部节点都死了，是则降级到 okz:6696
+    """检查是否全部节点都死了。
 
-    返回 True 表示已经做了降级操作。
+    返回 True 表示处于全节点不可用状态（同一波次内仅首轮告警）。
+    空节点列表（如 sing-box 启动/重启失败）不代表「全部节点已死」，直接返回 False。
     """
     global _ALL_DEAD_FALLBACK
 
-    with _state_lock:
-        dead_snapshot = set(_DEAD_NODES)
-    alive = [n for n in all_nodes
-             if n != "direct" and n not in dead_snapshot]
-    if alive:
-        # 有可用节点，如果之前降级了，恢复到 sing-box
-        if _ALL_DEAD_FALLBACK:
-            _ALL_DEAD_FALLBACK = False
-            try:
-                _set_outbound_proxy(
-                    _expected_proxy_url(),
-                    enabled=True
-                )
-                log("🔁 节点恢复，outboundProxyUrl 已从 okz 恢复为 sing-box")
-            except Exception as e:
-                log(f"✗ 恢复 outboundProxyUrl 失败: {e}")
+    if not all_nodes:
         return False
 
-    # 全部死了
-    if _ALL_DEAD_FALLBACK:
-        return True  # 已经降级了
+    recovered = False
+    with _state_lock:
+        dead_snapshot = set(_DEAD_NODES)
+        alive = [n for n in all_nodes
+                 if n != "direct" and n not in dead_snapshot]
+        if alive:
+            if _ALL_DEAD_FALLBACK:
+                _ALL_DEAD_FALLBACK = False
+                recovered = True
+            return_early = True
+        else:
+            return_early = False
+            if _ALL_DEAD_FALLBACK:
+                return True
+            _ALL_DEAD_FALLBACK = True
 
-    log("🚨 全部节点不可用！降级到 okz:6696")
-    _ALL_DEAD_FALLBACK = True
-    # 通过 SQLite 把 9router 切到 okz
-    try:
-        _set_outbound_proxy(CFG["okz"]["proxy_url"], enabled=True)
-        log("✓ 已降级到 okz:6696")
-    except Exception as e:
-        log(f"✗ 降级失败: {e}")
+    if return_early:
+        if recovered:
+            log("✓ 节点池已恢复可用")
+        return False
+
+    log("🚨 全部节点不可用！")
     return True
 
 # ============= IP/地区查询（切换后异步） =============
@@ -14205,8 +14361,7 @@ def _singbox_watchdog() -> None:
         restart_singbox()
         _pool_cooldown_until = max(_pool_cooldown_until, time.time() + 30)
     else:
-        log(f"🚨 sing-box 连续重启 {restart_count} 次失败，降级")
-        check_and_handle_fallback([], "")
+        log(f"🚨 sing-box 连续重启 {restart_count} 次失败，已达上限（停止自动重启）")
 
 
 def _maybe_failback_to_warp_bg(now: float) -> None:
@@ -14312,6 +14467,58 @@ def _log_startup_banner(all_nodes: list[str]) -> None:
 # 不开 TCP：WSL 镜像网络下 127.0.0.1 与 Windows 宿主共享，开端口等于把「换
 # 出口」这个动作暴露给宿主上任意进程。UDS 靠文件 0600 + 目录 0700 保护。
 _API_LOCK = threading.Lock()
+
+
+class _ApiLockTimeout(Exception):
+    pass
+
+
+def _remaining_api_timeout(deadline: float | None, cap: float = 1.0) -> float:
+    if deadline is None:
+        return cap
+    rem = deadline - time.monotonic()
+    if rem <= 0.05:
+        raise _ApiLockTimeout()
+    return min(cap, rem)
+
+
+def _timeout_kw(timeout: float | None = None, *,
+                lock_deadline: float | None = None,
+                cap: float = 1.0) -> dict:
+    if lock_deadline is not None:
+        eff_cap = cap if timeout is None else timeout
+        return {"timeout": _remaining_api_timeout(lock_deadline, cap=eff_cap)}
+    return {"timeout": timeout} if timeout is not None else {}
+
+
+def _deadline_kw(lock_deadline: float | None) -> dict:
+    return {"lock_deadline": lock_deadline} if lock_deadline is not None else {}
+
+
+def _call_deadline(fn, *args, lock_deadline: float | None = None, **kwargs):
+    if lock_deadline is not None:
+        try:
+            return fn(*args, lock_deadline=lock_deadline, **kwargs)
+        except TypeError as e:
+            if "unexpected keyword argument 'lock_deadline'" not in str(e):
+                raise
+    return fn(*args, **kwargs)
+
+
+@contextlib.contextmanager
+def _api_lock_deadline(deadline: float | None):
+    if deadline is None:
+        _API_LOCK.acquire()
+    else:
+        rem = deadline - time.monotonic()
+        if rem <= 0 or not _API_LOCK.acquire(timeout=rem):
+            raise _ApiLockTimeout()
+    try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _ApiLockTimeout()
+        yield
+    finally:
+        _API_LOCK.release()
 # 换闸互斥：/rotate 的秒切、槽位后台修整、槽位补线、主循环换线可能同时动手。
 # 它们改的是同一个 selector / 同一份台账，并发进来会互相覆盖（典型：两个
 # 429 同时到，各自挑一条备用线，最后一刻才写回，前一条白白被烧）。
@@ -14320,10 +14527,27 @@ _API_LOCK = threading.Lock()
 _SWITCH_GUARD = threading.Lock()
 _API_TOKEN = ""
 _last_rotate_ts: float = 0.0
+_API_STATS_LOCK = threading.Lock()
 _api_stats = {"calls": 0, "switched": 0, "coalesced": 0, "retired": 0,
               "too_frequent": 0, "no_standby": 0, "failed": 0, "line_ok": 0,
               "divergence": 0, "borrowed": 0, "stale_ok_pick": 0,
-              "deferred_429": 0, "recheck_err": 0, "recheck_ok": 0, "recheck_bad": 0}
+              "deferred_429": 0, "recheck_err": 0, "recheck_ok": 0, "recheck_bad": 0, "api_lock_overloaded": 0}
+_API_STATS_COUNTER_KEYS = frozenset(_api_stats.keys())
+
+
+def _api_stats_inc(key: str, delta: int = 1) -> None:
+    with _API_STATS_LOCK:
+        _api_stats[key] = _api_stats.get(key, 0) + delta
+
+
+def _api_stats_set(key: str, value) -> None:
+    with _API_STATS_LOCK:
+        _api_stats[key] = value
+
+
+def _api_stats_snapshot() -> dict:
+    with _API_STATS_LOCK:
+        return dict(_api_stats)
 
 # ── M10: _api_stats 落盘（遗留修复 R2）─────────────────────────────────
 # _api_stats 此前纯内存，daemon 重启清零，只能靠「重启前的最后一条日志」
@@ -14359,13 +14583,14 @@ def _merge_api_stats(persisted: dict) -> dict:
       累加），并进来只会让 stats_boot 在首个事件前残留上一个进程的值、事件
       后变负数，所以同样跳过。
     """
-    for k, v in persisted.items():
-        if k in ("persisted_at", "client_gone"):
-            continue
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
-            continue
-        _api_stats[k] = v + _api_stats.get(k, 0)
-    return _api_stats
+    with _API_STATS_LOCK:
+        for k, v in persisted.items():
+            if k in ("persisted_at", "client_gone"):
+                continue
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            _api_stats[k] = v + _api_stats.get(k, 0)
+        return dict(_api_stats)
 
 
 def _load_api_stats_boot() -> None:
@@ -14386,11 +14611,12 @@ def _load_api_stats_boot() -> None:
     if not isinstance(data, dict):
         log("· .api_stats.json 内容非 dict，统计从零开始")
         return
-    _merge_api_stats(data)
-    _API_STATS_BASELINE.clear()
-    _API_STATS_BASELINE.update(
-        {k: v for k, v in _api_stats.items()
-         if isinstance(v, (int, float)) and not isinstance(v, bool)})
+    merged = _merge_api_stats(data)
+    with _API_STATS_LOCK:
+        _API_STATS_BASELINE.clear()
+        _API_STATS_BASELINE.update(
+            {k: v for k, v in merged.items()
+             if isinstance(v, (int, float)) and not isinstance(v, bool)})
 
 
 def _persist_api_stats() -> None:
@@ -14402,7 +14628,7 @@ def _persist_api_stats() -> None:
     if _api_stats_io_blocked():
         return
     try:
-        snap = dict(_api_stats)
+        snap = _api_stats_snapshot()
         snap["persisted_at"] = time.time()
         # 收编到 atomic_io：唯一临时名 + fsync。原实现用固定 `.tmp`，两个
         # 线程（周期快照 / atexit 补写）同时落盘会写进同一个临时文件，
@@ -14690,6 +14916,7 @@ _SLOT_LEDGER_LOCK = threading.Lock()
 # 都压到主出口（实测 176/305 涌向 slot-1），形成报告越多、越容易被再次撞坏的
 # 级联。这里只记「上一次从哪个位置开始找」，不改槽位数组本身。
 _SLOT_REDIRECT_RR = {"index": 0}
+_SLOT_REDIRECT_RR_LOCK = threading.Lock()
 
 
 def _slot_by_name(name):
@@ -14699,8 +14926,8 @@ def _slot_by_name(name):
     return None
 
 
-def _slot_current(slot):
-    _, data = slot_singbox_api(slot, "/proxies/" + slot["selector"], silent=True)
+def _slot_current(slot, timeout: float | None = None):
+    _, data = slot_singbox_api(slot, "/proxies/" + slot["selector"], silent=True, **_timeout_kw(timeout))
     tag = (data or {}).get("now")
     if not tag or not _warp_member(tag):
         return None, None
@@ -14744,7 +14971,7 @@ def _pool_selector_name() -> str:
     return CFG["singbox"]["selector"]
 
 
-def _proxy_gate_current(slot):
+def _proxy_gate_current(slot, timeout: float | None = None):
     """池型闸口（第七闸口 / opencode 闸口）当前挂的池节点 (tag, None)。
     进程挂/读不到返回 (None, None)。
 
@@ -14754,21 +14981,21 @@ def _proxy_gate_current(slot):
     if not _is_pool_gate(slot):
         return None, None
     _, data = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                silent=True)
+                               silent=True, **_timeout_kw(timeout))
     tag = (data or {}).get("now")
     if not tag or tag == "direct":
         return None, None
     return tag, None
 
 
-def _proxy_gate_nodes(slot):
+def _proxy_gate_nodes(slot, timeout: float | None = None):
     """第七闸口自己的池 selector：(nodes, current)。查不到返回 ([], None)。
 
     注意节点名与主进程池 selector 完全同名同序（同一份订阅渲染），所以
     _DEAD_NODES / _NODE_DELAYS 等池状态对它同样成立。
     """
     _, data = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                silent=True)
+                               silent=True, **_timeout_kw(timeout))
     if not data:
         return [], None
     nodes = [x for x in (data.get("all") or []) if _is_pool_node(x)]
@@ -14783,10 +15010,11 @@ def _slot_note_switch(slot, old_tag, old_ip, new_tag, new_ip, ts):
     反而得不到修整。
     """
     name = slot["name"]
-    h = _slot_health(name)
-    h["tag"] = new_tag
-    h["egress"] = new_ip
-    h["switched_at"] = float(ts)
+    with _SLOT_STATE_LOCK:
+        h = _slot_health(name)
+        h["tag"] = new_tag
+        h["egress"] = new_ip
+        h["switched_at"] = float(ts)
     if old_tag == new_tag and old_ip == new_ip:
         return
     # 排空台账（2026-11-11）：旧线从此刻起「退役」，排空后才允许回收重启；
@@ -14989,7 +15217,7 @@ def _slot_begin_repair(name, reason=None):
         return True
 
 
-def _slot_mark(name, status, verdict=None):
+def _slot_mark(name, status, verdict=None, save=True):
     # 必须保留 switched_at/tag/egress：它们不是状态，是「这条请求发出后是否
     # 已经换过线」的事实；每次 mark 都重建 dict 会把事实清空，于是迟到 429
     # 再次变成无法识别，刚修好的线被反复记脏。
@@ -15002,7 +15230,8 @@ def _slot_mark(name, status, verdict=None):
         log("· 槽位 %s 状态 %s → %s%s"
             % (name, prev or "unknown", status,
                ("（%s）" % verdict) if verdict else ""))
-    _save_slot_health()
+    if save:
+        _save_slot_health()
 
 
 def _slot_serving_name():
@@ -15045,21 +15274,58 @@ def assign_consumer_slots(force=False):
             if h["status"] == "unknown" or _slot_should_probe(name):
                 # 两件事一起做：确认这条线此刻真能服务，并把延迟读数写进状态表
                 # （选槽排序的第二判据）。命中 30s 探测缓存则不重复烧额度。
-                h["probe_try_ts"] = time.time()
+                with _SLOT_STATE_LOCK:
+                    h["probe_try_ts"] = time.time()
+                    probe_gen = int(h.get("probe_gen") or 0) + 1
+                    h["probe_gen"] = probe_gen
+                    prev_switched_at = float(h.get("switched_at") or 0.0)
                 probed = _probe_line_for_slots(tag, ip)
                 verdict = (probed or {}).get("verdict")
                 if verdict == "OK":
-                    _slot_mark(name, "ok")
-                    _slot_note_probe(name, probed)
+                    updated = False
+                    with _SLOT_STATE_LOCK:
+                        cur_h = _slot_health(name)
+                        if (cur_h.get("status") in ("ok", "unknown")
+                                and cur_h.get("probe_gen") == probe_gen
+                                and float(cur_h.get("switched_at") or 0.0) == prev_switched_at
+                                and (not cur_h.get("tag") or cur_h.get("tag") == tag)):
+                            if tag:
+                                cur_h["tag"] = tag
+                            if ip:
+                                cur_h["egress"] = ip
+                            _slot_mark(name, "ok", save=False)
+                            _slot_note_probe(name, probed)
+                            updated = True
+                    if updated:
+                        _save_slot_health()
                     continue
                 if verdict in ("quota", "flagged"):
                     # 上游明确拒绝：这条线此刻不可用，交给下面 claim 换一条。
-                    _slot_mark(name, "bad", verdict)
+                    updated = False
+                    with _SLOT_STATE_LOCK:
+                        cur_h = _slot_health(name)
+                        if (cur_h.get("status") in ("ok", "unknown")
+                                and cur_h.get("probe_gen") == probe_gen
+                                and float(cur_h.get("switched_at") or 0.0) == prev_switched_at
+                                and (not cur_h.get("tag") or cur_h.get("tag") == tag)):
+                            _slot_mark(name, "bad", verdict, save=False)
+                            updated = True
+                    if updated:
+                        _save_slot_health()
                     continue
                 # unreachable：12s 内没拿到结论，慢线握手超时也会这样。不足以
                 # 判死，保留原状态，60s 后再试。
-                if h["status"] == "unknown":
-                    _slot_mark(name, "bad", verdict or "no_verdict")
+                updated = False
+                with _SLOT_STATE_LOCK:
+                    cur_h = _slot_health(name)
+                    if (cur_h.get("status") == "unknown"
+                            and cur_h.get("probe_gen") == probe_gen
+                            and float(cur_h.get("switched_at") or 0.0) == prev_switched_at
+                            and (not cur_h.get("tag") or cur_h.get("tag") == tag)):
+                        _slot_mark(name, "bad", verdict or "no_verdict", save=False)
+                        updated = True
+                if updated:
+                    _save_slot_health()
                 continue
             continue
         pick, ip2 = _slot_claim(s)
@@ -15576,7 +15842,7 @@ def _repair_line(tag, ip, reason):
     probed = _probe_line_for_slots(tag, ip)
     verdict = (probed or {}).get("verdict")
     if verdict == "OK":
-        _api_stats["divergence"] += 1
+        _api_stats_inc("divergence")
         _PROBE_DIVERGENCE.append({
             "ts": time.time(), "reason": reason, "tag": tag, "ip": ip,
             "probe_sec": probed.get("sec"),
@@ -15911,17 +16177,17 @@ def _egress_recheck_run(ip, tag, reason="transport"):
             # rate429（all 模式）进这里，事后要靠它分开两类样本。
             log("· 出口 %s 报 %s 但复测 OK（%ss），不打冷却"
                 % (ip, reason, (probed or {}).get("sec", "?")))
-            _api_stats["recheck_ok"] = _api_stats.get("recheck_ok", 0) + 1
+            _api_stats_inc("recheck_ok")
             return
         _mark_egress_cooling(ip)
         log("· 出口 %s 报 %s 且复测 %s，按原逻辑冷却 %.0fs"
             % (ip, reason, verdict or "无结论", _egress_cooling_sec()))
-        _api_stats["recheck_bad"] = _api_stats.get("recheck_bad", 0) + 1
+        _api_stats_inc("recheck_bad")
     except Exception as e:
         # 复测本身炸了不能当成「线路没问题」：维持原逻辑冷却。
         _mark_egress_cooling(ip)
         log("✗ 出口 %s 复测异常（%s），按原逻辑冷却" % (ip, e))
-        _api_stats["recheck_err"] = _api_stats.get("recheck_err", 0) + 1
+        _api_stats_inc("recheck_err")
     finally:
         # 不摘条目：从结论落定起再算一个窗口，窗口内重复报障不再复测。
         with _EGRESS_RECHECK_LOCK:
@@ -15971,7 +16237,22 @@ def _cool_egress_after_recheck(ip, tag, reason="transport"):
                      daemon=True, name="egress-recheck").start()
 
 
-def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None):
+def _slot_stale_ok_info(tag: str | None, ip: str | None) -> tuple[bool, float, float]:
+    """纯内存检测槽位探针 OK 证明是否早于该 IP 上次使用时刻（不引入阻塞 I/O）。"""
+    if not ip:
+        return False, 0.0, 0.0
+    with _WARP_REFRESH_LOCK:
+        raw = _WARP_PROBE_SEEN.get((tag, ip))
+    if raw and raw[0] in _WARP_PROBE_OK:
+        ok_ts = float(raw[1])
+        used_ts = _warp_ip_last_ts(ip)
+        if used_ts and used_ts > ok_ts:
+            return True, ok_ts, used_ts
+    return False, 0.0, 0.0
+
+
+def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None,
+                       lock_deadline: float | None = None):
     """挑一台当前健康、且不是刚失败那台的 sing-box，返回 (slot, tag, ip)。
 
     多端口架构下每台是独立进程、独立连接池，换端口不需要断连、不需要等
@@ -15992,7 +16273,8 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None):
     serving = _slot_serving_name()
     t0 = time.time()
     n = len(slots)
-    start = int(_SLOT_REDIRECT_RR.get("index", 0)) % n
+    with _SLOT_REDIRECT_RR_LOCK:
+        start = int(_SLOT_REDIRECT_RR.get("index", 0)) % n
     cooling_candidates = []
     candidates = []
     for off in range(n):
@@ -16001,7 +16283,7 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None):
             continue
         if _slot_health(s["name"])["status"] != "ok":
             continue
-        tag, ip = _slot_current(s)
+        tag, ip = _slot_current(s, **_timeout_kw(lock_deadline=lock_deadline))
         if not tag or tag in avoid:
             continue
         if ip and ip in avoid_ip_set:
@@ -16044,49 +16326,55 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None):
         gate = _proxy_gate_slot()
         if (gate is not None and gate["name"] != name
                 and _slot_health(gate["name"])["status"] == "ok"):
-            gtag, _gip = _proxy_gate_current(gate)
+            gtag, _gip = _proxy_gate_current(gate, **_timeout_kw(lock_deadline=lock_deadline))
             if gtag:
                 _PROXY_GATE_LAST_USED["ts"] = t0
                 log("· 秒切兜底：常规闸口全部不可选，第七闸口（代理池）接手"
                     "（池节点=%s）" % gtag)
                 return gate, gtag, None
         return None, None, None
-    # 排序而不是「跳过 serving 后取第一个」：新鲜度第一、延迟第二（见
-    # _slot_pick_key）。candidates 本身是轮询顺序，稳定排序下键完全相同的
-    # 候选仍按游标轮换 —— 不会永远压同一个槽位。
-    candidates.sort(key=lambda c: _slot_pick_key(c[0], c[1], c[2], t0, serving))
-    chosen = candidates[0]
-    # 只观测，不改选择：这台备槽的「OK 证明」有多旧、以及它在证明之后有没有
-    # 被当过出口。被切过去就是在服务真实流量，额度在消耗，而探针下一轮可能
-    # 还没到 —— 这段窗口里台账上的 OK 已经是事实上的过期结论。
-    # 不直接收紧选择条件，是因为没有任何数据说明窗口该多宽；先量出来。
+    # P0-2：纯内存检测 stale_ok_pick（used_ts > ok_ts），优先选择非 stale 健康槽位，
+    # 仅当全部候选都 stale 时才垫底返回，并记录日志/唤醒后台复探（无阻塞 I/O）。
     # 注意不能调 _probe_cache_lookup：它会 +_PROBE_STATS["hit"]，污染探测命中率。
-    try:
-        _c_tag, _c_ip = chosen[1], chosen[2]
-        if _c_ip:
-            with _WARP_REFRESH_LOCK:
-                _raw = _WARP_PROBE_SEEN.get((_c_tag, _c_ip))
-            if _raw and _raw[0] in _WARP_PROBE_OK:
-                _ok_ts = float(_raw[1])
-                _used_ts = _warp_ip_last_ts(_c_ip)
-                if _used_ts and _used_ts > _ok_ts:
-                    _api_stats["stale_ok_pick"] = (
-                        _api_stats.get("stale_ok_pick", 0) + 1)
-                    log("· 选槽 %s 出口=%s 的 OK 证明（%.0fs 前）早于它上次被切"
-                        "（%.0fs 前），期间未复验"
-                        % (chosen[0]["name"], _c_ip, t0 - _ok_ts, t0 - _used_ts))
-                    # P0 影子降权：enforcement 开启时陈旧 OK 不得直接采信——
-                    # 清掉旧结论强制下一轮复验；本次已选，降权影响下一次选槽。
-                    # 默认关闭时只记录，选择逻辑逐字不变。
-                    if enforcement_enabled(CFG):
-                        _api_stats["stale_ok_downranked"] = (
-                            _api_stats.get("stale_ok_downranked", 0) + 1)
-                        try:
-                            _WARP_PROBE_SEEN.pop((_c_tag, _c_ip), None)
-                        except Exception:
-                            pass
-    except Exception as _e:
-        log("· 选槽证据年龄观测失败（不影响选择）：%s" % _e)
+    stale_info: dict[tuple[str, str | None, str | None], tuple[bool, float, float]] = {}
+    for c in candidates:
+        k = (c[0]["name"], c[1], c[2])
+        try:
+            stale_info[k] = _slot_stale_ok_info(c[1], c[2])
+        except Exception as _e:
+            stale_info[k] = (False, 0.0, 0.0)
+            log("· 选槽证据年龄观测失败（不影响选择）：%s" % _e)
+    candidates.sort(key=lambda c: (
+        1 if stale_info.get((c[0]["name"], c[1], c[2]), (False, 0.0, 0.0))[0] else 0,
+        _slot_pick_key(c[0], c[1], c[2], t0, serving),
+    ))
+    chosen = candidates[0]
+    _c_stale, _ok_ts, _used_ts = stale_info.get(
+        (chosen[0]["name"], chosen[1], chosen[2]), (False, 0.0, 0.0))
+    if _c_stale:
+        _api_stats_inc("stale_ok_pick")
+        log("· 选槽 %s 出口=%s 的 OK 证明（%.0fs 前）早于它上次被切"
+            "（%.0fs 前），期间未复验（全候选均 stale，垫底返回并标记后台复探）"
+            % (chosen[0]["name"], chosen[2], t0 - _ok_ts, t0 - _used_ts))
+        try:
+            with _WARP_LINE_CV:
+                _st = _warp_line_state_locked(chosen[1])
+                _st["last_ok_ts"] = 0.0
+                _st["last_probe_ts"] = 0.0
+                _WARP_LINE_CV.notify_all()
+        except Exception:
+            pass
+        if chosen[2]:
+            try:
+                _probe_cache_invalidate_ok({chosen[2]})
+            except Exception:
+                pass
+        if enforcement_enabled(CFG):
+            _api_stats_inc("stale_ok_downranked")
+            try:
+                _WARP_PROBE_SEEN.pop((chosen[1], chosen[2]), None)
+            except Exception:
+                pass
     if len(candidates) > 1:
         def _brief(c):
             rank = _warp_ip_rank(c[2], t0, _warp_guard_for_reason("rate429"))
@@ -16095,11 +16383,12 @@ def _pick_healthy_slot(name, avoid_tags=None, avoid_ips=None):
                                     ("%.1fs" % delay) if delay is not None else "延迟未知")
         log("· 选槽排序：%s" % " > ".join(_brief(c) for c in candidates[:3]))
     idx = slots.index(chosen[0])
-    _SLOT_REDIRECT_RR["index"] = (idx + 1) % n
+    with _SLOT_REDIRECT_RR_LOCK:
+        _SLOT_REDIRECT_RR["index"] = (idx + 1) % n
     return chosen
 
 
-def _fast_switch_to_proxy_gate(reason, cur):
+def _fast_switch_to_proxy_gate(reason, cur, lock_deadline: float | None = None):
     """主路径秒切的第七闸口分支：主出口 opencode-out 翻到轮换池 proxy。
 
     与槽位路径的第七闸口同一语义 —— 六个常规闸口（含主出口当前线）全都
@@ -16114,15 +16403,16 @@ def _fast_switch_to_proxy_gate(reason, cur):
     能不能服务由 _proxy_pool_healthy_cached 现场把一道关。
     """
     global _proxy_dwell_since, _ACTIVE_WARP_IP, _last_proxy_fallback_ts
-    if not opencode_out_on_warp():
+    if not _call_deadline(opencode_out_on_warp, lock_deadline=lock_deadline):
         # 已经在池上：selector 不必再翻，直接把池身份回给调用方重试。
         return {"tag": _pool_selector_name(), "egress": None}
-    pool_ok = _proxy_pool_healthy_cached()
+    pool_ok = _call_deadline(_proxy_pool_healthy_cached, lock_deadline=lock_deadline)
     if pool_ok is not True:
         log("· 秒切第七闸口：池健康探测未通过（%s），放弃" % pool_ok)
         return None
     old_ip = (_warp_line_ip(cur) if cur else None) or _ACTIVE_WARP_IP
-    if not _switch_warp(_pool_selector_name()):
+    ok_sw = _call_deadline(_switch_warp, _pool_selector_name(), lock_deadline=lock_deadline)
+    if not ok_sw:
         log("· 秒切第七闸口：翻 selector 失败")
         return None
     landed = time.time()
@@ -16144,7 +16434,7 @@ def _fast_switch_to_proxy_gate(reason, cur):
     return {"tag": _pool_selector_name(), "egress": None}
 
 
-def _fast_switch(reason):
+def _fast_switch(reason, lock_deadline: float | None = None):
     """把主出口立刻切到一条健康备用线上。只做同步的 selector 翻转 + 记账。
 
     不做探测、不做后台错误切换 —— 那些由 _kick_background_repair 在回包
@@ -16156,13 +16446,13 @@ def _fast_switch(reason):
     并通知 9router 自重启，不再同步换线。
     调用方已用 _SWITCH_GUARD 非阻塞包住本函数 —— 拿不到锁直接回 coalesced。
     """
-    cur = active_warp_tag()
+    cur = _call_deadline(active_warp_tag, lock_deadline=lock_deadline)
     # 只尝试一次公平选出的健康槽。旧实现按数组顺序逐个试，既偏袒 slot-1，
     # 又会在多个 selector PUT 失败时把健康候选挨个烧一遍。
-    s, tag, ip = _pick_healthy_slot(None, {cur} if cur else None)
+    s, tag, ip = _call_deadline(_pick_healthy_slot, None, {cur} if cur else None, lock_deadline=lock_deadline)
     if s is not None and _is_proxy_gate(s):
-        return _fast_switch_to_proxy_gate(reason, cur)
-    if s is not None and _switch_warp(tag, ip=ip):
+        return _fast_switch_to_proxy_gate(reason, cur, **_deadline_kw(lock_deadline))
+    if s is not None and _switch_warp(tag, ip=ip, **_deadline_kw(lock_deadline)):
         # 与正常换线路径同一套落地记账，缺一条就会让迟到 429 认不出「这条出口
         # 已经被换走」，于是再烧一条备用线。顺序不能变：_switch_warp 内部的
         # exit_ledger 必须读到切换**前**的 _ACTIVE_WARP_IP。
@@ -16403,6 +16693,7 @@ def _rotate_once(reason: str, request_started_at: float | None = None,
                  egress_ip: str | None = None,
                  egress_since: float | None = None,
                  ban_after: float | None = None,
+                 lock_deadline: float | None = None,
                  domain: FailureDomain | None = None) -> dict:
     """执行一次轮换。全程持锁 → 天然单飞，并发调用只会合并或被限速。
 
@@ -16432,9 +16723,9 @@ def _rotate_once(reason: str, request_started_at: float | None = None,
     global _last_rotate_ts
     cfg = _api_cfg()
     t0 = time.time()
-    with _API_LOCK:
-        _api_stats["calls"] += 1
-        current_tag = active_warp_tag()
+    with _api_lock_deadline(lock_deadline):
+        _api_stats_inc("calls")
+        current_tag = _call_deadline(active_warp_tag, lock_deadline=lock_deadline)
         old_ip = _warp_line_ip(current_tag) or _ACTIVE_WARP_IP
         # 后台要修的是「被 9router 判定失败的那条线」，不一定是当前线：429
         # 迟到几十秒时当前线可能已经换过两轮。默认与当前线一致，回溯命中时
@@ -16455,7 +16746,7 @@ def _rotate_once(reason: str, request_started_at: float | None = None,
                 % egress_ip)
         elif egress_ip and _rotate_ip_is_retired(
                 egress_ip, request_started_at, egress_since):
-            _api_stats["retired"] += 1
+            _api_stats_inc("retired")
             log(f"· /rotate: 请求地址 {egress_ip} 在请求发出后被换走"
                 f"（当前 {current_tag or '轮换池'} / {old_ip or '地址未知'}），不换线")
             return _with_active_line(
@@ -16528,7 +16819,7 @@ def _rotate_once(reason: str, request_started_at: float | None = None,
             # 那条真正发出请求的线一条都标不到，下一批又原样选回来。合并不换线，
             # 但证据必须照收。
             if t0 - _last_rotate_ts < cfg["coalesce_ms"] / 1000.0:
-                _api_stats["coalesced"] += 1
+                _api_stats_inc("coalesced")
                 return _with_active_line(
                     {"ok": True, "switched": False, "reason": "coalesced",
                      "switched_at": _last_rotate_ts},
@@ -16536,7 +16827,7 @@ def _rotate_once(reason: str, request_started_at: float | None = None,
             gap = _rotate_gap()
             if (_last_rotate_ts and t0 - _last_rotate_ts < gap
                     and not was_blocked):
-                _api_stats["too_frequent"] += 1
+                _api_stats_inc("too_frequent")
                 return _with_active_line(
                     {"ok": False, "reason": "too_frequent",
                      "switched_at": _last_rotate_ts},
@@ -16564,7 +16855,7 @@ def _rotate_once(reason: str, request_started_at: float | None = None,
                     # 已经有一次换闸在跑：这次的 429 多半来自同一批并发请求，
                     # 那条坏线正在被换走。不排队、不重复换，直接回 coalesced
                     # （调用方对这个 reason 的语义就是「别人刚换过，重连即可」）。
-                    _api_stats["coalesced"] += 1
+                    _api_stats_inc("coalesced")
                     log("· /rotate 换闸占用中，本次不换线（并发合并）")
                     # 刻意**不回** active_tag / active_egress：这一瞬间出口正在被
                     # 另一次切换改写，快照读到的是切换前的旧线。把它回过去，调用方
@@ -16575,11 +16866,11 @@ def _rotate_once(reason: str, request_started_at: float | None = None,
                             "switched_at": _last_rotate_ts, "line_unknown": True,
                             "ms": int((time.time() - t0) * 1000)}
                 try:
-                    quick = _fast_switch(reason)
+                    quick = _fast_switch(reason, **_deadline_kw(lock_deadline))
                 finally:
                     _SWITCH_GUARD.release()
             if quick:
-                _api_stats["switched"] += 1
+                _api_stats_inc("switched")
                 _last_rotate_ts = t0
                 return _with_active_line(
                     {"ok": True, "switched": True, "tag": quick["tag"],
@@ -16610,15 +16901,15 @@ def _rotate_once(reason: str, request_started_at: float | None = None,
             # 主动轮换 / transport 不是错误切换，仍按状态表正常换线。
             # 这条路径本来就是「主循环要换线」，与旧闸处置无关。
             out: dict = {}
-            ok = _reconnect_warp_by_table(reason, interrupt=False, out=out)
+            ok = _call_deadline(_reconnect_warp_by_table, reason, interrupt=False, out=out, lock_deadline=lock_deadline)
             if not ok:
-                _api_stats["no_standby"] += 1
+                _api_stats_inc("no_standby")
                 return _with_active_line(
                     {"ok": False, "reason": "no_warm_standby",
                      "switched_at": _last_rotate_ts},
                     t0)
             _last_rotate_ts = float(out.get("switched_at") or t0)
-            _api_stats["switched"] += 1
+            _api_stats_inc("switched")
             new_tag = out.get("tag")
             # 同步换线后主出口落在一条非槽位的线上（来自状态表），不再借任何槽位。
             _MAIN_SLOT_NAME["name"] = None
@@ -16668,6 +16959,9 @@ def _api_debug_state() -> dict:
     用来区分「线不够」和「IP 全在罚期」。
     """
     now = time.time()
+    with _state_lock:
+        all_dead_snap = bool(_ALL_DEAD_FALLBACK)
+    stats_snap = _api_stats_snapshot()
     active = active_warp_tag()
     try:
         cands = [m["tag"] for m, _ip in
@@ -16696,14 +16990,16 @@ def _api_debug_state() -> dict:
         "line_ip": {m["tag"]: _warp_line_ip(m["tag"])
                     for m in _warp()["members"]},
         "last_rotate_ts": _last_rotate_ts,
-        "stats": dict(_api_stats),
+        "stats": stats_snap,
         # M10：stats 是跨重启累计口径；stats_boot = stats - 启动合并时的基线
         # （_API_STATS_BASELINE，见 _load_api_stats_boot）= 本次运行新增。
-        # 只取数值键；persisted_at / client_gone 这类非累计键不在基线里，
-        # client_gone 本身就是本次运行的绝对值，原样带出即可。
+        # 仅对累计计数器白名单键做差值；persisted_at / client_gone 等非累计键
+        # 保留在 stats 中，不参与 stats_boot 差值计算。
         "stats_boot": {k: v - _API_STATS_BASELINE.get(k, 0)
-                       for k, v in _api_stats.items()
-                       if isinstance(v, (int, float)) and not isinstance(v, bool)},
+                       for k, v in stats_snap.items()
+                       if k in _API_STATS_COUNTER_KEYS
+                       and isinstance(v, (int, float)) and not isinstance(v, bool)},
+        "all_dead_fallback": all_dead_snap,
         "slots": _slot_snapshot(),
         "probe_divergence": list(_PROBE_DIVERGENCE[-10:]),
         # 换线表是判断 already_retired 的唯一依据，而它只在进程内存里 ——
@@ -16744,7 +17040,7 @@ def _state_snapshot_for_shadow() -> dict:
     except Exception:
         pass
     try:
-        snap[_state_schema.KIND_API_STATS] = dict(_api_stats)
+        snap[_state_schema.KIND_API_STATS] = _api_stats_snapshot()
     except Exception:
         pass
     try:
@@ -16893,6 +17189,7 @@ def _api_state_unban(req: dict) -> dict:
             "audit": audit}
 
 
+_CLIENT_GONE_LOCK = threading.Lock()
 _CLIENT_GONE = {"count": 0, "last_log": 0.0, "last_switched": 0}
 
 
@@ -16905,16 +17202,27 @@ def _note_client_gone(result: dict) -> None:
     补写那一次同样会炸，栈打穿之后日志里就只剩下 Broken pipe 这一种声音，
     真正的故障反而被淹掉。
     """
-    _CLIENT_GONE["count"] += 1
-    _CLIENT_GONE["last_switched"] = 1 if result.get("switched") else 0
-    _api_stats["client_gone"] = _CLIENT_GONE["count"]
     now = time.time()
-    if now - _CLIENT_GONE["last_log"] >= 60:
-        _CLIENT_GONE["last_log"] = now
-        log(f"· /rotate 回传超时累计 {_CLIENT_GONE['count']} 次；"
-            f"本次已换线 switched={bool(result.get('switched'))} "
-            f"reason={result.get('reason')} ms={result.get('ms')}"
-            f"（换线生效，只是没人收响应）")
+    should_log = False
+    with _CLIENT_GONE_LOCK:
+        _CLIENT_GONE["count"] += 1
+        _CLIENT_GONE["last_switched"] = 1 if result.get("switched") else 0
+        count = _CLIENT_GONE["count"]
+        _api_stats_set("client_gone", count)
+        if now - _CLIENT_GONE["last_log"] >= 60:
+            _CLIENT_GONE["last_log"] = now
+            should_log = True
+    if should_log:
+        if result.get("switched"):
+            log(f"· /rotate 回传超时累计 {count} 次；"
+                f"本次已换线 switched=True "
+                f"reason={result.get('reason')} ms={result.get('ms')}"
+                f"（换线生效，只是没人收响应）")
+        else:
+            log(f"· /rotate 回传超时累计 {count} 次；"
+                f"本次未换线 switched=False "
+                f"reason={result.get('reason')} ms={result.get('ms')}"
+                f"（客户端已超时断开）")
 
 def _slot_no_usable_gate():
     """「这次确实没有可用闸口」：只在首轮探测收敛后给出重启信号。
@@ -16952,7 +17260,8 @@ def _slot_no_usable_gate():
 
 
 def _slot_redirect_payload(slot, cur_tag, cur_ip, reason, switched_at,
-                           avoid_until=0.0, avoid_ips=None):
+                           avoid_until=0.0, avoid_ips=None,
+                           lock_deadline: float | None = None):
     """构造槽位轮换回包：当前槽身份 + 立即重试目标 + 原端口冷却截止。"""
     payload = {"ok": reason != "too_frequent", "switched": False,
                "reason": reason,
@@ -16969,7 +17278,8 @@ def _slot_redirect_payload(slot, cur_tag, cur_ip, reason, switched_at,
         other, ttag, tip = None, None, None
     else:
         other, ttag, tip = _pick_healthy_slot(
-            slot["name"], {cur_tag} if cur_tag else None, avoid_ips)
+            slot["name"], {cur_tag} if cur_tag else None, avoid_ips,
+            **_deadline_kw(lock_deadline))
     if other is not None:
         payload["switched"] = True
         payload["switch_to"] = other["name"]
@@ -17000,7 +17310,7 @@ def _slot_redirect_payload(slot, cur_tag, cur_ip, reason, switched_at,
     return payload
 
 
-def _proxy_gate_rotate_node(slot, cur_node, reason):
+def _proxy_gate_rotate_node(slot, cur_node, reason, lock_deadline: float | None = None):
     """第七闸口池内换节点；返回新节点名，失败返回 None。
 
     与主路径池轮换（_rotate_on_error / _rotate_pool_proactive）同一套判据：
@@ -17013,7 +17323,7 @@ def _proxy_gate_rotate_node(slot, cur_node, reason):
     / 延迟表）两边共用。
     """
     name = slot["name"]
-    nodes, _cur = _proxy_gate_nodes(slot)
+    nodes, _cur = _proxy_gate_nodes(slot, **_timeout_kw(lock_deadline=lock_deadline))
     if not nodes:
         _slot_mark(name, "bad", "unreachable")
         return None
@@ -17028,13 +17338,16 @@ def _proxy_gate_rotate_node(slot, cur_node, reason):
         return None
     if nxt != cur_node:
         r, _ = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                method="PUT", body={"name": nxt})
+                                method="PUT", body={"name": nxt},
+                                **_timeout_kw(lock_deadline=lock_deadline))
         if r not in (200, 204):
             log("✗ 第七闸口切池节点失败 (%s): status=%s" % (nxt, r))
             return None
-        time.sleep(0.2)
+        nap = 0.2 if lock_deadline is None else min(0.2, max(0.0, lock_deadline - time.monotonic() - 0.1))
+        if nap > 0:
+            time.sleep(nap)
         _, verify = slot_singbox_api(slot, "/proxies/" + slot["pool_selector"],
-                                     silent=True)
+                                     silent=True, **_timeout_kw(lock_deadline=lock_deadline))
         if (verify or {}).get("now") != nxt:
             log("✗ 第七闸口切池节点验证失败: PUT %s 但 now=%s"
                 % (nxt, (verify or {}).get("now")))
@@ -17049,7 +17362,7 @@ def _proxy_gate_rotate_node(slot, cur_node, reason):
 
 def _rotate_proxy_gate_once(slot, reason, request_started_at=None,
                             egress_ip=None, req_id=None, ban_after=None,
-                            borrowed=False):
+                            borrowed=False, lock_deadline=None):
     """第七闸口的 /rotate：常规闸口恢复了就立刻回去，否则池内换节点。
 
     严格兜底的另一半语义在这里：即便流量已经在第七闸口上，只要有任何常规
@@ -17063,9 +17376,9 @@ def _rotate_proxy_gate_once(slot, reason, request_started_at=None,
     t0 = time.time()
     cfg = _api_cfg()
     name = slot["name"]
-    with _API_LOCK:
-        _api_stats["calls"] += 1
-        cur_node, _cur_ip = _proxy_gate_current(slot)
+    with _api_lock_deadline(lock_deadline):
+        _api_stats_inc("calls")
+        cur_node, _cur_ip = _proxy_gate_current(slot, **_timeout_kw(lock_deadline=lock_deadline))
         h = _slot_health(name)
         last_attempt = float(h.get("last_rotate_ts") or 0.0)
         # D14：借道（9router 把别的线的请求改投到本闸）：body/session 都是
@@ -17075,22 +17388,23 @@ def _rotate_proxy_gate_once(slot, reason, request_started_at=None,
         # 429 全部按「闸口自身失败」冷节点+换节点（历史漏 74.5%、现行仍漏
         # 40.2% 的根因）。
         if borrowed:
-            _api_stats["borrowed"] += 1
+            _api_stats_inc("borrowed")
             reason_out = "borrowed_skip"
         # 与常规闸口同一套合并窗：一批并发 429 只换一次池节点。
         elif last_attempt and t0 - last_attempt < cfg.get("coalesce_ms", 800) / 1000.0:
-            _api_stats["coalesced"] += 1
+            _api_stats_inc("coalesced")
             reason_out = "coalesced"
         else:
             h["last_rotate_ts"] = t0
             reason_out = "ok"
         # 重试目标：常规健康闸口优先（恢复即回，不在池闸上多留一秒）。
         other, ttag, tip = _pick_healthy_slot(
-            name, None, {egress_ip} if egress_ip else None)
+            name, None, {egress_ip} if egress_ip else None,
+            **_deadline_kw(lock_deadline))
         rotated = None
         if other is None and reason_out == "ok":
             # 没有常规闸口可回：在第七闸口自己的池里换节点。
-            rotated = _proxy_gate_rotate_node(slot, cur_node, reason)
+            rotated = _proxy_gate_rotate_node(slot, cur_node, reason, **_deadline_kw(lock_deadline))
             if rotated:
                 _PROXY_GATE_LAST_USED["ts"] = t0
         payload = {"ok": True, "switched": False, "reason": reason_out,
@@ -17134,6 +17448,7 @@ def _rotate_proxy_gate_once(slot, reason, request_started_at=None,
 
 def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
                       req_id=None, ban_after=None, borrowed=False,
+                      lock_deadline=None,
                       domain: FailureDomain | None = None):
     """带防重的槽位 /rotate：迟到请求只重连，不为旧证据烧掉新线。
 
@@ -17151,15 +17466,15 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
         # 别人的 429 记成池节点自己的失败。
         return _rotate_proxy_gate_once(
             slot, reason, request_started_at, egress_ip, req_id, ban_after,
-            borrowed=borrowed)
+            borrowed=borrowed, lock_deadline=lock_deadline)
     t0 = time.time()
     cfg = _api_cfg()
     # P0 故障域判据：必须在任何标脏 / 切线之前完成。
     _pol = rotation_policy(domain, enforcement=enforcement_enabled(CFG))
     name = slot["name"]
-    with _API_LOCK:
-        _api_stats["calls"] += 1
-        cur_tag, cur_ip = _slot_current(slot)
+    with _api_lock_deadline(lock_deadline):
+        _api_stats_inc("calls")
+        cur_tag, cur_ip = _slot_current(slot, **_timeout_kw(lock_deadline=lock_deadline))
         # 事发前先读一次该地址的实测结论。下面 _mark_warp_ip_used 会
         # forget_probe 清台账，回包/日志以前在标脏之后才读，必然是「未探」。
         verdict_before = (_probe_verdict_for_ip(cur_ip, t0)
@@ -17194,7 +17509,7 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
                 % (name, egress_ip))
             retired = False
         if retired:
-            _api_stats["retired"] += 1
+            _api_stats_inc("retired")
             log("· %s: 请求地址 %s 在请求发出后被换走（当前 %s / %s），不换线"
                 % (name, egress_ip or "未知", cur_tag or "未知",
                    cur_ip or "地址未知"))
@@ -17217,7 +17532,7 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
         # 防「小探针过、大请求挂」的坏线拿旧 OK 结论长期占坑，代价收敛为
         # 最多牺牲 1 个请求（重放失败即 503，第 2 击正常换线）。
         if reason == "transport" and cur_ip:
-            _okwin = float(cfg.get("transport_line_ok_window_sec", 1800))
+            _okwin = float(cfg.get("transport_line_ok_window_sec", 300))
             _strikes = _line_ok_strike_add(cur_ip, t0)
             if (_strikes <= int(cfg.get("transport_line_ok_max_strikes", 1))
                     and _probe_ok_recent(cur_ip, t0, _okwin)):
@@ -17225,7 +17540,7 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
                     "回 line_ok 不换线"
                     % (name, cur_ip, _strikes,
                        cfg.get("transport_line_ok_max_strikes", 1)))
-                _api_stats["line_ok"] = _api_stats.get("line_ok", 0) + 1
+                _api_stats_inc("line_ok")
                 out = _slot_redirect_payload(
                     slot, cur_tag, cur_ip, "line_ok", switched_at, 0.0,
                     {egress_ip} if egress_ip else None)
@@ -17270,7 +17585,7 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
             # F3 之后原地 defer_verdict 只可能因 rate429 为真；借道（borrowed）
             # 虽也延后定性，但被 not borrowed 排除在外 —— 403 与借道失败都
             # 不会混入这个计数。
-            _api_stats["deferred_429"] += 1
+            _api_stats_inc("deferred_429")
 
         if cur_ip and reason == "transport":
             _cool_egress_after_recheck(cur_ip, cur_tag, reason)
@@ -17296,17 +17611,17 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
         if borrowed:
             # 借道失败不动被借线：它没坏，换掉等于白烧一条线。仍然回下一个
             # 健康备槽，让 9router 把这条请求继续递下去。
-            _api_stats["borrowed"] += 1
+            _api_stats_inc("borrowed")
             reason_out = "borrowed_skip"
         elif h["status"] == "repairing":
-            _api_stats["coalesced"] += 1
+            _api_stats_inc("coalesced")
             reason_out = "coalesced"
         elif last_attempt and t0 - last_attempt < cfg.get("coalesce_ms", 800) / 1000.0:
-            _api_stats["coalesced"] += 1
+            _api_stats_inc("coalesced")
             reason_out = "coalesced"
         elif (not was_blocked and last_attempt
               and t0 - last_attempt < _rotate_gap()):
-            _api_stats["too_frequent"] += 1
+            _api_stats_inc("too_frequent")
             reason_out = "too_frequent"
         elif not _pol.allow_switch:
             # enforcement 开启且已分类为非出口域：不认领修整、不换线。
@@ -17327,7 +17642,7 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
         else:
             # 另一条线程刚好认领了这台槽位（重复收敛/秒切前置撞上）：等同合并，
             # 不重复换线，但也别把调用方打回去原地重试坏端口。
-            _api_stats["coalesced"] += 1
+            _api_stats_inc("coalesced")
             reason_out = "coalesced"
         avoid_until = (t0 + float(cfg.get("slot_cooldown_sec", 15))
                        if accepted or h["status"] == "repairing" else 0.0)
@@ -17336,7 +17651,8 @@ def _rotate_slot_once(slot, reason, request_started_at=None, egress_ip=None,
         try:
             out = _slot_redirect_payload(slot, cur_tag, cur_ip, reason_out,
                                          switched_at, avoid_until,
-                                         {egress_ip} if egress_ip else None)
+                                         {egress_ip} if egress_ip else None,
+                                         **_deadline_kw(lock_deadline))
         finally:
             if repair_thread is not None:
                 try:
@@ -17403,48 +17719,58 @@ def _rotate_trace_fields(req: dict, payload: dict) -> dict:
             "offending_verdict": verdict, "reported_egress": reported}
 
 
-def _execute_rotate_request(req: dict) -> dict:
-    _rid = req.get("req_id")
-    rid = str(_rid).strip()[:64] if _rid else None
-    ban_after = _rotate_ban_after_from_req(req)
-    slot = _slot_by_proxy_url(req.get("egress_proxy_url"))
+def _norm_egress_ip(ip) -> str | None:
+    """规范化出口 IP（IPv6 统一压缩小写，解析失败退回 strip().lower()）。"""
+    if not isinstance(ip, str):
+        return None
+    s = ip.strip()
+    if not s:
+        return None
+    try:
+        return ipaddress.ip_address(s).compressed
+    except ValueError:
+        return s.lower()
 
-    if slot is not None:
-        payload = _rotate_slot_once(
-            slot,
-            _normalize_rotate_reason(req.get("reason")),
-            _as_ts(req.get("request_started_at")),
-            str(req.get("egress_ip")).strip()
-            if isinstance(req.get("egress_ip"), str)
-            and req.get("egress_ip").strip() else None,
-            rid, ban_after,
-            borrowed=bool(req.get("borrowed")),
-        )
-        if payload.get("restart_required"):
-            log(
-                "⚠ %s 换 %s（%ss）[req=%s] 无健康备槽，通知 9router 自重连"
-                % (
-                    slot["name"], req.get("reason"),
-                    payload.get("reason"), rid or "-",
-                )
-            )
-        return payload
 
-    ip = req.get("egress_ip")
-    result = _rotate_once(
-        _normalize_rotate_reason(req.get("reason")),
-        _as_ts(req.get("request_started_at")),
-        str(ip).strip() if isinstance(ip, str) and ip.strip() else None,
-        _as_ts(req.get("egress_since")),
-        ban_after,
-    )
-    if result.get("restart_required"):
-        log(
-            "⚠ 主路径无可用闸口[req=%s]，通知 9router 自重连"
-            % (rid or "-")
-        )
-    return result
-
+def _pick_healthy_slot_mem_only(exclude_name: str | None = None,
+                                avoid_egress: str | None = None) -> dict | None:
+    """纯内存挑一台 status=='ok' 且非 exclude_name、异于 avoid_egress 的备槽（不碰 Clash API 与 _API_LOCK）。"""
+    slots = consumer_slots()
+    if not slots:
+        return None
+    avoid_norm = _norm_egress_ip(avoid_egress)
+    with _SLOT_STATE_LOCK:
+        ok_egress: dict[str, tuple[str | None, str | None]] = {}
+        for name, h in _SLOT_HEALTH.items():
+            if not isinstance(h, dict) or h.get("status") != "ok":
+                continue
+            eg = h.get("egress")
+            eg_raw = eg.strip() if isinstance(eg, str) and eg.strip() else None
+            ok_egress[name] = (eg_raw, _norm_egress_ip(eg_raw))
+    if not ok_egress:
+        return None
+    n = len(slots)
+    with _SLOT_REDIRECT_RR_LOCK:
+        start = int(_SLOT_REDIRECT_RR.get("index", 0)) % n
+        for off in range(n):
+            idx = (start + off) % n
+            s = slots[idx]
+            name = s.get("name")
+            if name == exclude_name or name not in ok_egress or _is_pool_gate(s):
+                continue
+            eg_raw, eg_norm = ok_egress[name]
+            if avoid_norm is not None and (eg_norm is None or eg_norm == avoid_norm):
+                continue
+            _SLOT_REDIRECT_RR["index"] = (idx + 1) % n
+            return {"name": name, "port": s["port"], "egress": eg_raw}
+    gate = _proxy_gate_slot()
+    if gate is not None:
+        gname = gate.get("name")
+        if gname != exclude_name and gname in ok_egress:
+            eg_raw, eg_norm = ok_egress[gname]
+            if avoid_norm is None or eg_norm is None or eg_norm != avoid_norm:
+                return {"name": gname, "port": gate["port"], "egress": eg_raw}
+    return None
 
 
 class _RotateHandler(http.server.BaseHTTPRequestHandler):
@@ -17471,6 +17797,24 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
     def _authed(self) -> bool:
         return self.headers.get("X-Asip-Token") == _API_TOKEN
 
+    def _send_overloaded(self, req: dict, t_req: float) -> None:
+        _api_stats_inc("api_lock_overloaded")
+        cur_slot = (_slot_by_proxy_url(req.get("egress_proxy_url"))
+                    if isinstance(req, dict) else None)
+        exclude_name = cur_slot["name"] if cur_slot is not None else None
+        avoid_egress = req.get("egress_ip") if isinstance(req, dict) else None
+        other = _pick_healthy_slot_mem_only(exclude_name, avoid_egress=avoid_egress)
+        out = {"ok": False, "switched": False, "reason": "overloaded",
+               "line_unknown": True, "switched_at": _last_rotate_ts,
+               "retry_after_ms": 500,
+               "switch_to": other["name"] if other is not None else None,
+               "switch_to_url": (("http://127.0.0.1:%d" % other["port"])
+                                 if other is not None else None),
+               "switch_to_egress": other.get("egress") if other is not None else None,
+               "ms": int((time.time() - t_req) * 1000)}
+        if not self._send(200, out):
+            _note_client_gone(out)
+
     def do_GET(self):
         if self.path == "/health":
             # 4a：管理面健康快照（状态权威三件套之一）。与 /slots、/debug/state
@@ -17496,6 +17840,9 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
         self._send(200, _api_debug_state())
 
     def do_POST(self):
+        self._do_POST_inner()
+
+    def _do_POST_inner(self):
         if self.path == "/state/unban":
             # P3 管理面：手动解封（状态权威三件套之一）。判定在
             # `asip.state_store.mgmt`，落地在本进程（持锁改内存 + 既有落盘 +
@@ -17581,29 +17928,65 @@ class _RotateHandler(http.server.BaseHTTPRequestHandler):
                 req = {}
         except Exception:
             req = {}
-
-        try:
-            future = _submit_rotate_with_budget(req)
-        except Exception as e:
-            log(f"❌ /rotate 提交任务异常: {e}")
-            self._send(500, {"ok": False, "reason": "internal_error"})
+        # 排查通道：9router 把本次请求 id 透传过来，下面所有 /rotate 日志带上
+        # 它，才能把「一条失败请求」和「哪台闸/哪条线/哪个出口」串成一条链。
+        _rid = req.get("req_id")
+        rid = str(_rid).strip()[:64] if _rid else None
+        # 生产 429 的封禁时长：9router 透传的真实 Retry-After 优先，
+        # 缺失时不伪造精确封禁（返回 None → 60s 默认窗，见函数注释）。
+        ban_after = _rotate_ban_after_from_req(req)
+        t_req = time.time()
+        lock_deadline = time.monotonic() + 1.0
+        # 多端口：带 egress_proxy_url 的请求按端口定位槽位，走独立 sing-box 路径。
+        # 每台 sing-box 独立连接池，9router 轮询，429 时后台修那台，立即返回
+        # 让 9router 重连到别的端口。不走下面的单主出口逻辑。
+        slot = _slot_by_proxy_url(req.get("egress_proxy_url"))
+        if slot is not None:
+            try:
+                payload = _rotate_slot_once(
+                    slot,
+                    _normalize_rotate_reason(req.get("reason")),
+                    _as_ts(req.get("request_started_at")),
+                    str(req.get("egress_ip")).strip()
+                    if isinstance(req.get("egress_ip"), str)
+                    and req.get("egress_ip").strip() else None,
+                    rid, ban_after,
+                    borrowed=bool(req.get("borrowed")),
+                    lock_deadline=lock_deadline)
+            except _ApiLockTimeout:
+                self._send_overloaded(req, t_req)
+                return
+            except Exception as e:
+                log(f"✗ 槽位 /rotate 异常: {e}")
+                self._send(500, {"ok": False, "reason": "internal_error"})
+                return
+            # 信号由 _slot_redirect_payload 给：无健康备槽 -> restart_required，
+            # 9router 收到后自行重启重建连接池，等后台把被报槽修好。主链路
+            # 不做同步兜底，也不把空出口身份写回调用方。
+            if payload.get("restart_required"):
+                log("⇢ %s 报 %s（%s）[req=%s] 无健康备槽，通知 9router 自重启"
+                    % (slot["name"], req.get("reason"), payload.get("reason"),
+                       rid or "-"))
+            payload.update(_rotate_trace_fields(req, payload))
+            self._send(200, payload)
             return
-
-        if future is None:
-            self._send(
-                503,
-                {
-                    "ok": False,
-                    "reason": "overloaded",
-                    "retry_after_ms": 3000,
-                },
-            )
-            return
-
         try:
-            result = future.result()
+            ip = req.get("egress_ip")
+            # 必须先拿结果再回传。写成 _send(200, _rotate_once(...)) 时，下面
+            # 那次 _send(200, result) 会踩未定义的 result —— 每调一次 /rotate
+            # 就抛一次 NameError，栈打满日志，client_gone 也永远记不上账。
+            # 换线本身是成功的，坏的只是回传这一步。
+            result = _rotate_once(
+                _normalize_rotate_reason(req.get("reason")),
+                _as_ts(req.get("request_started_at")),
+                str(ip).strip() if isinstance(ip, str) and ip.strip() else None,
+                _as_ts(req.get("egress_since")), ban_after,
+                lock_deadline=lock_deadline)
+        except _ApiLockTimeout:
+            self._send_overloaded(req, t_req)
+            return
         except Exception as e:
-            log(f"❌ /rotate 异常: {e}")
+            log(f"✗ /rotate 异常: {e}")
             self._send(500, {"ok": False, "reason": "internal_error"})
             return
 
@@ -17760,54 +18143,28 @@ def _proxy_gate_keeper() -> None:
             log("⚠ 第七闸口维护异常: %s" % e)
 
 
-class _Srv(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+class _RotateServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
-    request_queue_size = 32
-
-    def __init__(self, *args, **kwargs):
-        self._request_slots = threading.BoundedSemaphore(32)
-        super().__init__(*args, **kwargs)
+    request_queue_size = 64
 
     def process_request(self, request, client_address):
-        if not self._request_slots.acquire(blocking=False):
-            try:
-                body = json.dumps({
-                    "ok": False,
-                    "reason": "overloaded",
-                    "retry_after_ms": 3000,
-                }).encode("utf-8")
-                response = (
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Connection: close\r\n"
-                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
-                    + b"\r\n"
-                    + body
-                )
-                request.sendall(response)
-            except Exception:
-                pass
-            finally:
-                self.shutdown_request(request)
-            return
-
+        _rotate_active_enter()
         try:
-            super().process_request(request, client_address)
+            socketserver.ThreadingMixIn.process_request(self, request, client_address)
         except BaseException:
-            self._request_slots.release()
+            _rotate_active_exit()
             raise
 
     def process_request_thread(self, request, client_address):
         try:
-            super().process_request_thread(request, client_address)
+            socketserver.ThreadingMixIn.process_request_thread(self, request, client_address)
         finally:
-            self._request_slots.release()
-
+            _rotate_active_exit()
 
 
 def _start_rotate_server() -> None:
     """启动 UDS 接口线程。失败不影响主循环 —— 接口是增强，不是命脉。"""
-    global _API_TOKEN
+    global _API_TOKEN, _ROTATE_SERVER, _ROTATE_THREAD
     cfg = _api_cfg()
     if not cfg.get("enabled"):
         log("⇄ rotate 接口未启用")
@@ -17826,13 +18183,26 @@ def _start_rotate_server() -> None:
     _API_TOKEN = _ensure_api_token()
 
     try:
-        srv = _Srv(path, _RotateHandler)
+        srv = _RotateServer(path, _RotateHandler)
     except Exception as e:
         log(f"✗ rotate 接口启动失败: {e}")
         return
+    _ROTATE_STOP_EVENT.clear()
+    _ROTATE_SERVER = srv
+    srv.timeout = 0.5
     os.chmod(path, 0o600)
-    threading.Thread(target=srv.serve_forever, daemon=True,
-                     name="rotate-api").start()
+    def _serve_rotate():
+        while not _ROTATE_STOP_EVENT.is_set():
+            try:
+                srv.handle_request()
+            except OSError:
+                if _ROTATE_STOP_EVENT.is_set():
+                    break
+                raise
+    t = threading.Thread(target=_serve_rotate, daemon=True,
+                         name="rotate-api")
+    _ROTATE_THREAD = t
+    t.start()
     log(f"⇄ rotate 接口就绪: {path}")
 
 
@@ -18434,7 +18804,6 @@ def main():
     # 之后按 1h 周期。代价是一次额外 fetch，收益是新节点最晚 1 小时内进块。
     last_sub_refresh = 0
     last_node_info_cleanup = time.time()
-    last_proxy_check = 0
     last_summary_ts = 0
     last_proactive_rotate = 0
     last_config_check = 0.0
@@ -18489,13 +18858,11 @@ def main():
                 all_nodes = get_all_proxy_nodes()
             if not all_nodes:
                 log("⚠ sing-box 不通，尝试启动...")
-                _set_outbound_proxy(enabled=False)  # 先 bypass
                 if not restart_singbox():
                     log("✗ sing-box 启动失败，等 30s 重试")
                     time.sleep(30)
                     if not restart_singbox():
-                        log("✗ 无法启动 sing-box，降级到 okz:6696")
-                        check_and_handle_fallback([], "")
+                        log("✗ 无法启动 sing-box（暂无可用节点列表）")
                         time.sleep(60)
 
         all_nodes = get_all_proxy_nodes()
@@ -18569,14 +18936,6 @@ def main():
             # 而健康检查/池轮换用的是它。只在有新行时读的话，没有流量的时段里
             # 订阅刷新进来的新节点永远进不了列表。
             cached_all_nodes, cached_current_proxy = _pool_snapshot()
-
-            # ---- 0. 9router 代理配置检查 (每 60s) ----
-            # SQLite 读写，不在热路径上，但也不该让循环等它 —— 丢后台。
-            # blind 模式跳过：9router 停用（或不跑）时这项检查只会每 60s 刷
-            # 一条配置不匹配的 warning，除误导外没有任何产出。
-            if observe and now - last_proxy_check > CFG["intervals"]["proxy_check_sec"]:
-                last_proxy_check = now
-                _submit_once("proxy-config", check_9router_outbound_proxy)
 
             # ---- H2 原生渠道探测（默认每 15 分钟，限并发后台执行） ----
             # 仅在动态调整开关开启时刷新证据；探测脚本使用原子文件发布，

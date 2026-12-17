@@ -163,7 +163,7 @@ def test_native_probe_rejects_empty_channel_or_global_endpoint_sets(tmp_path):
         assert daemon._run_native_channel_probe() is False
 
 
-def test_native_probe_removes_previous_output_before_launch(tmp_path):
+def test_native_probe_preserves_previous_output_and_rejects_nonproducing_child(tmp_path):
     warp_dir = tmp_path / ".warp"
     warp_dir.mkdir()
     output = warp_dir / "channel_latency.json"
@@ -171,7 +171,7 @@ def test_native_probe_removes_previous_output_before_launch(tmp_path):
     cfg = {"h2_colo_rebalance_enabled": True}
 
     def run_without_output(command, **kwargs):
-        assert not output.exists(), "previous batch output must be removed before child launch"
+        assert output.exists(), "previous batch output must stay readable during probe run"
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
     with (
@@ -182,7 +182,7 @@ def test_native_probe_removes_previous_output_before_launch(tmp_path):
         patch.object(daemon, "log"),
     ):
         assert daemon._run_native_channel_probe() is False
-    assert not output.exists()
+    assert output.exists()
 
 
 def test_native_probe_rejects_nonfinite_and_future_timestamps(tmp_path):

@@ -269,8 +269,11 @@ def _decode_sub(raw: str) -> list[str]:
     try:
         cfg = yaml.safe_load(raw)
         if isinstance(cfg, dict) and "proxies" in cfg:
-            for p in cfg["proxies"]:
-                u = _clash_proxy_to_url(p)
+            proxies = [p for p in cfg["proxies"] if isinstance(p, dict)]
+            name_to_tag = {str(p.get("name")): _clash_proxy_tag(p)
+                           for p in proxies if p.get("name")}
+            for p in proxies:
+                u = _clash_proxy_to_url(p, name_to_tag)
                 if u:
                     all_lines.append(u)
     except Exception:
@@ -306,7 +309,13 @@ def _clash_transport_query(proxy: dict) -> str:
             q += f"&serviceName={urllib.parse.quote(svc)}"
     return q
 
-def _clash_proxy_to_url(proxy: dict) -> str | None:
+def _clash_proxy_tag(proxy: dict) -> str:
+    """Clash 节点 → 解析器统一 tag；用于把 dialer-proxy 名字解析成 detour。"""
+    ptype = str(proxy.get("type", "")).lower()
+    return f"{proxy.get('server')}:{proxy.get('port')}-{_SCHEME_ABBR.get(ptype, ptype)}"
+
+
+def _clash_proxy_to_url(proxy: dict, name_to_tag: dict | None = None) -> str | None:
     """将 Clash proxy 字典转为标准 URL 格式（简化版，仅支持常见字段）"""
     ptype = proxy.get("type", "").lower()
     name = proxy.get("name", "").replace(" ", "_")
@@ -314,6 +323,24 @@ def _clash_proxy_to_url(proxy: dict) -> str | None:
     port = proxy.get("port", 0)
     if not server or not port:
         return None
+    detour = (name_to_tag or {}).get(proxy.get("dialer-proxy"))
+    detour_q = f"&detour={urllib.parse.quote(detour)}" if detour else ""
+
+    if ptype == "anytls":
+        password = proxy.get("password", "")
+        sni = proxy.get("sni") or proxy.get("servername") or server
+        alpn = proxy.get("alpn") or []
+        if isinstance(alpn, str):
+            alpn = [a for a in alpn.split(",") if a]
+        q = "insecure=1" if proxy.get("skip-cert-verify") else "insecure=0"
+        if sni:
+            q += f"&sni={urllib.parse.quote(str(sni))}"
+        if alpn:
+            q += "&alpn=" + urllib.parse.quote(",".join(map(str, alpn)))
+        q += "&fp=" + urllib.parse.quote(str(proxy.get("client-fingerprint") or "chrome"))
+        q += detour_q
+        return (f"anytls://{urllib.parse.quote(str(password), safe='')}"
+                f"@{server}:{port}?{q}#{urllib.parse.quote(name)}")
 
     if ptype == "vless":
         uuid = proxy.get("uuid", "")
@@ -347,7 +374,7 @@ def _clash_proxy_to_url(proxy: dict) -> str | None:
         elif network == "grpc":
             q += f"&serviceName={urllib.parse.quote(proxy.get('grpc-opts', {}).get('grpc-service-name', ''))}"
 
-        return f"vless://{uuid}@{server}:{port}?{q}#{urllib.parse.quote(name)}"
+        return f"vless://{uuid}@{server}:{port}?{q}{detour_q}#{urllib.parse.quote(name)}"
 
     elif ptype == "trojan":
         password = proxy.get("password", "")
@@ -359,7 +386,7 @@ def _clash_proxy_to_url(proxy: dict) -> str | None:
         # 转发 transport：不转发会让 ws/grpc 节点转成 URL 后丢 transport，
         # 入池但每次连接都失败
         q += _clash_transport_query(proxy)
-        return f"trojan://{password}@{server}:{port}?{q}#{urllib.parse.quote(name)}"
+        return f"trojan://{password}@{server}:{port}?{q}{detour_q}#{urllib.parse.quote(name)}"
 
     elif ptype == "vmess":
         uuid = proxy.get("uuid", "")
@@ -457,19 +484,27 @@ def parse_anytls(url: str) -> dict:
     u = urllib.parse.urlparse(url)
     p = urllib.parse.parse_qs(u.query)
     insecure = p.get("insecure", ["0"])[0] == "1"
-    return {
+    tls = {
+        "enabled": True,
+        "server_name": p.get("sni", [u.hostname])[0] or u.hostname,
+        "insecure": insecure,
+        "utls": {"enabled": True,
+                 "fingerprint": p.get("fp", ["chrome"])[0] or "chrome"},
+    }
+    alpn = _tls_alpn(p)
+    if alpn:
+        tls["alpn"] = alpn
+    out = {
         "type": "anytls",
         "tag": _tag_for(u, "any"),
         "server": u.hostname,
         "server_port": u.port,
         "password": urllib.parse.unquote(u.username) if u.username else "",
-        "tls": {
-            "enabled": True,
-            "server_name": p.get("sni", [u.hostname])[0] or u.hostname,
-            "insecure": insecure,
-            "utls": {"enabled": True, "fingerprint": "chrome"},
-        },
+        "tls": tls,
     }
+    if p.get("detour"):
+        out["detour"] = p["detour"][0]
+    return out
 
 # sing-box 接受这些 transport；显式 "tcp" 是非法值（会导致启动 FATAL），
 # 其余未知类型也一律不发（宁可用默认 TCP 行为，也不发非法值）
@@ -514,6 +549,8 @@ def parse_trojan(url: str) -> dict:
     tr = _transport_from_query(p)
     if tr:
         out["transport"] = tr
+    if p.get("detour"):
+        out["detour"] = p["detour"][0]
     return out
 
 def _parse_vmess_b64(raw_body: str) -> dict:
@@ -668,6 +705,8 @@ def parse_vless(url: str) -> dict:
     tr = _transport_from_query(p)
     if tr:
         out["transport"] = tr
+    if p.get("detour"):
+        out["detour"] = p["detour"][0]
     return out
 
 PARSERS = {
@@ -781,7 +820,9 @@ def _node_fp(node: dict) -> str:
     if isinstance(tr, dict):
         ws = f"{tr.get('type', '')}|{tr.get('path', '')}|{tr.get('host', '')}"
     sni = tls.get("server_name") if isinstance(tls, dict) else ""
-    return f"{node.get('server')}|{node.get('server_port')}|{node.get('type')}|{ws}|{sni}"
+    base = f"{node.get('server')}|{node.get('server_port')}|{node.get('type')}|{ws}|{sni}"
+    detour = node.get("detour") or ""
+    return base + (f"|detour={detour}" if detour else "")
 
 
 def _load_dormant_state(current: list[dict] | None = None) -> set[str]:
@@ -1039,8 +1080,12 @@ def make_config(nodes: list[dict], listen_port: int = 0,
     # → 再撞」之间空转（实测 dead=81），把换线机会浪费在注定失败的节点上。
     sleeping = _load_dormant_state(nodes + dormant)
     total = len(nodes) + len(dormant)
-    pool_objs = [x for x in nodes + dormant if x["tag"] not in sleeping]
-    dropped = total - len(pool_objs)
+    # dialer-proxy 入口只负责把别的节点送出去，本身不是出口：留在 selector 里会
+    # 被 _pick_default 选中，表现就是「默认节点 404 / 连接被重置」。
+    detour_tags = {n.get("detour") for n in nodes if n.get("detour")}
+    selectable = [x for x in nodes + dormant if x["tag"] not in detour_tags]
+    pool_objs = [x for x in selectable if x["tag"] not in sleeping]
+    dropped = sum(1 for x in selectable if x["tag"] in sleeping)
     fallback = False
     if len(pool_objs) < 3:
         # 全被判死时宁可空转也不能让池子空着：selector 没成员就直接不可用。
@@ -1048,8 +1093,11 @@ def make_config(nodes: list[dict], listen_port: int = 0,
         # 而且计数会变成 0，日志上跟「完全没过滤」无法区分。
         print(f"  ⚠ 只剩 {len(pool_objs)} 条没被判死（共 {total} 条），退回全部节点；"
               f"池子里重新混入 {dropped} 条已判死的", file=sys.stderr)
-        pool_objs = nodes + dormant
+        pool_objs = selectable
         fallback = True
+    if detour_tags:
+        print(f"  - {len(detour_tags)} 个中转入口仅作 detour，不参与出口轮换",
+              file=sys.stderr)
     if sleeping and not fallback:
         print(f"  - {dropped} 个节点暂离池子（实测不通，出站仍保留）",
               file=sys.stderr)
@@ -1112,7 +1160,7 @@ def make_config(nodes: list[dict], listen_port: int = 0,
                 # 机场 DoH：只用来解析节点自己的域名（见 AIRPORT_DNS_SUFFIXES）。
                 # domain_resolver 必须指向 dns-default —— 它自己的 host 名
                 # 只能靠系统 DNS 解，指回自己会 circular（实测 FATAL）。
-                {"type": "https", "tag": AIRPORT_DNS_TAG, "server": "custom.juhazf.cn",
+                {"type": "https", "tag": AIRPORT_DNS_TAG, "server": "hao.juhazf.cn",
                  "path": "/inst", "domain_resolver": "dns-default"},
                 {"type": "local", "tag": "dns-default"},
             ],

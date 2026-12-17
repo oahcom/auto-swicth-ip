@@ -1,5 +1,5 @@
 #!/bin/bash
-# 部署 auto-switch-ip：生成并启用 systemd 用户单元。
+# 部署 auto-switch-ip：生成并启用 systemd 系统单元。
 #
 # 单元内容全部从本仓库推导（项目目录、config.py 的 warp.members），
 # 所以 clone 到任何路径、任何用户都能直接跑，不必手改 20 个 unit 文件。
@@ -12,15 +12,15 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # 与 config.py 一致：从 passwd 取本用户家目录，不信 $HOME。sudo -u 下
 # HOME 可能仍是 /root，会把密钥写到错误用户的家目录。
-if [ -z ${ASIP_HOME_DIR:-} ] && [ -n ${SYSTEMD_DIR:-} ]; then
-    case $SYSTEMD_DIR in
+if [ -z "${ASIP_HOME_DIR:-}" ] && [ -n "${SYSTEMD_DIR:-}" ]; then
+    case "$SYSTEMD_DIR" in
         /etc/systemd/*) ;;
-        *) ASIP_HOME_DIR=$(dirname $SYSTEMD_DIR)/home ;;
+        *) ASIP_HOME_DIR="$(dirname "$SYSTEMD_DIR")/home" ;;
     esac
 fi
-HOME_DIR=${ASIP_HOME_DIR:-$(getent passwd $(id -u) 2>/dev/null | cut -d: -f6 || true)}
-[ -n $HOME_DIR ] || HOME_DIR=$HOME
-mkdir -p $HOME_DIR
+HOME_DIR="${ASIP_HOME_DIR:-$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)}"
+[ -n "$HOME_DIR" ] || HOME_DIR="$HOME"
+mkdir -p "$HOME_DIR"
 # 本机是系统级部署：默认写 /etc/systemd/system，而不是用户级目录。
 UNIT_DIR=${SYSTEMD_DIR:-/etc/systemd/system}
 # 写进 $UNIT_DIR 的单元会把 ExecStart 钉成**本次运行的这个 DIR**。所以拿一份副本
@@ -128,7 +128,7 @@ BUN_BIN=""
 for c in "${PROBE_BUN_BIN:-}" "$(command -v bun 2>/dev/null)" "$HOME/.bun/bin/bun"; do
     [ -n "$c" ] && [ -x "$c" ] && { BUN_BIN="$c"; break; }
 done
-if [ -z "$BUN_BIN" ] && command -v npm >/dev/null 2>&1; then
+if [ "$UNITS_ONLY" = 0 ] && [ -z "$BUN_BIN" ] && command -v npm >/dev/null 2>&1; then
     echo "→ 未找到 bun，尝试 npm i -g bun（probe_warp 的探测器）"
     npm i -g bun --no-audit --no-fund >/dev/null 2>&1 || true
     [ -x "$HOME/.bun/bin/bun" ] && BUN_BIN="$HOME/.bun/bin/bun"

@@ -147,6 +147,13 @@ def compute_expires_at(entry: dict, event: str, now: float,
         # 新建条目或迁移补齐：计算初始生命周期
         return candidate
     if event not in _EXTENDING:
+        # INV-1 硬保底：即使非续命事件（如叠加更长惩罚期），expires_at 也绝不可
+        # 低于 block_release_ts + retention_sec。同轮同类型重复标脏时 release
+        # 未推进，current >= floor，原值不变（保持 T3 语义）。
+        if release > 0:
+            floor = release + retention_sec
+            if current < floor:
+                return floor
         return current
     return max(current, candidate)
 

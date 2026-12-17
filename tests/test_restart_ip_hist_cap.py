@@ -15,7 +15,7 @@ import daemon
 
 def _policy(monkeypatch, fuse):
     monkeypatch.setattr(
-        daemon, "_warp", lambda: {"restart_same_ip_fuse": fuse})
+        daemon, "_warp", lambda: {"restart_ip_stuck_fuse": fuse})
     return daemon._restart_same_ip_fuse_policy()
 
 
@@ -33,18 +33,9 @@ def test_fuse_above_cap_disables_judgement_but_bounds_history(monkeypatch):
     assert _policy(monkeypatch, 999999) == (False, 0, cap)
 
 
-def test_same_ip_fuse_is_independent_from_penalty_fuse(monkeypatch):
-    monkeypatch.setattr(daemon, "_warp", lambda: {
-        "restart_ip_stuck_fuse": 100,
-        "restart_same_ip_fuse": 3,
-    })
-    assert daemon._restart_same_ip_fuse_policy() == (True, 3, 3)
-
-
 def test_penalty_fuse_keeps_the_configured_100_threshold(monkeypatch):
     monkeypatch.setattr(daemon, "_warp", lambda: {
         "restart_ip_stuck_fuse": 100,
-        "restart_same_ip_fuse": 3,
         "restart_ip_stuck_hold_sec": 900,
     })
     monkeypatch.setattr(daemon, "_WARP_LINE_STATE", {})

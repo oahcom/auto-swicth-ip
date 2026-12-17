@@ -991,3 +991,24 @@ WHY 必须在单元层判：地址族是 usque 的进程启动参数，运行中
 - 直接修改代码跳过 Codex CLI 审查
 - 直接修改 TEST_PLAN.md 而未同步代码变更
 - 跳过语法验证直接提交
+
+## 双层验证规范与变更纪律（2026-12-03 确立）
+
+**铁律：通用基线只保底，新逻辑必须做专项正负收益验证。** 严禁只看几十秒 `9router` 整体成功率或 `Traceback=0` 就判定通过。
+
+1. **第一层：通用基线验证（每次必查）**
+   - 语法与单测：`python3 -m py_compile ...` + 相关 `pytest` 全部通过，仓库无残留 Git 冲突标记（`<<<<<<<` / `>>>>>>>`）。
+   - 进程与资源：`auto-switch-ip.service` / `nine-router-src.service` 为 `active`，`VmRSS` / 线程数 / FD 正常，`Traceback` / `异常` / `池满` / `丢弃任务` / `拒绝覆盖` 为 `0`。
+   - 业务大盘：`9router` 分钟级成功率与错误分布（区分 `429` 与自重启/超时引起的 `503`）。
+2. **第二层：新逻辑专项验证（按改动机制逐项追踪）**
+   - **必查负向副作用指标**（至少观察 10～20 分钟完整窗口）：
+     - `trap 线短禁` 触发次数 / 独立 IP 数 vs `异步复测 OK` 比例（排查是否因并发/非出口故障误杀好线）；
+     - `duplicate` 槽位撞线次数 & `no_healthy_slot` / `无可用闸口` 次数（排查备槽自毁或抽干）；
+     - `/rotate` 真实耗时分布与 `回传超时` / `overloaded`（拿锁前与持锁内下游 API 均须受预算约束）；
+     - `/slots` 实时状态（`slot-1~8`）与 `.warp_line_state.json` 新鲜 OK 线数（`fresh_ok <= 120s`）。
+   - **必查持久状态与隧道分布**：
+     - 任何触及 `H2 colo`、`usque-launch`、`singbox` 配置的改动，必须核对 `.warp/h2/channels.json` 实际 Colo 分布是否偏离 `member_tag` 原始权重（`HKG=24 / LAX=24 / TPE=19 / SJC=17 / SIN=16 / PHX=10` 等），**禁止未经确认将黄金 Colo 平均摊薄到冷门 Colo**。
+     - **代码回退时必须同步核对磁盘持久状态**（`.warp/h2/channels.json`、`.warp/h2/colo-rebalance-state.json`、`usque` `config.json`、`singbox-config*.json`），防止旧代码残留的持久状态继续影响回退后的基线。
+3. **控制变量与运维纪律**
+   - 一次只合入一个独立机制，跑够完整观测窗口并完成上述两层验证后再推进下一批。
+   - **未经用户明确同意，严禁擅自执行 `systemctl restart` 或静默改动线上拓扑。**

@@ -1,6 +1,7 @@
+from pathlib import Path
 import sys, time
 
-sys.path.insert(0, '/home/administrator/dkk-projects/auto-switch-ip')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 
 import daemon as d
@@ -390,10 +391,15 @@ def _post_rotate(monkeypatch, payload, token="tok"):
     class _Srv(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = True
 
-    sock = tempfile.mktemp(prefix="asip-test-", suffix=".sock")
-    srv = _Srv(sock, d._RotateHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tmpdir = tempfile.mkdtemp(prefix="asip-test-")
+    sock = os.path.join(tmpdir, "rotate.sock")
+    srv = None
+    t = None
+    conn = None
     try:
+        srv = _Srv(sock, d._RotateHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
         conn = http.client.HTTPConnection("localhost", timeout=10)
         conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.sock.connect(sock)
@@ -401,14 +407,21 @@ def _post_rotate(monkeypatch, payload, token="tok"):
                      headers={"X-Asip-Token": token,
                               "Content-Type": "application/json"})
         resp = conn.getresponse()
-        out = (resp.status, json.loads(resp.read()))
-        conn.close()
-        return out
+        return resp.status, json.loads(resp.read())
     finally:
-        srv.shutdown()
-        srv.server_close()
+        if conn is not None:
+            conn.close()
+        if srv is not None:
+            if t is not None and t.is_alive():
+                srv.shutdown()
+                t.join(timeout=2)
+            srv.server_close()
         try:
             os.unlink(sock)
+        except OSError:
+            pass
+        try:
+            os.rmdir(tmpdir)
         except OSError:
             pass
 
@@ -708,3 +721,861 @@ def test_background_repair_gets_the_attributed_offending_line(monkeypatch):
     d._last_rotate_ts = 0
     d._rotate_once("rate429", time.time() - 30, None, None)
     assert seen == [("WARP-OLD", "2a09::old", "rate429")], seen
+
+
+def test_api_lock_deadline_times_out_when_lock_held():
+    """_API_LOCK 被长时间占用时，_api_lock_deadline 必须在 deadline 内抛 _ApiLockTimeout。"""
+    acquired = d._API_LOCK.acquire(timeout=1.0)
+    assert acquired
+    try:
+        try:
+            with d._api_lock_deadline(time.monotonic() + 0.05):
+                assert False, "should have timed out"
+        except d._ApiLockTimeout:
+            pass
+    finally:
+        d._API_LOCK.release()
+
+
+def test_slot_current_preserves_default_and_honors_explicit_timeout(monkeypatch):
+    """无 timeout 时保持 slot_singbox_api 默认超时；传 timeout 时精确透传。"""
+    got = []
+    def fake_api(slot, path, method="GET", body=None, timeout=3, silent=False):
+        got.append(timeout)
+        return 200, {"now": "WARP-CF4"}
+    monkeypatch.setattr(d, "slot_singbox_api", fake_api)
+    monkeypatch.setattr(d, "_warp_member", lambda tag: {"tag": tag})
+    monkeypatch.setattr(d, "_warp_line_ip", lambda tag: "2a09::1")
+    tag, ip = d._slot_current({"name": "slot-1", "selector": "opencode-out"})
+    assert (tag, ip) == ("WARP-CF4", "2a09::1")
+    tag2, ip2 = d._slot_current({"name": "slot-1", "selector": "opencode-out"}, timeout=0.6)
+    assert (tag2, ip2) == ("WARP-CF4", "2a09::1")
+    assert got == [3, 0.6], got
+
+
+def test_switch_warp_preserves_default_without_deadline_and_caps_with_deadline(monkeypatch):
+    """无 lock_deadline 时保留 singbox_api 默认超时；有 lock_deadline 时受剩余预算上限约束。"""
+    got = []
+    def fake_api(path, method="GET", body=None, timeout=3, silent=False):
+        got.append((method, timeout))
+        return 200, {"now": "WARP-CF-1"}
+    monkeypatch.setattr(d, "singbox_api", fake_api)
+    monkeypatch.setattr(d, "_publish_clash_snapshot", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_track_offline_refresh", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_warp_member", lambda t: {"tag": t})
+    assert d._switch_warp("WARP-CF-2", ip="2a09::2") is True
+    assert got == [("GET", 3), ("PUT", 3)], got
+    got.clear()
+    assert d._switch_warp("WARP-CF-3", ip="2a09::3", lock_deadline=time.monotonic() + 0.5) is True
+    assert len(got) == 2 and all(0.05 < t <= 0.5 for _, t in got), got
+
+
+def test_remaining_api_timeout_caps_and_raises_on_exhausted_budget():
+    """共享总预算：剩余时间 > cap 时截断到 cap；<= 0.05s 时直接抛 _ApiLockTimeout。"""
+    assert d._remaining_api_timeout(None, cap=1.0) == 1.0
+    t_far = time.monotonic() + 5.0
+    assert d._remaining_api_timeout(t_far, cap=1.0) == 1.0
+    t_near = time.monotonic() + 0.4
+    rem = d._remaining_api_timeout(t_near, cap=1.0)
+    assert 0.1 < rem <= 0.4
+    with pytest.raises(d._ApiLockTimeout):
+        d._remaining_api_timeout(time.monotonic() + 0.02, cap=1.0)
+
+
+def test_rotate_http_overloaded_returns_200_line_unknown_and_counts(monkeypatch):
+    """_ApiLockTimeout 必须返回 HTTP 200 + line_unknown=True（兼容 9router 解析），并计入 api_lock_overloaded。"""
+    before = d._api_stats.get("api_lock_overloaded", 0)
+    monkeypatch.setattr(d, "_rotate_once", lambda *a, **kw: (_ for _ in ()).throw(d._ApiLockTimeout()))
+    status, body = _post_rotate(monkeypatch, {"reason": "rate429"})
+    assert status == 200, (status, body)
+    assert body["ok"] is False and body["switched"] is False, body
+    assert body["reason"] == "overloaded" and body["line_unknown"] is True, body
+    assert body["retry_after_ms"] == 500, body
+    assert d._api_stats.get("api_lock_overloaded", 0) == before + 1
+
+
+def test_cleanup_atexit_stops_loop_before_closing_server(monkeypatch):
+    """_cleanup_atexit 必须先置位 _ROTATE_STOP_EVENT 并等待服务线程退出，再 server_close，无启动竞态。"""
+    called = []
+    class _FakeSrv:
+        def server_close(self):
+            called.append("close")
+    class _FakePool:
+        def __init__(self, name):
+            self.name = name
+        def shutdown(self, wait=True):
+            called.append((self.name, wait))
+    class _FakeThread:
+        def is_alive(self):
+            return True
+        def join(self, timeout=None):
+            assert d._ROTATE_STOP_EVENT.is_set()
+            called.append(("join", timeout))
+    d._ROTATE_STOP_EVENT.clear()
+    monkeypatch.setattr(d, "_ROTATE_SERVER", _FakeSrv())
+    monkeypatch.setattr(d, "_ROTATE_THREAD", _FakeThread())
+    monkeypatch.setattr(d, "_persist_api_stats", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_persist_ledger_shadow", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_health_pool", _FakePool("health"))
+    monkeypatch.setattr(d, "_io_pool", _FakePool("io"))
+    d._cleanup_atexit()
+    assert d._ROTATE_STOP_EVENT.is_set()
+    assert called[:2] == [("join", 1.5), "close"], called
+    assert ("health", False) in called and ("io", False) in called, called
+    d._ROTATE_STOP_EVENT.clear()
+
+
+def test_bounded_pool_rejects_after_shutdown_without_leaking_semaphore():
+    """shutdown 后的 submit 必须返回 None 且不泄漏信号量名额。"""
+    pool = d._BoundedPool(max_workers=1, name_prefix="test-closed", queue=2)
+    try:
+        assert pool.stats()["available"] == 2
+        pool.shutdown(wait=True)
+        assert pool.submit(lambda: 1) is None
+        assert pool.submit(lambda: 2) is None
+        assert pool.submit(lambda: 3) is None
+        assert pool.stats()["available"] == 2
+    finally:
+        pool.shutdown(wait=False)
+
+
+def test_rotate_slot_overloaded_returns_200_line_unknown_and_counts(monkeypatch):
+    """slot 路径 _ApiLockTimeout 必须与主路径一致：返回 HTTP 200 overloaded + 计数。"""
+    before = d._api_stats.get("api_lock_overloaded", 0)
+    monkeypatch.setattr(d, "_slot_by_proxy_url", lambda url: {"name": "slot-1", "port": 7890})
+    monkeypatch.setattr(d, "_rotate_slot_once", lambda *a, **kw: (_ for _ in ()).throw(d._ApiLockTimeout()))
+    status, body = _post_rotate(monkeypatch, {"reason": "rate429", "egress_proxy_url": "http://127.0.0.1:7890"})
+    assert status == 200, (status, body)
+    assert body["ok"] is False and body["switched"] is False, body
+    assert body["reason"] == "overloaded" and body["line_unknown"] is True, body
+    assert body["retry_after_ms"] == 500, body
+    assert d._api_stats.get("api_lock_overloaded", 0) == before + 1
+
+
+def test_pick_healthy_slot_propagates_lock_deadline(monkeypatch):
+    """_pick_healthy_slot 必须把 lock_deadline 透传给 _slot_current 与 _proxy_gate_current。"""
+    timeouts = []
+    slots = [
+        {"name": "slot-1", "port": 7890, "selector": "s1"},
+        {"name": "slot-7", "port": 7896, "kind": "proxy", "selector": "proxy", "pool_selector": "proxy"},
+    ]
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_slot_health", lambda name: {"status": "ok"})
+    monkeypatch.setattr(d, "_slot_serving_name", lambda: None)
+    def fake_api(slot, path, method="GET", body=None, timeout=3, silent=False):
+        timeouts.append((slot["name"], timeout))
+        if slot["name"] == "slot-7":
+            return 200, {"now": "node-a"}
+        return 200, {"now": None}
+    monkeypatch.setattr(d, "slot_singbox_api", fake_api)
+    gate, gtag, gip = d._pick_healthy_slot(None, lock_deadline=time.monotonic() + 0.4)
+    assert gate["name"] == "slot-7" and gtag == "node-a" and gip is None
+    assert len(timeouts) == 3
+    assert all(0.05 < t <= 0.4 for _, t in timeouts), timeouts
+
+
+def test_proxy_gate_rotate_node_respects_lock_deadline(monkeypatch):
+    """_proxy_gate_rotate_node 必须在 lock_deadline 内约束所有 slot_singbox_api 超时。"""
+    timeouts = []
+    slot = {"name": "slot-7", "port": 7896, "kind": "proxy", "pool_selector": "proxy"}
+    def fake_api(s, path, method="GET", body=None, timeout=3, silent=False):
+        timeouts.append((method, timeout))
+        if method == "GET":
+            return 200, {"all": ["node-a", "node-b"], "now": "node-b"}
+        return 200, {}
+    monkeypatch.setattr(d, "slot_singbox_api", fake_api)
+    monkeypatch.setattr(d, "_is_pool_node", lambda x: x.startswith("node-"))
+    monkeypatch.setattr(d, "pick_next_node", lambda *a, **k: "node-b")
+    monkeypatch.setattr(d, "_cool_down_node", lambda *a, **k: None)
+    monkeypatch.setattr(d, "update_node_info_async", lambda *a, **k: None)
+    monkeypatch.setattr(d.time, "sleep", lambda *a, **k: None)
+    nxt = d._proxy_gate_rotate_node(slot, "node-a", "rate429", lock_deadline=time.monotonic() + 0.45)
+    assert nxt == "node-b"
+    assert len(timeouts) == 3
+    assert all(0.05 < t <= 0.45 for _, t in timeouts), timeouts
+
+
+def test_api_stats_concurrent_inc_and_snapshot(monkeypatch):
+    """[A-P1-3] _api_stats 并发自增与快照读不得丢计数或抛 RuntimeError。"""
+    import threading
+    saved = dict(d._api_stats)
+    monkeypatch.setitem(d._api_stats, "api_lock_overloaded", 0)
+    errors = []
+
+    def worker():
+        try:
+            for _ in range(200):
+                d._api_stats_inc("api_lock_overloaded")
+                _ = d._api_stats_snapshot()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    try:
+        assert not errors, errors
+        assert d._api_stats_snapshot()["api_lock_overloaded"] == 1600
+    finally:
+        with d._API_STATS_LOCK:
+            d._api_stats.clear()
+            d._api_stats.update(saved)
+
+
+def test_send_overloaded_notes_client_gone_on_disconnect(monkeypatch):
+    """[A-P2-2] _send_overloaded 在对端断连（_send 返回 False）时必须记入 client_gone。"""
+    gone = []
+    monkeypatch.setattr(d, "_note_client_gone", lambda res: gone.append(res))
+    monkeypatch.setattr(d, "_rotate_trace_fields", lambda req, out: {})
+    monkeypatch.setitem(d._api_stats, "api_lock_overloaded", 0)
+
+    h = d._RotateHandler.__new__(d._RotateHandler)
+    monkeypatch.setattr(h, "_send", lambda code, payload: False)
+    h._send_overloaded({"reason": "rate429"}, time.time())
+    assert len(gone) == 1
+    assert gone[0]["reason"] == "overloaded"
+    assert d._api_stats_snapshot()["api_lock_overloaded"] >= 1
+
+
+def test_fast_switch_to_proxy_gate_respects_lock_deadline(monkeypatch):
+    """[A-P1-2] _fast_switch_to_proxy_gate 必须把 lock_deadline 透传给池探与切线。"""
+    seen = {}
+    monkeypatch.setattr(d, "opencode_out_on_warp",
+                        lambda lock_deadline=None: seen.setdefault("on_warp", lock_deadline) is not None or True)
+    monkeypatch.setattr(d, "_proxy_pool_healthy_cached",
+                        lambda lock_deadline=None: seen.setdefault("pool", lock_deadline) is not None and True)
+    monkeypatch.setattr(d, "_switch_warp",
+                        lambda tag, ip=None, lock_deadline=None: seen.setdefault("sw", lock_deadline) is not None and True)
+    monkeypatch.setattr(d, "_pool_selector_name", lambda: "proxy")
+    monkeypatch.setattr(d, "_mark_warp_ip_used", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_write_json_atomic", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_begin_segment", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_exit_ledger_note", lambda *a, **k: None)
+
+    dl = time.monotonic() + 0.8
+    out = d._fast_switch_to_proxy_gate("rate429", "WARP-CF-1", lock_deadline=dl)
+    assert out == {"tag": "proxy", "egress": None}
+    assert seen == {"on_warp": dl, "pool": dl, "sw": dl}
+
+
+def test_cleanup_atexit_skips_db_close_when_pool_drain_times_out(monkeypatch):
+    """[A-P2-1] 线程池未在预算内排空时，_cleanup_atexit 不得强行关闭仍在使用的 _db_conn。"""
+    closed = []
+
+    class _FakeConn:
+        def close(self):
+            closed.append("closed")
+
+    class _SlowPool:
+        def shutdown(self, wait=True):
+            pass
+        def drain(self, timeout=1.0):
+            return False
+
+    monkeypatch.setattr(d, "_ROTATE_SERVER", None)
+    monkeypatch.setattr(d, "_ROTATE_THREAD", None)
+    monkeypatch.setattr(d, "_persist_api_stats", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_persist_ledger_shadow", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_health_pool", _SlowPool())
+    monkeypatch.setattr(d, "_io_pool", _SlowPool())
+    monkeypatch.setattr(d, "_db_conn", _FakeConn())
+    d._cleanup_atexit()
+    assert closed == []
+
+
+def test_check_and_handle_fallback_lifecycle_and_debug_state(monkeypatch):
+    """[B-02/B-04/B-06] 空列表不误置位；全死首轮告警；恢复记日志；/debug/state 暴露状态。"""
+    logs = []
+    monkeypatch.setattr(d, "log", lambda msg: logs.append(msg))
+    monkeypatch.setattr(d, "_ALL_DEAD_FALLBACK", False)
+    monkeypatch.setattr(d, "_DEAD_NODES", {"n1", "n2"})
+    monkeypatch.setattr(d, "active_warp_tag", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_warp_line_fresh_candidates", lambda *a, **k: [])
+    monkeypatch.setattr(d, "_slot_snapshot", lambda: [])
+
+    # 空列表不得误置 _ALL_DEAD_FALLBACK
+    assert d.check_and_handle_fallback([], "") is False
+    assert d._ALL_DEAD_FALLBACK is False
+    assert logs == []
+
+    # 全死首轮告警并置位
+    assert d.check_and_handle_fallback(["n1", "n2"], "") is True
+    assert d._ALL_DEAD_FALLBACK is True
+    assert d._api_debug_state()["all_dead_fallback"] is True
+    assert any("全部节点不可用" in m for m in logs)
+
+    # 恢复一个节点：清标志并打印恢复日志
+    d._DEAD_NODES.discard("n1")
+    assert d.check_and_handle_fallback(["n1", "n2"], "") is False
+    assert d._ALL_DEAD_FALLBACK is False
+    assert d._api_debug_state()["all_dead_fallback"] is False
+    assert any("恢复可用" in m for m in logs)
+
+
+def test_send_overloaded_picks_mem_only_standby_and_skips_trace(monkeypatch):
+    """overloaded 必须纯内存挑非当前端口的 ok 备槽，且绝不调用 _rotate_trace_fields 或 Clash API。"""
+    slots = [
+        {"name": "slot-1", "port": 7890, "api_port": 9090},
+        {"name": "slot-2", "port": 7892, "api_port": 9092},
+        {"name": "slot-3", "port": 7893, "api_port": 9093},
+    ]
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_proxy_gate_slot", lambda: None)
+    monkeypatch.setattr(d, "_SLOT_REDIRECT_RR", {"index": 0})
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok"},
+        "slot-2": {"status": "bad"},
+        "slot-3": {"status": "ok"},
+    })
+    monkeypatch.setattr(
+        d, "_rotate_trace_fields",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call _rotate_trace_fields")))
+    monkeypatch.setattr(
+        d, "_slot_current",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not touch Clash API")))
+
+    sent = []
+    h = d._RotateHandler.__new__(d._RotateHandler)
+    monkeypatch.setattr(h, "_send", lambda code, payload: sent.append((code, payload)) or True)
+
+    # 当前端口为 slot-1 (7890)，应跳过 slot-1 与 bad 的 slot-2，选出 slot-3
+    h._send_overloaded({"egress_proxy_url": "http://127.0.0.1:7890"}, time.time())
+    assert len(sent) == 1
+    code, body = sent[0]
+    assert code == 200
+    assert body["reason"] == "overloaded"
+    assert body["switched"] is False
+    assert body["switch_to"] == "slot-3"
+    assert body["switch_to_url"] == "http://127.0.0.1:7893"
+    assert "offending_tag" not in body
+
+    # 无其它 ok 备槽时返回 None
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok"},
+        "slot-2": {"status": "bad"},
+        "slot-3": {"status": "repairing"},
+    })
+    h._send_overloaded({"egress_proxy_url": "http://127.0.0.1:7890"}, time.time())
+    assert len(sent) == 2
+    _, body2 = sent[1]
+    assert body2["switch_to"] is None
+    assert body2["switch_to_url"] is None
+    assert body2["switch_to_egress"] is None
+
+
+def test_send_overloaded_skips_same_egress_and_returns_switch_to_egress(monkeypatch):
+    """overloaded 快选必须跳过与请求 egress_ip 同址的健康备槽，并回传 switch_to_egress。"""
+    slots = [
+        {"name": "slot-1", "port": 7890, "api_port": 9090},
+        {"name": "slot-2", "port": 7892, "api_port": 9092},
+        {"name": "slot-3", "port": 7893, "api_port": 9093},
+    ]
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_proxy_gate_slot", lambda: None)
+    monkeypatch.setattr(d, "_SLOT_REDIRECT_RR", {"index": 0})
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok", "egress": "1.1.1.1"},
+        "slot-2": {"status": "ok", "egress": "1.1.1.1"},
+        "slot-3": {"status": "ok", "egress": "2.2.2.2"},
+    })
+
+    sent = []
+    h = d._RotateHandler.__new__(d._RotateHandler)
+    monkeypatch.setattr(h, "_send", lambda code, payload: sent.append((code, payload)) or True)
+
+    # slot-2 虽然 status=='ok' 但与请求 egress_ip 同址，应跳过并选出 slot-3
+    h._send_overloaded(
+        {"egress_proxy_url": "http://127.0.0.1:7890", "egress_ip": "1.1.1.1"},
+        time.time(),
+    )
+    assert len(sent) == 1
+    code, body = sent[0]
+    assert code == 200
+    assert body["reason"] == "overloaded"
+    assert body["switch_to"] == "slot-3"
+    assert body["switch_to_url"] == "http://127.0.0.1:7893"
+    assert body["switch_to_egress"] == "2.2.2.2"
+
+    # 所有其它 ok 备槽均同址时返回 None
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok", "egress": "1.1.1.1"},
+        "slot-2": {"status": "ok", "egress": "1.1.1.1"},
+        "slot-3": {"status": "ok", "egress": "1.1.1.1"},
+    })
+    h._send_overloaded(
+        {"egress_proxy_url": "http://127.0.0.1:7890", "egress_ip": "1.1.1.1"},
+        time.time(),
+    )
+    assert len(sent) == 2
+    _, body2 = sent[1]
+    assert body2["switch_to"] is None
+    assert body2["switch_to_url"] is None
+    assert body2["switch_to_egress"] is None
+
+
+def test_send_overloaded_fail_closed_ipv6_norm_and_gate_fallback(monkeypatch):
+    """avoid_egress 非空时：常规槽 egress=None 须 fail-closed 跳过、IPv6 规范化去重、第七闸口合法兜底。"""
+    gate = {"name": "proxy-gate", "port": 7899, "api_port": 9099, "kind": "proxy_gate"}
+    slots = [
+        {"name": "slot-1", "port": 7890, "api_port": 9090},
+        {"name": "slot-2", "port": 7892, "api_port": 9092},
+        {"name": "slot-3", "port": 7893, "api_port": 9093},
+        {"name": "slot-4", "port": 7894, "api_port": 9094},
+        gate,
+    ]
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_proxy_gate_slot", lambda: gate)
+    monkeypatch.setattr(d, "_is_pool_gate", lambda s: s.get("kind") == "proxy_gate")
+    monkeypatch.setattr(d, "_SLOT_REDIRECT_RR", {"index": 0})
+
+    sent = []
+    h = d._RotateHandler.__new__(d._RotateHandler)
+    monkeypatch.setattr(h, "_send", lambda code, payload: sent.append((code, payload)) or True)
+
+    # slot-2 egress=None（fail-closed 跳过），slot-3 IPv6 非压缩/大写同址（去重跳过），应选出 slot-4
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok", "egress": "2a09:bac5:1::1"},
+        "slot-2": {"status": "ok", "egress": None},
+        "slot-3": {"status": "ok", "egress": "2A09:BAC5:0001::1"},
+        "slot-4": {"status": "ok", "egress": "2a09:bac5:2::2"},
+        "proxy-gate": {"status": "ok", "egress": None},
+    })
+    h._send_overloaded(
+        {"egress_proxy_url": "http://127.0.0.1:7890", "egress_ip": "2a09:bac5:1::1"},
+        time.time(),
+    )
+    assert len(sent) == 1
+    _, body = sent[0]
+    assert body["switch_to"] == "slot-4"
+    assert body["switch_to_url"] == "http://127.0.0.1:7894"
+    assert body["switch_to_egress"] == "2a09:bac5:2::2"
+
+    # 所有常规槽要么 egress=None 要么同址，第七闸口 status='ok', egress=None 应作为合法兜底返回
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok", "egress": "2a09:bac5:1::1"},
+        "slot-2": {"status": "ok", "egress": ""},
+        "slot-3": {"status": "ok", "egress": "2A09:BAC5:0001::1"},
+        "slot-4": {"status": "ok", "egress": None},
+        "proxy-gate": {"status": "ok", "egress": None},
+    })
+    h._send_overloaded(
+        {"egress_proxy_url": "http://127.0.0.1:7890", "egress_ip": "2a09:bac5:1::1"},
+        time.time(),
+    )
+    assert len(sent) == 2
+    _, body2 = sent[1]
+    assert body2["switch_to"] == "proxy-gate"
+    assert body2["switch_to_url"] == "http://127.0.0.1:7899"
+    assert body2["switch_to_egress"] is None
+
+
+def test_assign_consumer_slots_ok_probe_backfills_tag_and_egress(monkeypatch):
+    """assign_consumer_slots 复探返回 OK 标 ok 时，必须同步回填 tag 与 egress。"""
+    slots = [{"name": "slot-2", "port": 7892, "api_port": 9092}]
+    health = {"slot-2": {"status": "unknown", "tag": None, "egress": None}}
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_slot_serving_name", lambda: "slot-1")
+    monkeypatch.setattr(d, "active_warp_tag", lambda: "warp-1")
+    monkeypatch.setattr(d, "_is_pool_gate", lambda s: False)
+    monkeypatch.setattr(d, "_slot_current", lambda s: ("warp-2", "2a09:bac5:2::2"))
+    monkeypatch.setattr(d, "_warp_ip_is_blocked", lambda ip: False)
+    monkeypatch.setattr(d, "_SLOT_HEALTH", health)
+    monkeypatch.setattr(d, "_probe_line_for_slots", lambda tag, ip: {"verdict": "OK", "ms": 120})
+    monkeypatch.setattr(d, "_save_slot_health", lambda: None)
+
+    d.assign_consumer_slots(force=False)
+
+    assert health["slot-2"]["status"] == "ok"
+    assert health["slot-2"]["tag"] == "warp-2"
+    assert health["slot-2"]["egress"] == "2a09:bac5:2::2"
+
+
+def test_assign_consumer_slots_ok_probe_discards_stale_result_on_concurrent_rotate(monkeypatch):
+    """复探 I/O 期间若并发 /rotate 标 repairing 或换线，迟到的 OK 探测结果必须被丢弃。"""
+    slot = {"name": "slot-2", "port": 7892, "api_port": 9092}
+    monkeypatch.setattr(d, "consumer_slots", lambda: [slot])
+    monkeypatch.setattr(d, "_slot_serving_name", lambda: "slot-1")
+    monkeypatch.setattr(d, "active_warp_tag", lambda: "warp-1")
+    monkeypatch.setattr(d, "_is_pool_gate", lambda s: False)
+    monkeypatch.setattr(d, "_slot_current", lambda s: ("warp-old", "2a09:bac5:1::1"))
+    monkeypatch.setattr(d, "_warp_ip_is_blocked", lambda ip: False)
+    monkeypatch.setattr(d, "_save_slot_health", lambda: None)
+
+    # Case 1: 探测期间并发标 repairing，迟到 OK 不得把 status 改回 ok 或覆写 tag/egress
+    health1 = {"slot-2": {"status": "unknown", "tag": None, "egress": None, "switched_at": 100.0}}
+    monkeypatch.setattr(d, "_SLOT_HEALTH", health1)
+
+    def _probe_triggers_repairing(tag, ip):
+        d._slot_mark("slot-2", "repairing", "rate429")
+        return {"verdict": "OK", "sec": 0.15}
+
+    monkeypatch.setattr(d, "_probe_line_for_slots", _probe_triggers_repairing)
+    d.assign_consumer_slots(force=False)
+    assert health1["slot-2"]["status"] == "repairing"
+    assert health1["slot-2"]["tag"] is None
+    assert health1["slot-2"]["egress"] is None
+    assert "probe_sec" not in health1["slot-2"]
+
+    # Case 2: 探测期间并发 _slot_note_switch 换到新线，迟到旧线 OK 不得把 tag/egress 覆写回旧值
+    health2 = {"slot-2": {"status": "unknown", "tag": "warp-old", "egress": "2a09:bac5:1::1", "switched_at": 100.0}}
+    monkeypatch.setattr(d, "_SLOT_HEALTH", health2)
+
+    def _probe_triggers_switch(tag, ip):
+        d._slot_note_switch(slot, "warp-old", "2a09:bac5:1::1", "warp-new", "2a09:bac5:9::9", 200.0)
+        d._slot_mark("slot-2", "ok")
+        return {"verdict": "OK", "sec": 0.25}
+
+    monkeypatch.setattr(d, "_probe_line_for_slots", _probe_triggers_switch)
+    d.assign_consumer_slots(force=False)
+    assert health2["slot-2"]["status"] == "ok"
+    assert health2["slot-2"]["tag"] == "warp-new"
+    assert health2["slot-2"]["egress"] == "2a09:bac5:9::9"
+    assert health2["slot-2"]["switched_at"] == 200.0
+    assert "probe_sec" not in health2["slot-2"]
+
+    # Case 3: 探测期间并发标 bad，迟到 OK 不得把 bad 覆写回 ok
+    health3 = {"slot-2": {"status": "unknown", "tag": None, "egress": None, "switched_at": 100.0}}
+    monkeypatch.setattr(d, "_SLOT_HEALTH", health3)
+
+    def _probe_triggers_bad(tag, ip):
+        d._slot_mark("slot-2", "bad", "probe_fail")
+        return {"verdict": "OK", "sec": 0.18}
+
+    monkeypatch.setattr(d, "_probe_line_for_slots", _probe_triggers_bad)
+    d.assign_consumer_slots(force=False)
+    assert health3["slot-2"]["status"] == "bad"
+    assert health3["slot-2"]["verdict"] == "probe_fail"
+    assert health3["slot-2"]["tag"] is None
+    assert health3["slot-2"]["egress"] is None
+    assert "probe_sec" not in health3["slot-2"]
+
+
+def test_note_client_gone_thread_safe_and_rate_limited(monkeypatch):
+    """[P1-1] _note_client_gone 并发下不得丢计数，且 60s 窗内只打一次限流日志。"""
+    import threading
+
+    logs = []
+    monkeypatch.setattr(d, "log", lambda msg: logs.append(msg))
+    monkeypatch.setattr(d, "_CLIENT_GONE", {"count": 0, "last_log": 0.0, "last_switched": 0})
+    monkeypatch.setitem(d._api_stats, "client_gone", 0)
+    monkeypatch.setattr(d.time, "time", lambda: 1000.0)
+
+    def worker():
+        for _ in range(200):
+            d._note_client_gone({"switched": True, "reason": "overloaded", "ms": 100})
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert d._CLIENT_GONE["count"] == 1600
+    assert d._api_stats_snapshot()["client_gone"] == 1600
+    assert len(logs) == 1
+
+
+def test_cleanup_atexit_skips_db_close_when_rotate_drain_times_out(monkeypatch):
+    """[P1-2] _ROTATE_DRAIN_EVENT.wait 超时时，即便线程池已排空也不得关闭 _db_conn。"""
+    closed = []
+
+    class _FakeConn:
+        def close(self):
+            closed.append("closed")
+
+    class _FastPool:
+        def shutdown(self, wait=True):
+            pass
+        def drain(self, timeout=1.0):
+            return True
+
+    class _UnfinishedEvent:
+        def wait(self, timeout=None):
+            return False
+
+    monkeypatch.setattr(d, "_ROTATE_SERVER", None)
+    monkeypatch.setattr(d, "_ROTATE_THREAD", None)
+    monkeypatch.setattr(d, "_ROTATE_DRAIN_EVENT", _UnfinishedEvent())
+    monkeypatch.setattr(d, "_persist_api_stats", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_persist_ledger_shadow", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_health_pool", _FastPool())
+    monkeypatch.setattr(d, "_io_pool", _FastPool())
+    monkeypatch.setattr(d, "_db_conn", _FakeConn())
+
+    d._cleanup_atexit()
+    assert closed == []
+
+
+def test_fallback_to_proxy_respects_lock_deadline_on_switch_failure(monkeypatch):
+    """[P1-3] _fallback_to_proxy 切 proxy 失败且带 lock_deadline 时禁止同步 _restart_warp_inplace。"""
+    restarted = []
+    monkeypatch.setattr(d, "_warp", lambda: {
+        "proxy_fallback_enabled": True,
+        "proxy_fallback_cooldown_sec": 60,
+        "members": [],
+    })
+    monkeypatch.setattr(d, "_load_proxy_fallback_ts", lambda: 0.0)
+    monkeypatch.setattr(d, "_proxy_pool_healthy_cached", lambda lock_deadline=None: True)
+    monkeypatch.setattr(d, "_switch_warp", lambda tag, lock_deadline=None: False)
+    monkeypatch.setattr(d, "_restart_warp_inplace",
+                        lambda active, old_ip: restarted.append((active, old_ip)) or True)
+
+    ok = d._fallback_to_proxy({"tag": "WARP-CF-1", "port": 1081}, "2a09::1", time.time(),
+                              lock_deadline=time.monotonic() + 0.5)
+    assert ok is False
+    assert restarted == []
+
+
+def test_proxy_pool_healthy_raises_timeout_without_blocking_shutdown(monkeypatch):
+    """[P1-4] _proxy_pool_healthy 在 lock_deadline 超时时立刻抛 _ApiLockTimeout，不被慢探测拖住。"""
+    import pytest
+
+    def slow_probe(node, timeout_ms):
+        time.sleep(2.5)
+        return 50
+
+    monkeypatch.setattr(d, "_probe_node", slow_probe)
+    t0 = time.monotonic()
+    with pytest.raises(d._ApiLockTimeout):
+        d._proxy_pool_healthy(sample=2, nodes=["n1", "n2"], timeout_ms=2000,
+                              lock_deadline=t0 + 0.25)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"should not block on slow worker shutdown, elapsed={elapsed:.2f}s"
+
+
+def test_api_debug_state_stats_boot_only_diffs_counter_keys(monkeypatch):
+    """[P2] _api_debug_state 的 stats_boot 只包含累计计数器键，排除 client_gone 与 persisted_at。"""
+    monkeypatch.setattr(d, "active_warp_tag", lambda *a, **k: None)
+    monkeypatch.setattr(d, "_warp_line_fresh_candidates", lambda *a, **k: [])
+    monkeypatch.setattr(d, "_slot_snapshot", lambda: [])
+    monkeypatch.setitem(d._api_stats, "calls", 15)
+    monkeypatch.setitem(d._api_stats, "client_gone", 7)
+    monkeypatch.setitem(d._api_stats, "persisted_at", 1700000000.0)
+    monkeypatch.setattr(d, "_API_STATS_BASELINE", {"calls": 10})
+
+    st = d._api_debug_state()
+    assert st["stats"]["client_gone"] == 7
+    assert st["stats_boot"]["calls"] == 5
+    assert "client_gone" not in st["stats_boot"]
+    assert "persisted_at" not in st["stats_boot"]
+
+
+def test_pick_healthy_slot_mem_only_advances_rr_cursor_concurrently(monkeypatch):
+    """[A-P1-1] _pick_healthy_slot_mem_only 连续与并发调用必须原子推进 RR 游标并均匀分流。"""
+    import collections, threading
+
+    slots = [
+        {"name": "slot-1", "port": 7890, "api_port": 9090},
+        {"name": "slot-2", "port": 7892, "api_port": 9092},
+        {"name": "slot-3", "port": 7893, "api_port": 9093},
+        {"name": "slot-4", "port": 7894, "api_port": 9094},
+    ]
+    monkeypatch.setattr(d, "consumer_slots", lambda: slots)
+    monkeypatch.setattr(d, "_proxy_gate_slot", lambda: None)
+    monkeypatch.setattr(d, "_SLOT_REDIRECT_RR", {"index": 0})
+    monkeypatch.setattr(d, "_SLOT_HEALTH", {
+        "slot-1": {"status": "ok"},
+        "slot-2": {"status": "ok"},
+        "slot-3": {"status": "ok"},
+        "slot-4": {"status": "ok"},
+    })
+
+    seq = [d._pick_healthy_slot_mem_only("slot-1")["name"] for _ in range(6)]
+    assert seq == ["slot-2", "slot-3", "slot-4", "slot-2", "slot-3", "slot-4"]
+
+    monkeypatch.setattr(d, "_SLOT_REDIRECT_RR", {"index": 0})
+    picked = []
+    picked_lock = threading.Lock()
+
+    def worker():
+        local = [d._pick_healthy_slot_mem_only("slot-1")["name"] for _ in range(15)]
+        with picked_lock:
+            picked.extend(local)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    counts = collections.Counter(picked)
+    assert counts == {"slot-2": 40, "slot-3": 40, "slot-4": 40}
+
+
+def test_fallback_to_proxy_cooldown_port_open_respects_lock_deadline(monkeypatch):
+    """[A-P1-2] _fallback_to_proxy 冷却分支的 _port_open 必须遵守 lock_deadline 并在超预算时抛 _ApiLockTimeout。"""
+    import pytest
+
+    monkeypatch.setattr(d, "_warp", lambda: {
+        "socks_host": "127.0.0.1",
+        "proxy_fallback_enabled": True,
+        "proxy_fallback_cooldown_sec": 300,
+        "members": [
+            {"tag": "WARP-CF-1", "port": 1081},
+            {"tag": "WARP-CF-2", "port": 1082},
+            {"tag": "WARP-CF-3", "port": 1083},
+        ],
+    })
+    now = time.time()
+    monkeypatch.setattr(d, "_load_proxy_fallback_ts", lambda: now - 10)
+
+    # 情况 1：预算已不足（<= 0.05），不应调用 create_connection，直接抛 _ApiLockTimeout
+    calls = []
+    def fail_connect(addr, timeout=None):
+        calls.append((addr, timeout))
+        raise AssertionError("should not attempt socket connect when deadline already expired")
+
+    monkeypatch.setattr(d.socket, "create_connection", fail_connect)
+    with pytest.raises(d._ApiLockTimeout):
+        d._fallback_to_proxy({"tag": "WARP-CF-1", "port": 1081}, "2a09::1", now,
+                             lock_deadline=time.monotonic() + 0.01)
+    assert calls == []
+
+    # 情况 2：首个不可达端口吃光预算后，立即抛 _ApiLockTimeout，绝不继续拖慢后续成员
+    seen_timeouts = []
+    def slow_timeout_connect(addr, timeout=None):
+        seen_timeouts.append((addr[1], timeout))
+        time.sleep(min(timeout or 0.5, 0.25))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(d.socket, "create_connection", slow_timeout_connect)
+    t0 = time.monotonic()
+    with pytest.raises(d._ApiLockTimeout):
+        d._fallback_to_proxy({"tag": "WARP-CF-1", "port": 1081}, "2a09::1", now,
+                             lock_deadline=t0 + 0.18)
+    elapsed = time.monotonic() - t0
+    assert len(seen_timeouts) == 1
+    assert seen_timeouts[0][0] == 1082
+    assert seen_timeouts[0][1] <= 0.18
+    assert elapsed < 0.8
+
+
+def test_rotate_server_drain_covers_get_post_and_thread_spawn_window(monkeypatch):
+    """[A-P1-3] _RotateServer 请求级计数覆盖 GET/POST、线程启动前窗口与线程创建失败回滚。"""
+    import http.client, json, os, socket, tempfile, threading
+    import pytest
+
+    monkeypatch.setattr(d, "_API_TOKEN", "tok")
+    monkeypatch.setattr(d, "_ROTATE_ACTIVE_COUNT", 0)
+    d._ROTATE_DRAIN_EVENT.set()
+
+    get_entered = threading.Event()
+    post_entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_health():
+        get_entered.set()
+        release.wait(timeout=3.0)
+        return {"ok": True}
+
+    def blocked_rotate(*a, **k):
+        post_entered.set()
+        release.wait(timeout=3.0)
+        return {"ok": True, "switched": False, "reason": "noop"}
+
+    monkeypatch.setattr(d, "_api_health_snapshot", blocked_health)
+    monkeypatch.setattr(d, "_rotate_once", blocked_rotate)
+    monkeypatch.setattr(d, "_rotate_trace_fields", lambda req, res: {})
+
+    tmpdir = tempfile.mkdtemp(prefix="asip-drain-")
+    sock = os.path.join(tmpdir, "rotate.sock")
+    srv = None
+    srv_thread = None
+    try:
+        srv = d._RotateServer(sock, d._RotateHandler)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+
+        results = {}
+
+        def do_req(key, method, path, body=None):
+            conn = http.client.HTTPConnection("localhost", timeout=5)
+            conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.sock.connect(sock)
+            headers = {"X-Asip-Token": "tok"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            results[key] = (resp.status, json.loads(resp.read()))
+            conn.close()
+
+        t_get = threading.Thread(target=do_req, args=("get", "GET", "/health"))
+        t_post = threading.Thread(target=do_req, args=("post", "POST", "/rotate", "{}"))
+        t_get.start()
+        t_post.start()
+
+        assert get_entered.wait(timeout=3.0)
+        assert post_entered.wait(timeout=3.0)
+        with d._ROTATE_ACTIVE_LOCK:
+            active_now = d._ROTATE_ACTIVE_COUNT
+        assert active_now == 2
+        assert not d._ROTATE_DRAIN_EVENT.is_set()
+
+        release.set()
+        t_get.join(timeout=3.0)
+        t_post.join(timeout=3.0)
+        assert d._ROTATE_DRAIN_EVENT.wait(timeout=2.0)
+        with d._ROTATE_ACTIVE_LOCK:
+            assert d._ROTATE_ACTIVE_COUNT == 0
+        assert results["get"][0] == 200
+        assert results["post"][0] == 200
+
+        # 线程启动前计数已递增；若线程创建失败必须立即回滚，不得泄露计数
+        observed_during_spawn = []
+        orig_super = d.socketserver.ThreadingMixIn.process_request
+
+        def failing_spawn(self, request, client_address):
+            with d._ROTATE_ACTIVE_LOCK:
+                observed_during_spawn.append((d._ROTATE_ACTIVE_COUNT, d._ROTATE_DRAIN_EVENT.is_set()))
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(d.socketserver.ThreadingMixIn, "process_request", failing_spawn)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            srv.process_request(None, None)
+        monkeypatch.setattr(d.socketserver.ThreadingMixIn, "process_request", orig_super)
+
+        assert observed_during_spawn == [(1, False)]
+        with d._ROTATE_ACTIVE_LOCK:
+            assert d._ROTATE_ACTIVE_COUNT == 0
+        assert d._ROTATE_DRAIN_EVENT.is_set()
+    finally:
+        release.set()
+        if srv is not None:
+            if srv_thread is not None and srv_thread.is_alive():
+                srv.shutdown()
+                srv_thread.join(timeout=2)
+            srv.server_close()
+        try:
+            os.unlink(sock)
+        except OSError:
+            pass
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+
+
+def test_note_client_gone_distinguishes_switched_vs_unswitched_log(monkeypatch):
+    """[B-P2-1] _note_client_gone 必须按 switched 真实区分「本次已换线」与「本次未换线」。"""
+    logs = []
+    now = [1000.0]
+    monkeypatch.setattr(d, "log", lambda msg: logs.append(msg))
+    monkeypatch.setattr(d, "_CLIENT_GONE", {"count": 0, "last_log": 0.0, "last_switched": 0})
+    monkeypatch.setitem(d._api_stats, "client_gone", 0)
+    monkeypatch.setattr(d.time, "time", lambda: now[0])
+
+    d._note_client_gone({"switched": False, "reason": "overloaded", "ms": 205})
+    assert len(logs) == 1
+    assert "本次未换线" in logs[0]
+    assert "本次已换线" not in logs[0]
+    assert "reason=overloaded" in logs[0]
+    assert "客户端已超时断开" in logs[0]
+
+    now[0] = 1070.0
+    d._note_client_gone({"switched": True, "reason": "rate429", "ms": 310})
+    assert len(logs) == 2
+    assert "本次已换线" in logs[1]
+    assert "换线生效" in logs[1]

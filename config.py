@@ -346,7 +346,7 @@ CFG = {
         "h2_colo_global_selector_pool_enabled": True,
         # Actual production channel allocation remains disabled until the
         # shared sing-box preload has passed controlled installation/acceptance.
-        "h2_colo_rebalance_enabled": True,
+        "h2_colo_rebalance_enabled": False,
         "h2_colo_probe_interval_sec": 900,
         "h2_colo_probe_channel_workers": 8,
         "h2_colo_probe_warp_workers": 4,
@@ -758,7 +758,9 @@ CFG = {
         #     拉长只是少探已验过的地址。地址真被烧时生产侧 `_probe_cache_forget`
         #     会立即作废 OK，不靠这个 TTL 兜底。
         "probe_transient_ttl_sec": 120,
-        "probe_ok_ttl_sec": 1800,
+        # 2026-12-07 P1-1：与 line_fresh_sec=300 对齐，杜绝 300s 重探被 1800s 旧 OK 缓存洗白。
+        "probe_ok_ttl_sec": 300,
+        "transport_line_ok_window_sec": 300,
         # 与探测节奏同量级。旧值 21600 是第二道停探闸：结论一落缓存，
         # 这条地址 6 小时内不再被观测 —— 而那正是最该持续看的对象。
         # 重复探测的代价已被入口的惩罚期短路挡住（判脏地址根本不探）。
@@ -778,19 +780,18 @@ CFG = {
         # 备线「新鲜」的定义：last_ok_ts 距今 ≤ 这个秒数才算可用备线。
         # 换线只接受新鲜备线 —— 旧 OK 说明的是「那时能用」，不是「现在能用」。
         #
-        # **必须与 `probe_ok_ttl_sec` 同值（1800）**。这两个数字此前不一致
-        # （120 vs 1800），产生了一个自相矛盾的状态：一条线探测上是「30 分钟内
-        # 不必重测」（缓存命中直接复用），换线上却是「2 分钟前的 OK 已作废」。
-        # 于是它既不会被重测、也进不了候选池 —— 夹在两套判据中间，
-        # `asip chan` 显示 OK、换线却报「暂无 120s 内 OK 的备线」。
-        # 实测 2026-11-08 20:00：整池 74 条结论里 59 条 quota，剩下的 OK
-        # 全被 120s 判死，换线连等 3 次（6 秒）。半小时口径下候选取的是
-        # 「30 分钟内验过且此后没被生产流量标脏」的地址，与探测缓存同一份证据。
-        #
-        # 地址真被烧时由生产侧 `_probe_cache_forget` + `_warp_line_invalidate`
-        # **立即**作废（不等 TTL），所以放宽这个窗口不会切到已烧地址 ——
-        # 作废是事件驱动，续期才是定时。
-        "line_fresh_sec": 1800,
+        # 2026-12-07 P0-2 收紧为 300s：_warp_line_needs_probe 已统一按
+        # _line_fresh_sec() 驱动重探（不再与 probe_ok_ttl_sec 脱节），缩短
+        # 新鲜窗口可减少陈旧 OK 残留；生产标脏仍由 _probe_cache_forget +
+        # _warp_line_invalidate 事件驱动立即作废。
+        "line_fresh_sec": 300,
+        # /64 防误封四层收敛参数（P0-1）：严禁单 /128 撞 429 一刀切硬封 /64。
+        # 仅当同一 /64 在观测窗内出现 >=2 个不同 /128 撞 429 时，才对该 /64 施加
+        # 短时软休眠；若剔除软休眠段后健康候选 <6 条，自动降级为冷段优先、热段垫后。
+        "prefix_429_window_sec": 600,
+        "prefix_429_min_ips": 2,
+        "prefix_soft_rest_sec": 300,
+        "prefix_soft_rest_min_candidates": 6,
         # 探测节奏：无论上次结论是什么，同一线两次观测之间至少隔这么久。
         # 结论只决定「探完拿它做什么」，不决定「下次还探不探」。
         # 0 = 探完立刻重新排队。曾经是 60s：36 条线 × 60s 把吞吐锁死在
@@ -822,7 +823,7 @@ CFG = {
         # 重启被「不是失败」的原因挡下时（在途连接没排空、拿不到重启槽、
         # 这条线正在被别处处理）的重排间隔：不是惩罚，只是别原地空转，
         # 所以固定 5s，不随 fail_streak 涨。
-        "restart_cooldown_sec": 0,
+        "restart_cooldown_sec": 5,
         # 2026-10-28 删除 restart_backoff_sec / restart_backoff_max_sec：
         # 这条曲线从未真正生效 —— 重启成功会把 next_restart_ts 清零，紧接着
         # 探到 quota 又立刻重启，退避表根本没被查过（实测 168 次重启/分钟、
@@ -839,8 +840,6 @@ CFG = {
         # 「重启后仍处惩罚期」熔断：连续 100 次重启仍处惩罚期才停 hold 秒。
         # 阈值 100 是当前明确配置；不要用 999999 将熔断实质禁用。
         "restart_ip_stuck_fuse": _env_int("ASIP_RESTART_IP_STUCK_FUSE", 100),
-        # Same-IP history threshold is independent of the penalty-streak fuse above.
-        "restart_same_ip_fuse": _env_int("ASIP_RESTART_SAME_IP_FUSE", 3),
         "restart_ip_stuck_hold_sec": _env_int("ASIP_RESTART_IP_STUCK_HOLD_SEC", 900),
         # 「重启没换出地址」的踩刹车阈值 —— 与上面的惩罚期连续重启熔断是**两回事**：
         # 上面按 100 次阈值判断重启后仍不可用；这里判的是**重启动作有没有效果**：
@@ -849,7 +848,7 @@ CFG = {
         # 刹车只推迟下次重启，不写 ip_stuck_until、不碰 stop_probe ——
         # 线路照旧参与探测与选线。实测 2026-11-10 08:30 前后 12 分钟：263 次
         # 重启里 194 次以「到点无响应」收场，47 条扫描线 fail_streak 涨到 188。
-        "restart_futile_limit": _env_int("ASIP_RESTART_FUTILE_LIMIT", 999999),
+        "restart_futile_limit": _env_int("ASIP_RESTART_FUTILE_LIMIT", 6),
         "restart_futile_hold_sec": _env_int("ASIP_RESTART_FUTILE_HOLD_SEC", 900),
         # 同时在飞的重启数。每条 quota/blocked 线都要「重启换地址 → 等就绪 →
         # 重探」，这个闸才是现在的真正吞吐瓶颈：4 槽 × 一次 3~5s ≈ 20~40 条/分钟。
@@ -863,7 +862,7 @@ CFG = {
         # 旧口径（1h 窗口 100% 封禁 + 铺满半窗）实测会把能出 OK 的线锁一整天：
         # WG-21 锁在 11-03 08:00 后，10:52~13:37 期间换两个新 IP 出了 7 次 OK，
         # 但锁不解除；到期时窗口里的旧样本又把它续到次日。
-        "channel_ban_hold_enabled": False,
+        "channel_ban_hold_enabled": True,
         "channel_ban_min_samples": 1000,
         # 转义给了 `ipv6_segments.colo_ban_rates`（重定位挑 colo 用），与本锁无关。
         "channel_ban_window_sec": 3600,
@@ -1016,15 +1015,15 @@ CFG = {
                 {"colo": "PHX", "loc": "凤凰城",   "carrier": "proxy",  "ban_rate": 0.792,
                  "channels": 6},
                 {"colo": "LAX", "loc": "洛杉矶",   "carrier": "both",   "ban_rate": 0.266,
-                 "channels": 1},
+                 "channels": 8},
                 {"colo": "SJC", "loc": "圣何塞",   "carrier": "both",   "ban_rate": 0.25,
                  "channels": 3},
                 {"colo": "SIN", "loc": "新加坡",   "carrier": "both",   "ban_rate": 0.152,
                  "channels": 2},
                 {"colo": "TPE", "loc": "台北",     "carrier": "proxy",  "ban_rate": None,
-                 "channels": 1},
+                 "channels": 8},
                 {"colo": "HKG", "loc": "香港",     "carrier": "proxy",  "ban_rate": None,
-                 "channels": 1},
+                 "channels": 18},
                 {"colo": "ORD", "loc": "芝加哥",   "carrier": "proxy",  "ban_rate": None,
                  "channels": 1},
                 # 2026-11-02 H2 实测新增（dormant 65 节点里首次出现）。
@@ -1265,9 +1264,9 @@ SUBSCRIPTION_KEYS = ("okz", "hd23n", "dasho", "dasho_alt")
 # 都是这个死法（`us.bing.com`、`hk-aws-*.acczzz.com`、`unamecf*`）。
 AIRPORT_DNS_SUFFIXES = ("okzdns.com", "juhazf.cn", "hi2026.net", "acczzz.com",
                         "bing.com")
-AIRPORT_DNS_URL = "https://custom.juhazf.cn/inst"
+AIRPORT_DNS_URL = "https://hao.juhazf.cn/inst"
 AIRPORT_DNS_TAG = "dns-airport"
-AIRPORT_DNS_HOST = "custom.juhazf.cn"
+AIRPORT_DNS_HOST = "hao.juhazf.cn"
 AIRPORT_DNS_PATH = "/inst"
 
 

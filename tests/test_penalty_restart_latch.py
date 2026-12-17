@@ -29,7 +29,6 @@ def harness(monkeypatch):
         "restart_max_per_hour_per_line": 0,
         "restart_futile_limit": 999999,
         "restart_ip_stuck_fuse": 999999,
-        "restart_same_ip_fuse": 999999,
         "probe_unknown_retry_sec": 0,
         "ready_timeout_sec": 1,
         "channel_ban_hold_enabled": False,
@@ -138,7 +137,7 @@ def test_failed_restart_keeps_latch(harness, monkeypatch):
     assert calls["restart"] == 0
 
 
-def test_missing_ip_does_not_clear_existing_latch(harness, monkeypatch):
+def test_missing_ip_clears_stale_latch_to_avoid_deadlock(harness, monkeypatch):
     member, calls = harness
 
     with d._WARP_LINE_CV:
@@ -146,9 +145,9 @@ def test_missing_ip_does_not_clear_existing_latch(harness, monkeypatch):
         st["ip"] = None
         st["penalty_restart_latched"] = True
 
-    assert d._warp_line_restart(member, "penalty") is False
-    assert d._warp_line_state(TAG)["penalty_restart_latched"] is True
-    assert calls["restart"] == 0
+    assert d._warp_line_restart(member, "penalty") is True
+    assert d._warp_line_state(TAG)["penalty_restart_latched"] is False
+    assert calls["restart"] == 1
 
 
 def test_block_check_exception_does_not_clear_existing_latch(

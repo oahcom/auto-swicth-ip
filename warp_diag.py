@@ -272,7 +272,7 @@ def _socks_node(node: dict) -> tuple[subprocess.Popen, int, Path]:
         "dns": {
             "servers": [
                 {"type": "https", "tag": "dns-airport",
-                 "server": "custom.juhazf.cn", "path": "/inst",
+                 "server": "hao.juhazf.cn", "path": "/inst",
                  "domain_resolver": "dns-default"},
                 {"type": "local", "tag": "dns-default"},
             ],

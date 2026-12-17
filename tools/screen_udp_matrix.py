@@ -40,7 +40,7 @@ import warp_wg  # noqa: E402
 
 SINGBOX = str(DIR / "sing-box")
 DORMANT = DIR / "dormant-outbounds.json"
-DOH_SERVER = "custom.juhazf.cn"
+DOH_SERVER = "hao.juhazf.cn"
 DOH_PATH = "/inst"
 
 QUIC_VER = 0x0A0A0A0A

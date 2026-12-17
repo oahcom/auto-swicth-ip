@@ -69,7 +69,7 @@ def test_main_returns_nonzero_when_switch_fails(monkeypatch):
     def boom():
         raise RuntimeError("systemctl failed")
     monkeypatch.setattr(mod, "cmd_on", boom)
-    monkeypatch.setattr(mod.sys, "argv", ["cf_day_mode.py", "on"])
+    monkeypatch.setattr(mod.sys, "argv", ["cf_day_mode.py", "on", "--force"])
     assert mod.main() == 1
 
 
@@ -83,3 +83,14 @@ def test_cmd_on_stops_cf_and_sets_day_default(monkeypatch):
     mod.cmd_on()
     assert ("sctl", "disable", "--now", "u1", "u2") in calls
     assert ("default", mod.DAY_DEFAULT) in calls
+
+
+def test_main_noops_without_opt_in_env_or_force(monkeypatch):
+    monkeypatch.delenv("ASIP_CF_DAY_MODE_ENABLED", raising=False)
+    called = []
+    monkeypatch.setattr(mod, "cmd_on", lambda: called.append("on"))
+    monkeypatch.setattr(mod, "cmd_off", lambda: called.append("off"))
+    for cmd in ("on", "off"):
+        monkeypatch.setattr(mod.sys, "argv", ["cf_day_mode.py", cmd])
+        assert mod.main() == 0
+    assert called == []

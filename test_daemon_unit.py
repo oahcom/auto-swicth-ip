@@ -584,12 +584,10 @@ def test_restart_singbox_increments_count_on_failure():
     daemon._RESTART_COUNT = 0
     orig_sub = daemon.subprocess.run
     orig_popen = daemon.subprocess.Popen
-    orig_set = daemon._set_outbound_proxy
     orig_alive = daemon.is_singbox_alive
     orig_sleep = daemon.time.sleep
     daemon.subprocess.run = lambda *a, **k: None
     daemon.subprocess.Popen = lambda *a, **k: None
-    daemon._set_outbound_proxy = lambda *a, **k: None
     daemon.is_singbox_alive = lambda: False  # 重启后探测失败
     daemon.time.sleep = lambda *a, **k: None
     try:
@@ -599,7 +597,6 @@ def test_restart_singbox_increments_count_on_failure():
     finally:
         daemon.subprocess.run = orig_sub
         daemon.subprocess.Popen = orig_popen
-        daemon._set_outbound_proxy = orig_set
         daemon.is_singbox_alive = orig_alive
         daemon.time.sleep = orig_sleep
 
@@ -609,14 +606,12 @@ def test_restart_singbox_resets_count_on_success():
     daemon._RESTART_COUNT = 2
     orig_sub = daemon.subprocess.run
     orig_popen = daemon.subprocess.Popen
-    orig_set = daemon._set_outbound_proxy
     orig_alive = daemon.is_singbox_alive
     orig_sleep = daemon.time.sleep
     orig_switch = daemon._switch_warp
     orig_mode = daemon._current_mode
     daemon.subprocess.run = lambda *a, **k: None
     daemon.subprocess.Popen = lambda *a, **k: None
-    daemon._set_outbound_proxy = lambda *a, **k: None
     daemon.is_singbox_alive = lambda: True  # 重启后探测成功
     daemon.time.sleep = lambda *a, **k: None
     # 重启成功后 daemon 会恢复重启前的出口（_switch_warp → PUT selector）。
@@ -637,7 +632,6 @@ def test_restart_singbox_resets_count_on_success():
         daemon.CFG["warp"]["proxy_fallback_enabled"] = orig_fallback_enabled
         daemon.subprocess.run = orig_sub
         daemon.subprocess.Popen = orig_popen
-        daemon._set_outbound_proxy = orig_set
         daemon.is_singbox_alive = orig_alive
         daemon.time.sleep = orig_sleep
         daemon._switch_warp = orig_switch
@@ -664,12 +658,11 @@ def test_probe_active_ip_discards_ip_when_selector_moved_during_probe():
 def test_restart_singbox_keeps_mode_when_previous_unknown():
     """查不到重启前模式时不得擅自动 selector —— 看门狗重启前的 sing-box 本来就是死的。"""
     daemon._restart_lock = threading.Lock()
-    orig = (daemon.subprocess.run, daemon.subprocess.Popen, daemon._set_outbound_proxy,
+    orig = (daemon.subprocess.run, daemon.subprocess.Popen,
             daemon.is_singbox_alive, daemon.time.sleep, daemon._switch_warp, daemon._current_mode)
     calls = []
     daemon.subprocess.run = lambda *a, **k: None
     daemon.subprocess.Popen = lambda *a, **k: None
-    daemon._set_outbound_proxy = lambda *a, **k: None
     daemon.is_singbox_alive = lambda: True
     daemon.time.sleep = lambda *a, **k: None
     daemon._switch_warp = lambda tag, **kw: calls.append(tag) or True
@@ -678,7 +671,7 @@ def test_restart_singbox_keeps_mode_when_previous_unknown():
         assert daemon.restart_singbox() is True, "重启后探测成功应返回 True"
         assert calls == [], f"模式未知时不应切 selector，实际切到 {calls}"
     finally:
-        (daemon.subprocess.run, daemon.subprocess.Popen, daemon._set_outbound_proxy,
+        (daemon.subprocess.run, daemon.subprocess.Popen,
          daemon.is_singbox_alive, daemon.time.sleep, daemon._switch_warp,
          daemon._current_mode) = orig
 
@@ -3925,10 +3918,12 @@ def test_warp_ip_rank_orders_unseen_then_fresh_probe_then_served(monkeypatch):
     monkeypatch.setattr(daemon, "_WARP_IP_USED", {
         "burned-no-ok": {"ts": now - 30, "blocked": False,
                          "last_ok_ts": None, "probe_ok_ts": None},
-        "probe-only-old": {"ts": now - 6000, "blocked": False,
-                           "last_ok_ts": None, "probe_ok_ts": now - 6000},
+        "probe-only-old": {"ts": now - 200, "blocked": False,
+                           "last_ok_ts": None, "probe_ok_ts": now - 200},
         "probe-only-new": {"ts": now - 60, "blocked": False,
                            "last_ok_ts": None, "probe_ok_ts": now - 60},
+        "probe-only-stale": {"ts": now - 600, "blocked": False,
+                             "last_ok_ts": None, "probe_ok_ts": now - 600},
         "old-ok":      {"ts": now - 5000, "blocked": False,
                         "last_ok_ts": now - 5000, "probe_ok_ts": None},
         "recent-ok":   {"ts": now - 100, "blocked": False,
@@ -3937,10 +3932,11 @@ def test_warp_ip_rank_orders_unseen_then_fresh_probe_then_served(monkeypatch):
 
     ranks = {ip: daemon._warp_ip_rank(ip, now, 86400) for ip in (
         "brand-new", "burned-no-ok", "probe-only-old", "probe-only-new",
-        "old-ok", "recent-ok")}
+        "probe-only-stale", "old-ok", "recent-ok")}
     assert ranks["brand-new"][0] == 0, "没见过的地址应第 0 档"
     assert (ranks["probe-only-old"][0] == 1
-            and ranks["probe-only-new"][0] == 1), "探针验过应第 1 档"
+            and ranks["probe-only-new"][0] == 1), "TTL 内探针验过应第 1 档"
+    assert ranks["probe-only-stale"][0] == 3, "超 TTL 的陈旧 probe_ok_ts 不再给档 1"
     assert ranks["old-ok"][0] == 2 and ranks["recent-ok"][0] == 2, \
         "撑过生产流量应第 2 档"
     assert ranks["burned-no-ok"][0] == 3, "一次 OK 都没拿到的地址应第 3 档"
@@ -3948,7 +3944,11 @@ def test_warp_ip_rank_orders_unseen_then_fresh_probe_then_served(monkeypatch):
     assert ranks["probe-only-new"][2] < ranks["probe-only-old"][2]
     assert ranks["recent-ok"][2] < ranks["old-ok"][2]
     # 整体排序：brand-new < 新鲜探针 < 旧探针 < 新生产 < 旧生产 < burned-no-ok
-    ordered = sorted(ranks, key=lambda ip: ranks[ip])
+    ordered = sorted(
+        ["brand-new", "probe-only-new", "probe-only-old",
+         "recent-ok", "old-ok", "burned-no-ok"],
+        key=lambda ip: ranks[ip],
+    )
     assert ordered == ["brand-new", "probe-only-new", "probe-only-old",
                        "recent-ok", "old-ok", "burned-no-ok"], ordered
 
@@ -5418,3 +5418,15 @@ def test_free_usage_limit_quota_triggers_ip_refresh(monkeypatch):
     assert daemon._warp_ip_needs_refresh("2001:db8::1", now, "WARP-H2-TEST") is True
     assert daemon._warp_ip_refresh_reason("2001:db8::1", now, "WARP-H2-TEST") == "模型层 quota"
     assert daemon._probe_ttl("quota", 43103) >= 43103
+
+
+def test_daemon_does_not_mutate_9router_sqlite_proxy_config():
+    """daemon 不得持有或调用 check_9router_outbound_proxy，也不得改写 9router SQLite 的 proxyPools/settings。"""
+    import pathlib
+    import re
+
+    assert not hasattr(daemon, "check_9router_outbound_proxy")
+    assert not hasattr(daemon, "_expected_proxy_url")
+
+    src = pathlib.Path(daemon.__file__).read_text(encoding="utf-8")
+    assert not re.search(r"\b(?:UPDATE|INSERT\s+INTO|DELETE\s+FROM)\s+(?:proxyPools|settings)\b", src, re.IGNORECASE)
