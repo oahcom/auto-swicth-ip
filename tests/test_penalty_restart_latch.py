@@ -419,3 +419,67 @@ def test_api_state_unban_clears_all_matching_line_latches(monkeypatch):
     finally:
         d._WARP_LINE_STATE = old_state
         d._WARP_IP_USED = old_ip_used
+
+
+@pytest.mark.parametrize("bad_ip", [12345, ["1.1.1.1"], {"ip": "1.1.1.1"}])
+def test_non_string_ip_clears_latch_without_attribute_error(
+        harness, monkeypatch, bad_ip):
+    member, calls = harness
+    saves = []
+    monkeypatch.setattr(d, "_save_warp_line_state", lambda *a, **kw: saves.append(True))
+
+    with d._WARP_LINE_CV:
+        st = d._warp_line_state_locked(TAG)
+        st["ip"] = bad_ip
+        st["penalty_restart_latched"] = True
+
+    assert d._warp_line_restart(member, "penalty") is True
+    assert d._warp_line_state(TAG)["penalty_restart_latched"] is False
+    assert calls["restart"] == 1
+    assert len(saves) >= 1
+
+
+def test_stage2_missing_ip_clears_latch_and_persists_without_deadlock(
+        harness, monkeypatch):
+    """阶段一通过后、阶段二认领前 IP 变为缺失/非字符串且重新挂闩，不得死锁。"""
+    member, calls = harness
+    saves = []
+    monkeypatch.setattr(d, "_save_warp_line_state", lambda *a, **kw: saves.append(True))
+
+    def mutate_during_drain(m, now, reason):
+        with d._WARP_LINE_CV:
+            st = d._warp_line_state_locked(TAG)
+            st["ip"] = None
+            st["penalty_restart_latched"] = True
+        return (True, "ok")
+
+    monkeypatch.setattr(d, "_drain_gate", mutate_during_drain)
+
+    with d._WARP_LINE_CV:
+        st = d._warp_line_state_locked(TAG)
+        st["ip"] = IP
+        st["penalty_restart_latched"] = False
+
+    assert d._warp_line_restart(member, "penalty") is True
+    assert d._warp_line_state(TAG)["penalty_restart_latched"] is False
+    assert calls["restart"] == 1
+    assert len(saves) >= 1
+
+
+def test_unlatched_block_check_exception_fails_closed(harness, monkeypatch):
+    """无闩锁时惩罚状态查询异常同样 fail-closed：拒绝本轮重启且不误置闩。"""
+    member, calls = harness
+
+    with d._WARP_LINE_CV:
+        st = d._warp_line_state_locked(TAG)
+        st["ip"] = IP
+        st["penalty_restart_latched"] = False
+
+    def explode(*args):
+        raise RuntimeError("ledger unavailable")
+
+    monkeypatch.setattr(d, "_warp_ip_is_blocked", explode)
+
+    assert d._warp_line_restart(member, "penalty") is False
+    assert d._warp_line_state(TAG)["penalty_restart_latched"] is False
+    assert calls["restart"] == 0

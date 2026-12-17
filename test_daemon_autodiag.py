@@ -31,7 +31,8 @@ def _func():
     # time 用真时钟（ts 由用例写成相对当前时刻），_warp 给一份最小配置。
     box: dict = {"json": json, "CFG": module_cfg, "warp_blocks": None,
                  "log": lambda *a, **k: None, "time": time,
-                 "_warp": lambda: {"h2_probe_fail_ttl_sec": 21600}}
+                 "_warp": lambda: {"h2_probe_fail_ttl_sec": 21600},
+                 "_warp_registration_paused": lambda: False}
     exec(compile(ast.Module(body=picked, type_ignores=[]), "daemon.py", "exec"),
          box)
     return box, module_cfg

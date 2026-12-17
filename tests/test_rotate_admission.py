@@ -46,7 +46,7 @@ class _FakePool:
         return {"capacity": 16, "depth": len(self.submitted), "available": 0}
 
 
-def _make_handler(monkeypatch, req=None, *, pool=None, authenticated=True):
+def _make_handler(monkeypatch, req=None, *, authenticated=True):
     """构造不绑定真实 socket 的 handler 测试替身。"""
     handler = type("HandlerStub", (), {})()
     handler.path = "/rotate"
@@ -61,9 +61,6 @@ def _make_handler(monkeypatch, req=None, *, pool=None, authenticated=True):
     handler._send = lambda code, payload: (
         handler.sent.append((code, payload)) or True
     )
-
-    if pool is not None:
-        monkeypatch.setattr(daemon, "_rotate_pool", pool)
 
     return handler
 
@@ -108,7 +105,7 @@ def _post_request(sock, token):
     sock.sendall(request)
 
 
-def test_rotate_pool_accepts_eight_running_and_eight_queued_tasks():
+def test_bounded_pool_accepts_eight_running_and_eight_queued_tasks():
     pool = daemon._BoundedPool(
         max_workers=8,
         name_prefix="test-rotate",
@@ -153,10 +150,106 @@ def test_rotate_pool_accepts_eight_running_and_eight_queued_tasks():
         pool.shutdown(wait=True)
 
 
+def test_bounded_pool_submit_after_shutdown_returns_none_without_leak():
+    """关闭时线程池已 shutdown，submit 捕获 RuntimeError 安全返回 None 且不泄漏信号量。"""
+    pool = daemon._BoundedPool(max_workers=2, name_prefix="test-shutdown", queue=4)
+    # 模拟底层 executor 已关闭但 _closed 尚未置位的竞态窗口
+    pool._executor.shutdown(wait=True)
+    assert pool.submit(lambda: "noop") is None
+    assert pool.stats()["depth"] == 0
+    assert pool.stats()["available"] == 4
+    # 再次提交依然安全返回 None
+    assert pool.submit(lambda: "noop") is None
+    assert pool.stats()["depth"] == 0
 
 
+def test_rotate_server_rejects_thirty_third_connection_and_releases_slots(
+    monkeypatch,
+    tmp_path,
+):
+    """_RotateServer 接入层硬上限 32：第 33 个连接返回 503 且退出后槽位与活跃计数全释放。"""
+    socket_path = str(tmp_path / "rotate-test.sock")
+    token = "test-token"
+    monkeypatch.setattr(daemon, "_API_TOKEN", token)
+    monkeypatch.setattr(daemon, "_slot_by_proxy_url", lambda _: None)
+    monkeypatch.setattr(daemon, "_rotate_trace_fields", lambda req, res: {})
 
+    entered = 0
+    entered_lock = threading.Lock()
+    all_entered = threading.Event()
+    release = threading.Event()
 
+    def blocking_rotate_once(*args, **kwargs):
+        nonlocal entered
+        with entered_lock:
+            entered += 1
+            if entered == 32:
+                all_entered.set()
+        assert release.wait(timeout=8)
+        return {"ok": True, "restart_required": False}
+
+    monkeypatch.setattr(daemon, "_rotate_once", blocking_rotate_once)
+
+    server = daemon._RotateServer(socket_path, daemon._RotateHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    clients = []
+    try:
+        for _ in range(32):
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(5)
+            client.connect(socket_path)
+            _post_request(client, token)
+            clients.append(client)
+
+        assert all_entered.wait(timeout=5)
+        assert daemon._rotate_active_count() == 32
+
+        # 第 33 个连接应由接入层直接返回 503，不泄漏槽位。
+        extra = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        extra.settimeout(5)
+        extra.connect(socket_path)
+        _post_request(extra, token)
+
+        head, body = _read_http_response(extra)
+        assert b"503 Service Unavailable" in head
+        overload = json.loads(body.decode("utf-8"))
+        assert overload == {
+            "ok": False,
+            "reason": "overloaded",
+            "retry_after_ms": 3000,
+        }
+        extra.close()
+
+        release.set()
+        for client in clients:
+            head, body = _read_http_response(client)
+            assert b"200" in head
+            assert json.loads(body.decode("utf-8"))["ok"] is True
+            client.close()
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if (server._request_slots._value == 32
+                    and daemon._rotate_active_count() == 0):
+                break
+            time.sleep(0.01)
+
+        assert server._request_slots._value == 32
+        assert daemon._rotate_active_count() == 0
+    finally:
+        release.set()
+        for client in clients:
+            try:
+                client.close()
+            except OSError:
+                pass
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=5)
+
+    assert not server_thread.is_alive()
 
 
 @pytest.mark.parametrize(
@@ -331,7 +424,17 @@ def test_memory_observation_proc_read_failures_do_not_raise(monkeypatch):
     assert "anon=0kB" in logs[0]
     assert "cgroup=-1kB" in logs[0]
     assert "threads=0" in logs[0]
+    assert "rotate_inflight=0" in logs[0]
 
 
+def test_memory_observation_reports_live_rotate_active_count(monkeypatch):
+    logs = []
+    monkeypatch.setattr(daemon, "_MEMORY_OBS_LAST", 0.0)
+    monkeypatch.setattr(daemon.time, "monotonic", lambda: 2000.0)
+    monkeypatch.setattr(daemon, "log", lambda message: logs.append(message))
 
+    with daemon._rotate_active_request():
+        daemon._log_memory_observation()
 
+    assert len(logs) == 1
+    assert "rotate_inflight=1" in logs[0]

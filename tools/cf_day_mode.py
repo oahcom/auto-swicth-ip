@@ -92,10 +92,27 @@ def active_units(pattern: str) -> set[str]:
     return {l.split()[0] for l in r.stdout.splitlines() if l.strip()}
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".singbox-config.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def set_default(name: str) -> None:
     """把 opencode-out 的默认值写进配置（落盘 + 运行态），失败必须抛。"""
     try:
-        c = json.loads(CONFIG.read_text())
+        orig_text = CONFIG.read_text(encoding="utf-8")
+        c = json.loads(orig_text)
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"读不到 singbox 配置 {CONFIG}：{exc}") from exc
     changed = False
@@ -104,19 +121,10 @@ def set_default(name: str) -> None:
             o["default"] = name
             changed = True
     if changed:
-        fd, tmp = tempfile.mkstemp(prefix=".singbox-config.", suffix=".tmp", dir=str(CONFIG.parent))
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(c, fh, ensure_ascii=False, indent=1)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, CONFIG)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+            _atomic_write_text(CONFIG, json.dumps(c, ensure_ascii=False, indent=1))
+        except OSError as exc:
+            raise RuntimeError(f"写入 singbox 配置 {CONFIG} 失败：{exc}") from exc
     headers = {"Content-Type": "application/json"}
     if CLASH_API_TOKEN:
         headers["Authorization"] = f"Bearer {CLASH_API_TOKEN}"
@@ -128,6 +136,13 @@ def set_default(name: str) -> None:
     try:
         urllib.request.urlopen(req, timeout=5).read()
     except OSError as exc:
+        if changed:
+            try:
+                _atomic_write_text(CONFIG, orig_text)
+            except OSError as rb_exc:
+                raise RuntimeError(
+                    f"selector {CF_SELECTOR} -> {name} 设置失败：{exc}（且回滚 {CONFIG} 失败：{rb_exc}）"
+                ) from exc
         raise RuntimeError(f"selector {CF_SELECTOR} -> {name} 设置失败：{exc}") from exc
 
 

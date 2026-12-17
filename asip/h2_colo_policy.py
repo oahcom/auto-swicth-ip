@@ -352,6 +352,48 @@ def verified_target_nodes(
     )
 
 
+def filter_preloaded_target_pools(
+    target_pools: dict[str, list[str]],
+    selector_node_sets: Iterable[Iterable[str]],
+) -> dict[str, list[str]]:
+    """Keep only Colo nodes preloaded in every H2 selector.
+
+    A block-map node is not automatically a runtime candidate: the shared
+    sing-box config may omit it because it is unavailable or not part of the
+    installed H2 channel set. Daily baselines and dynamic moves must use the
+    common selector intersection, otherwise reset can target a Colo that no
+    selector can actually reach.
+    """
+    selector_sets = [
+        {str(node) for node in nodes if node}
+        for nodes in selector_node_sets
+    ]
+    if not selector_sets:
+        return {}
+    common_nodes = set.intersection(*selector_sets)
+    result: dict[str, list[str]] = {}
+    for colo, nodes in target_pools.items():
+        available = sorted({str(node) for node in nodes if node} & common_nodes)
+        if available:
+            result[str(colo).upper()] = available
+    return result
+
+
+def can_empty_source_for_daily_reset(
+    source_colo: str,
+    moving_tag: str,
+    baseline_assignments: dict[str, str] | None,
+) -> bool:
+    """Allow reset to empty a temporary-only Colo, never a baseline home Colo."""
+    if not isinstance(baseline_assignments, dict):
+        return False
+    source = str(source_colo or "").upper()
+    return not any(
+        str(tag) != str(moving_tag) and str(colo or "").upper() == source
+        for tag, colo in baseline_assignments.items()
+    )
+
+
 def reconcile_baseline_assignments(
     tags: list[str],
     colos: list[str],
@@ -401,6 +443,7 @@ def plan_log_rebalance(
     global_ok_rate: float | None = None,
     global_min_events: int = 10,
     global_low_ok_rate: float = 0.20,
+    baseline_assignments: dict[str, str] | None = None,
 ) -> dict | None:
     """Plan one conservative H2 move from a weaker to a stronger Colo.
 
@@ -504,6 +547,14 @@ def plan_log_rebalance(
             )
         )
     ]
+    if baseline_assignments is not None:
+        source_home_tags = {
+            str(tag) for tag, colo in baseline_assignments.items()
+            if str(colo or "").upper() == str(source["colo"]).upper()
+            and str(tag) in (source.get("lines") or {})
+        }
+        if len(source_home_tags) <= 1:
+            candidates = [line for line in candidates if line["tag"] not in source_home_tags]
     if not candidates:
         return None
     line = min(

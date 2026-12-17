@@ -5,9 +5,11 @@ from asip.h2_colo_policy import (
     analyze_log_quality,
     balanced_assignment,
     build_channel_meta,
+    can_empty_source_for_daily_reset,
     channel_row_colo,
     merge_channel_probe_health,
     device_resource_pressure,
+    filter_preloaded_target_pools,
     rebalance_cooldown,
     parse_model_verdict_lines,
     plan_log_rebalance,
@@ -503,3 +505,71 @@ def test_single_channel_low_ok_ratio_triggers_local_reallocation_even_with_healt
     assert plan["trigger"] == "local_channel_degradation"
     assert plan["tag"] == "WARP-H2-LAX-1"
     assert plan["to"] == "IST"
+
+
+def test_target_pools_only_include_nodes_preloaded_in_every_selector():
+    pools = {
+        "LAX": ["lax-a", "lax-b"],
+        "IST": ["ist-a", "ist-b"],
+        "GIG": ["gig-a"],
+    }
+    selector_sets = [
+        {"lax-a", "lax-b", "ist-a"},
+        {"lax-a", "ist-a", "ist-b"},
+    ]
+    assert filter_preloaded_target_pools(pools, selector_sets) == {
+        "LAX": ["lax-a"],
+        "IST": ["ist-a"],
+    }
+    assert filter_preloaded_target_pools(pools, []) == {}
+
+
+def test_daily_reset_can_empty_only_a_temporary_colo():
+    assert can_empty_source_for_daily_reset("GIG", "moved-tag", {"moved-tag": "LAX"})
+    assert not can_empty_source_for_daily_reset(
+        "IST", "moved-tag", {"moved-tag": "LAX", "home-tag": "IST"}
+    )
+    assert not can_empty_source_for_daily_reset("IST", "moved-tag", None)
+
+
+def test_planner_preserves_the_last_baseline_home_tunnel():
+    domains = {
+        "H2:LAX": {
+            "domain": "H2", "domain_key": "H2:LAX", "colo": "LAX", "active_tunnels": 3,
+            "high_quality": False, "low_quality": True,
+            "stable_ok_tunnels": 0, "recent_ok_tunnels": 0,
+            "low_quality_tunnels": 3, "recent_quota_events": 11,
+            "recent_ok_events": 0,
+            "lines": {
+                "WARP-H2-LAX-1": {
+                    "tag": "WARP-H2-LAX-1", "low_quality": True,
+                    "recent_ok": 0, "recent_quota": 6, "day_ok": 0,
+                },
+                "WARP-H2-LAX-2": {
+                    "tag": "WARP-H2-LAX-2", "low_quality": True,
+                    "recent_ok": 0, "recent_quota": 5, "day_ok": 0,
+                },
+                "WARP-H2-LAX-3": {
+                    "tag": "WARP-H2-LAX-3", "low_quality": True,
+                    "recent_ok": 0, "recent_quota": 2, "day_ok": 0,
+                },
+            },
+        },
+        "H2:IST": {
+            "domain": "H2", "domain_key": "H2:IST", "colo": "IST", "active_tunnels": 1,
+            "high_quality": True, "low_quality": False,
+            "stable_ok_tunnels": 1, "recent_ok_tunnels": 1,
+            "low_quality_tunnels": 0, "recent_quota_events": 0,
+            "recent_ok_events": 10, "lines": {},
+        },
+    }
+    plan = plan_log_rebalance(
+        domains, time.time(), 0,
+        baseline_assignments={
+            "WARP-H2-LAX-1": "LAX",
+            "WARP-H2-LAX-2": "IST",
+            "WARP-H2-LAX-3": "IST",
+        },
+    )
+    assert plan is not None
+    assert plan["tag"] == "WARP-H2-LAX-2"

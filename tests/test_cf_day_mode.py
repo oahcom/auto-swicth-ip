@@ -34,7 +34,8 @@ def test_sctl_raises_on_nonzero(monkeypatch):
 
 def test_selector_failure_is_not_swallowed(monkeypatch, tmp_path):
     cfg = tmp_path / "singbox-config.json"
-    cfg.write_text(json.dumps({"outbounds": [{"tag": mod.CF_SELECTOR, "default": "old"}]}))
+    orig = json.dumps({"outbounds": [{"tag": mod.CF_SELECTOR, "default": "old"}]}, indent=2) + "\n"
+    cfg.write_text(orig, encoding="utf-8")
     monkeypatch.setattr(mod, "CONFIG", cfg)
 
     def boom(*a, **kw):
@@ -42,6 +43,8 @@ def test_selector_failure_is_not_swallowed(monkeypatch, tmp_path):
     monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
     with pytest.raises(RuntimeError):
         mod.set_default("proxy")
+    # Clash API 失败时，singbox-config.json 必须无损回滚回原内容。
+    assert cfg.read_text(encoding="utf-8") == orig
 
 
 def test_no_token_literal_in_source():

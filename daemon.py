@@ -62,8 +62,10 @@ from asip.h2_colo_policy import (
     analyze_log_quality as _analyze_h2_log_quality,
     balanced_assignment as _balanced_h2_assignment,
     build_channel_meta as _build_h2_channel_meta,
+    can_empty_source_for_daily_reset as _can_empty_h2_source_for_daily_reset,
     channel_row_colo as _h2_policy_row_colo,
     device_resource_pressure as _h2_device_resource_pressure,
+    filter_preloaded_target_pools as _filter_h2_preloaded_target_pools,
     parse_model_verdict_lines as _parse_h2_model_verdict_lines,
     merge_channel_probe_health as _merge_h2_probe_health,
     plan_log_rebalance as _plan_h2_log_rebalance,
@@ -1706,7 +1708,11 @@ class _BoundedPool:
             with self._state_lock:
                 if self._closed:
                     return None
-                f = self._executor.submit(fn, *args, **kwargs)
+                try:
+                    f = self._executor.submit(fn, *args, **kwargs)
+                except RuntimeError:
+                    self._closed = True
+                    return None
                 submitted = True
             f.add_done_callback(lambda _: self._sem.release())
             return f
@@ -1744,13 +1750,6 @@ class _BoundedPool:
 # 覆盖节点数而不是 worker 数的倍数。256 对当前 160 条订阅节点留了余量。
 _health_pool = _BoundedPool(max_workers=16, name_prefix="health", queue=256)
 _io_pool = _BoundedPool(max_workers=8, name_prefix="io")
-
-# /rotate 最多 8 个并行换线任务，最多 16 个在途任务
-_rotate_pool = _BoundedPool(
-    max_workers=8,
-    name_prefix="rotate",
-    queue=16,
-)
 
 # WARP 探测硬上限，配置只能进一步降低
 _WARP_PROBE_CONCURRENCY_MAX = 32
@@ -1810,6 +1809,11 @@ def _rotate_active_exit() -> None:
         _ROTATE_ACTIVE_COUNT = max(0, _ROTATE_ACTIVE_COUNT - 1)
         if _ROTATE_ACTIVE_COUNT == 0:
             _ROTATE_DRAIN_EVENT.set()
+
+
+def _rotate_active_count() -> int:
+    with _ROTATE_ACTIVE_LOCK:
+        return _ROTATE_ACTIVE_COUNT
 
 
 @contextlib.contextmanager
@@ -4320,6 +4324,8 @@ _LINE_DEFAULTS = {
     # 与上面的惩罚期连续重启熔断分开：那个按 100 次阈值判断重启后仍不可用，
     # 这个只判断重启动作有没有拿到出口地址。同样必须进本表才活得过分号。
     "futile_restart_streak": 0,
+    # 无地址设备自动重注册的最近一次执行时刻（6h 单线冷却持久化，防被 _save_warp_line_state 覆写）。
+    "last_reregister_ts": 0.0,
 }
 
 # 渠道锁到期还原的节流时刻（主循环每分钟对账一次）。
@@ -4488,7 +4494,7 @@ def _load_warp_line_state() -> None:
             # ValueError，锁的线永远还原不了。
             for _k in ("ban_hold_until", "ban_hold_ready", "ban_noaddr_since",
                        "restart_ts", "last_ok_ts", "next_restart_ts",
-                       "next_probe_ts", "ip_ts"):
+                       "next_probe_ts", "ip_ts", "last_reregister_ts"):
                 if not isinstance(st.get(_k), (int, float)) or isinstance(st.get(_k), bool):
                     st[_k] = 0.0
             if st.get("ban_hold_home") is not None and not isinstance(st.get("ban_hold_home"), str):
@@ -5489,6 +5495,7 @@ def _h2_policy_apply_move(
     *,
     daily_reset: bool = False,
     expected_current_colo: str | None = None,
+    baseline_assignments: dict[str, str] | None = None,
 ) -> bool:
     """Selector-only H2 Colo move + atomic ledger update; no tunnel/unit restart."""
     import copy
@@ -5524,7 +5531,20 @@ def _h2_policy_apply_move(
                 return parts[2].upper() if len(parts) > 3 else ""
             source_rows = sum(1 for candidate in rows if _ledger_colo(candidate) == current_colo)
             if source_rows <= 1:
-                return False
+                if not daily_reset or not _can_empty_h2_source_for_daily_reset(
+                        current_colo, tag, baseline_assignments):
+                    return False
+            if not daily_reset and isinstance(baseline_assignments, dict):
+                source_home_rows = [
+                    candidate for candidate in rows
+                    if _ledger_colo(candidate) == current_colo
+                    and str(baseline_assignments.get(
+                        str(candidate.get("member_tag") or candidate.get("channel") or ""), ""
+                    )).upper() == current_colo
+                ]
+                if (str(baseline_assignments.get(tag) or "").upper() == current_colo
+                        and len(source_home_rows) <= 1):
+                    return False
             old_row = copy.deepcopy(row)
             member = _warp_member(tag)
             if not member or member.get("kind") != "h2":
@@ -5702,6 +5722,24 @@ def _run_h2_colo_rebalance() -> bool:
     except Exception as exc:
         log(f"⚠ H2 colo 读取 selector 失败，本轮保持原配置：{exc}")
         return False
+    expected_selector_tags = {
+        str(member.get("tag") or "") for member in h2_members if member.get("tag")
+    }
+    missing_selector_tags = expected_selector_tags - set(selectors)
+    if not expected_selector_tags or missing_selector_tags:
+        log(
+            f"⚠ H2 colo selector 快照不完整：缺 {len(missing_selector_tags)} 条；"
+            "本轮不建立基线、不迁移、不执行 08:00 回归"
+        )
+        return False
+    target_pools = _filter_h2_preloaded_target_pools(
+        target_pools,
+        [selectors[tag].get("nodes") or set() for tag in sorted(expected_selector_tags)],
+    )
+    node_colo = {node: colo for colo, nodes in target_pools.items() for node in nodes}
+    if not target_pools:
+        log("⚠ H2 colo 没有所有 selector 共同预载的目标节点；本轮 fail closed")
+        return False
 
     state_exists = os.path.exists(_H2_COLO_REBALANCE_STATE)
     raw_state = _h2_policy_read_json(_H2_COLO_REBALANCE_STATE, None)
@@ -5828,7 +5866,8 @@ def _run_h2_colo_rebalance() -> bool:
             old_colo = _h2_policy_row_colo(row)
             if _h2_policy_apply_move(
                     tag, baseline[tag], baseline[tag], node, target_pool,
-                    old_node, now, daily_reset=True, expected_current_colo=old_colo):
+                    old_node, now, daily_reset=True, expected_current_colo=old_colo,
+                    baseline_assignments=baseline):
                 selected_counts[old_node] = max(0, selected_counts.get(old_node, 1) - 1)
                 selected_counts[node] = selected_counts.get(node, 0) + 1
                 moved += 1
@@ -5878,6 +5917,7 @@ def _run_h2_colo_rebalance() -> bool:
         cooldown_sec=effective_cooldown,
         global_min_events=global_min_events,
         global_low_ok_rate=global_low_ok_rate,
+        baseline_assignments=baseline,
     )
     if not plan:
         if now - float(state.get("last_status_log_ts") or 0.0) >= 1800:
@@ -5943,6 +5983,7 @@ def _run_h2_colo_rebalance() -> bool:
     if _h2_policy_apply_move(
         tag, plan["to"], baseline.get(tag, plan["from"]), node,
         target_pool, old_node, now, expected_current_colo=plan["from"],
+        baseline_assignments=baseline,
     ):
         state["last_move_ts"] = now
         history = list(state.get("history") or [])
@@ -7553,10 +7594,16 @@ def _warp_line_restart(member: dict, reason: str,
             # 若当前已无出口 IP（例如重启未拿到地址或 daemon 启动清掉了陈旧 IP），
             # 必须清闩放行，避免该线永久死锁无法重启。
             if not isinstance(penalty_ip, str) or not penalty_ip.strip():
+                cleared_latch = False
                 with _WARP_LINE_CV:
                     _st = _warp_line_state_locked(tag)
-                    if not (_st.get("ip") or "").strip():
-                        _st["penalty_restart_latched"] = False
+                    cur_ip = _st.get("ip")
+                    if not isinstance(cur_ip, str) or not cur_ip.strip():
+                        if _st.get("penalty_restart_latched"):
+                            _st["penalty_restart_latched"] = False
+                            cleared_latch = True
+                if cleared_latch:
+                    _save_warp_line_state()
             else:
                 try:
                     penalty_blocked = _warp_ip_is_blocked(penalty_ip, time.time())
@@ -7608,6 +7655,7 @@ def _warp_line_restart(member: dict, reason: str,
                 log(f"  ⚠ {tag} 惩罚状态检查异常: {e}")
                 penalty_blocked = None
 
+    cleared_stage2_latch = False
     with _WARP_LINE_CV:
         st = _warp_line_state_locked(tag)
 
@@ -7623,21 +7671,26 @@ def _warp_line_restart(member: dict, reason: str,
                 return False
 
             if not isinstance(current_ip, str) or not current_ip.strip():
+                # 与阶段一对齐：无有效出口 IP 时清闩放行，不永久死锁拦截
                 if current_latched:
-                    return False
+                    st["penalty_restart_latched"] = False
+                    cleared_stage2_latch = True
             elif penalty_blocked is None:
-                if current_latched:
-                    return False
+                # 惩罚状态查询异常：无论是否已有闩锁均安全 fail-closed，不误清现有闩锁
+                return False
             elif current_latched and penalty_blocked:
                 # 同一 IP 仍处于惩罚期，之前已经为它重启过
                 return False
             elif current_latched and not penalty_blocked:
                 st["penalty_restart_latched"] = False
+                cleared_stage2_latch = True
             elif not current_latched and penalty_blocked:
                 # 当前惩罚期内允许的第一次重启；失败也保留闩锁
                 st["penalty_restart_latched"] = True
 
         st["warming"] = True
+    if cleared_stage2_latch:
+        _save_warp_line_state()
     got_slot = False
     try:
         busy = warp_line_busy(tag, _ERROR_PATH_BUSY_WINDOW_SEC)
@@ -8176,7 +8229,7 @@ def _log_memory_observation() -> None:
         pass
 
     try:
-        rotate_depth = _rotate_pool.stats()["depth"]
+        rotate_depth = _rotate_active_count()
     except Exception:
         rotate_depth = -1
 
@@ -13425,36 +13478,20 @@ def _reregister_noaddr_devices() -> None:
         return
     now = time.time()
     threshold = 30 * 60  # 30 分钟
-    # Honour the same path override as the state loader/saver. Hard-coding the
-    # production path bypassed test isolation and could mutate live state from
-    # refresh_subscription background work.
-    state_path = _warp_line_state_path()
-    try:
-        with open(state_path) as f:
-            state = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return
-    lines = state.get("lines", {})
-    if not lines:
-        return
-
     # 找出无地址超 30 分钟的线（附 6h 单线冷却 + 每轮最多 2 台上限，避免把上游/DNS 故障当账号问题狂注册）
     rereg_cooldown = 6 * 3600
     victims = []
-    for tag, st in lines.items():
-        if not isinstance(st, dict):
-            continue
-        since = float(st.get("ban_noaddr_since") or 0)
-        last_rereg = float(st.get("last_reregister_ts") or 0)
-        if since and (now - since) > threshold and (now - last_rereg) > rereg_cooldown:
-            victims.append((tag, st, (now - since) / 60.0))
+    with _WARP_LINE_CV:
+        for tag, st in _WARP_LINE_STATE.items():
+            if not isinstance(st, dict):
+                continue
+            since = float(st.get("ban_noaddr_since") or 0)
+            last_rereg = float(st.get("last_reregister_ts") or 0)
+            if since and (now - since) > threshold and (now - last_rereg) > rereg_cooldown:
+                victims.append((tag, (now - since) / 60.0))
 
     if not victims:
         return
-
-    import re as _re
-    proj = _PROJECT
-    usque_bin = os.path.join(proj, ".warp", "usque", "usque")
 
     _TRANSPORT_ERR_MARKERS = (
         "connection reset by peer",
@@ -13466,19 +13503,17 @@ def _reregister_noaddr_devices() -> None:
         "context deadline exceeded",
         "network is unreachable",
     )
-    _CRED_ERR_MARKERS = (
-        "401",
-        "403",
-        "unauthorized",
-        "forbidden",
-        "revoked",
-        "invalid token",
-        "socks closed during negotiation",
+    _CRED_ERR_RE = _re.compile(
+        r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s+code)?|code|error|err)\s*[:=]?\s*(?:401|403)\b"
+        r"|\b(?:401\s+unauthorized|403\s+forbidden)\b"
+        r"|\b(?:unauthorized|forbidden|revoked|invalid\s+token)\b"
+        r"|socks\s+closed\s+during\s+negotiation)"
     )
 
     attempted = 0
     skipped_non_cred = 0
-    for tag, st, age_min in victims:
+    state_dirty = False
+    for tag, age_min in victims:
         if attempted >= 2:
             break
         # 从 tag 提取序号（如 WARP-H2-SLC-14 → usque-h2-14）
@@ -13498,7 +13533,7 @@ def _reregister_noaddr_devices() -> None:
         except (OSError, subprocess.TimeoutExpired):
             skipped_non_cred += 1
             continue
-        if any(mk in jlog for mk in _TRANSPORT_ERR_MARKERS) or not any(mk in jlog for mk in _CRED_ERR_MARKERS):
+        if any(mk in jlog for mk in _TRANSPORT_ERR_MARKERS) or not _CRED_ERR_RE.search(jlog):
             skipped_non_cred += 1
             continue
 
@@ -13519,14 +13554,19 @@ def _reregister_noaddr_devices() -> None:
             continue
 
         attempted += 1
-        st["last_reregister_ts"] = now
+        with _WARP_LINE_CV:
+            _warp_line_state_locked(tag)["last_reregister_ts"] = now
+        state_dirty = True
+        _save_warp_line_state(force=True)
         log(f"  ↻ 重注册 {tag}（无地址 {age_min:.0f}min，已核实凭据错误）→ {wd}")
 
         # 1. 备份旧配置
+        backup_path = config + ".bak-" + str(int(now))
         try:
-            os.rename(config, config + ".bak-" + str(int(now)))
-        except OSError:
-            pass
+            os.rename(config, backup_path)
+        except OSError as e:
+            log(f"    ✗ 备份配置失败，跳过重注册: {e}")
+            continue
 
         # 2. 重新注册
         try:
@@ -13540,15 +13580,21 @@ def _reregister_noaddr_devices() -> None:
             if r.returncode != 0:
                 log(f"    ✗ 注册失败: {(r.stderr or '')[:80]}")
                 # 还原旧配置
-                try:
-                    os.rename(config + ".bak-" + str(int(now)), config)
-                except OSError:
-                    pass
+                if os.path.exists(backup_path):
+                    try:
+                        os.replace(backup_path, config)
+                    except OSError as restore_err:
+                        log(f"    ✗ 还原旧配置失败: {restore_err}")
                 continue
             os.chmod(config, 0o600)
             log(f"    ✓ 注册成功")
         except (OSError, subprocess.TimeoutExpired) as e:
             log(f"    ✗ 注册异常: {e}")
+            if os.path.exists(backup_path):
+                try:
+                    os.replace(backup_path, config)
+                except OSError as restore_err:
+                    log(f"    ✗ 还原旧配置失败: {restore_err}")
             continue
 
         # 3. 重启 usque 单元
@@ -13560,15 +13606,16 @@ def _reregister_noaddr_devices() -> None:
             log(f"    ✗ 重启失败")
 
         # 4. 清除 noaddr 状态
-        st["ban_noaddr_since"] = 0.0
-        st["stop_probe"] = False
+        with _WARP_LINE_CV:
+            _st = _warp_line_state_locked(tag)
+            _st["ban_noaddr_since"] = 0.0
+            _st["stop_probe"] = False
+        state_dirty = True
 
-    # 写回状态
-    try:
-        with open(state_path, "w") as f:
-            json.dump(state, f, indent=2)
-    except OSError:
-        pass
+    if skipped_non_cred:
+        log(f"  · 无地址设备重注册跳过 {skipped_non_cred} 条（skipped_non_cred={skipped_non_cred}，非凭据错误或存在传输层故障）")
+    if state_dirty:
+        _save_warp_line_state(force=True)
 
 
 def _run_h2_sync() -> None:
@@ -18146,13 +18193,41 @@ def _proxy_gate_keeper() -> None:
 class _RotateServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 64
+    _MAX_REQUEST_SLOTS = 32
+
+    def __init__(self, *args, **kwargs):
+        self._request_slots = threading.BoundedSemaphore(self._MAX_REQUEST_SLOTS)
+        super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
+        if not self._request_slots.acquire(blocking=False):
+            try:
+                body = json.dumps({
+                    "ok": False,
+                    "reason": "overloaded",
+                    "retry_after_ms": 3000,
+                }).encode("utf-8")
+                response = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"\r\n"
+                    + body
+                )
+                request.sendall(response)
+            except Exception:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+
         _rotate_active_enter()
         try:
             socketserver.ThreadingMixIn.process_request(self, request, client_address)
         except BaseException:
             _rotate_active_exit()
+            self._request_slots.release()
             raise
 
     def process_request_thread(self, request, client_address):
@@ -18160,6 +18235,7 @@ class _RotateServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             socketserver.ThreadingMixIn.process_request_thread(self, request, client_address)
         finally:
             _rotate_active_exit()
+            self._request_slots.release()
 
 
 def _start_rotate_server() -> None:

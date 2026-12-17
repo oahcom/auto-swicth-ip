@@ -111,6 +111,7 @@ LINE_STATE_FIELDS = frozenset({
     "penalty_restart_streak", "penalty_restart_latched",
     "ip_stuck_until", "restart_ip_hist",
     "futile_restart_streak",
+    "last_reregister_ts",
 })
 
 # 出口 IP 台账的字段全集（live 38,386 行实测：这些就是全部出现过的键）。
