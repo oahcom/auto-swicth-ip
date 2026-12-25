@@ -851,3 +851,96 @@ def test_display_name_only_drops_status_placeholders():
     for info in ("剩余流量：59.98 GB", "套餐到期：2026-12-03",
                  "距离下次重置剩余：29 天", "官网：etcloud.one", ""):
         assert ps.display_name(info) == ""
+
+
+def test_anytls_clash_proxy_to_url_roundtrip():
+    proxy = {
+        "name": "HK-G1",
+        "type": "anytls",
+        "server": "hk-aws-122.acczzz.com",
+        "port": 443,
+        "password": "secret+pw/1=",
+        "sni": "hk-aws-122.hi2026.net",
+        "skip-cert-verify": True,
+        "client-fingerprint": "firefox",
+        "alpn": ["h2", "http/1.1"],
+    }
+    url = ps._clash_proxy_to_url(proxy)
+    assert url is not None and url.startswith("anytls://")
+    parsed = ps.parse_anytls(url)
+    assert parsed["type"] == "anytls"
+    assert parsed["server"] == "hk-aws-122.acczzz.com"
+    assert parsed["server_port"] == 443
+    assert parsed["password"] == "secret+pw/1="
+    assert parsed["tls"]["server_name"] == "hk-aws-122.hi2026.net"
+    assert parsed["tls"]["insecure"] is True
+    assert parsed["tls"]["utls"]["fingerprint"] == "firefox"
+    assert parsed["tls"]["alpn"] == ["h2", "http/1.1"]
+
+
+def test_fetch_raw_okz_ua_and_retry_on_500_504(monkeypatch):
+    from asip.http import HttpResult
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append((url, kwargs.get("headers")))
+        if len(calls) == 1:
+            return HttpResult(status=504, text="gateway timeout")
+        if len(calls) == 2:
+            return HttpResult(status=500, text="server error")
+        return HttpResult(status=200, text="proxies: []")
+
+    monkeypatch.setattr(ps, "request_json", fake_request)
+    monkeypatch.setattr(ps.time, "sleep", lambda _: None)
+    body = ps._fetch_raw("https://s-dywrwizazu.cn-shanghai.fcapp.run/okz/sub?token=test")
+    assert body == "proxies: []"
+    assert len(calls) == 3
+    assert all(h == {"User-Agent": "clash.meta/1.18"} for _, h in calls)
+
+
+def test_resolve_airport_predefined_hosts_offline_fallback(monkeypatch):
+    import config as cfg_mod
+
+    def fail_urlopen(*args, **kwargs):
+        raise OSError("offline")
+
+    def fail_getaddrinfo(*args, **kwargs):
+        raise OSError("dns down")
+
+    monkeypatch.setattr(cfg_mod.urllib.request, "urlopen", fail_urlopen)
+    monkeypatch.setattr(cfg_mod.socket, "getaddrinfo", fail_getaddrinfo)
+    pre = cfg_mod.resolve_airport_predefined_hosts()
+    assert pre["hao.juhazf.cn"] == ["103.26.8.231"]
+    for host in cfg_mod.AIRPORT_FRONT_HOSTS:
+        assert pre[host] == ["16.76.161.57"]
+
+
+def test_make_config_airport_dns_hosts_and_outbound_resolvers(monkeypatch):
+    import config as cfg_mod
+    monkeypatch.setattr(
+        cfg_mod,
+        "resolve_airport_predefined_hosts",
+        lambda: {"hao.juhazf.cn": ["103.26.8.231"], "cn.bing.com": ["16.76.161.57"]},
+    )
+    nodes = [
+        {"type": "anytls", "tag": "cn.bing.com:443-any", "server": "cn.bing.com",
+         "server_port": 443, "password": "x", "domain_resolver": "dns-airport"},
+        {"type": "anytls", "tag": "us.bing.com:443-any", "server": "us.bing.com",
+         "server_port": 443, "password": "x"},
+        {"type": "anytls", "tag": "bili:443-any", "server": "Bilibili-image-cdn.juhazf.cn",
+         "server_port": 443, "password": "x"},
+        {"type": "anytls", "tag": "jp-aws-110.acczzz.com:443-any",
+         "server": "jp-aws-110.acczzz.com", "server_port": 443, "password": "x"},
+    ]
+    cfg = ps.make_config(nodes, listen_port=7890, clash_port=9090)
+    servers = {s["tag"]: s for s in cfg["dns"]["servers"]}
+    assert servers["dns-airport-hosts"]["type"] == "hosts"
+    assert servers["dns-airport-hosts"]["predefined"]["hao.juhazf.cn"] == ["103.26.8.231"]
+    assert servers["dns-airport"]["server"] == "hao.juhazf.cn"
+    assert servers["dns-airport"]["path"] == "/inst"
+    assert servers["dns-airport"]["domain_resolver"] == "dns-airport-hosts"
+    obs = {o["tag"]: o for o in cfg["outbounds"] if o.get("server")}
+    assert obs["cn.bing.com:443-any"]["domain_resolver"] == "dns-airport-hosts"
+    assert obs["us.bing.com:443-any"]["domain_resolver"] == "dns-airport-hosts"
+    assert obs["bili:443-any"]["domain_resolver"] == "dns-airport-hosts"
+    assert obs["jp-aws-110.acczzz.com:443-any"]["domain_resolver"] == "dns-airport"

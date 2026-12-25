@@ -119,27 +119,38 @@ def _raw_body(result) -> str:
     return result.text or ""
 
 
-def _fetch_raw(url: str) -> str:
-    """抓订阅正文。默认 UA 被拒时用 clash-verge UA 重试一次。
+def _is_okz_url(url: str) -> bool:
+    u = str(url or "").lower()
+    return "okz" in u or "fcapp.run" in u
 
-    WHY 重试而不是继续按域名特判：2026-11-04 实测 etcloud 系订阅源默认 UA
-    直接 503，带 `clash-verge/1.0` 才返回内容。按域名加 UA 的旧写法只能覆盖
-    已知机场，新源要么改代码要么插不进来 —— 而 503/403 恰恰是"这个源按 UA
-    决定给不给"的典型症状，重试一次的成本远低于让人回来改代码。
-    okz 这类默认 UA 正常的源不会走到重试，行为不变。
+
+def _fetch_raw(url: str) -> str:
+    """抓订阅正文。OKZ/fcapp.run 用 clash.meta/1.18 且在 500/504 时重试。
+
+    默认 UA 被拒时用 clash-verge UA 重试一次（2026-11-04 etcloud 实测）。
     """
-    headers = {"User-Agent": "clash-verge/1.0"} if "dasho" in url else {}
-    result = request_json("GET", url, timeout=30, headers=headers,
-                          text_limit=None)
-    # 只在**服务器答了**时才换 UA 重试：status=None 是连不上/DNS 超时，换个 UA
-    # 不会让死源复活，重试只会把单源失败耗时从 30s 翻到 60s（实测该用例因此
-    # 撞上 60s 超时）。
-    if not result.ok and not headers and result.status is not None:
-        retry = request_json("GET", url, timeout=30,
-                             headers={"User-Agent": "clash-verge/1.0"},
-                             text_limit=None)
-        if retry.ok:
-            return _raw_body(retry)
+    if _is_okz_url(url):
+        headers = {"User-Agent": "clash.meta/1.18"}
+        result = None
+        for attempt in range(4):
+            result = request_json("GET", url, timeout=30, headers=headers,
+                                  text_limit=None)
+            if result.ok or result.status not in (500, 504):
+                break
+            if attempt < 3:
+                time.sleep(1)
+    else:
+        headers = {"User-Agent": "clash-verge/1.0"} if "dasho" in url else {}
+        result = request_json("GET", url, timeout=30, headers=headers,
+                              text_limit=None)
+        # 只在**服务器答了**时才换 UA 重试：status=None 是连不上/DNS 超时，换个 UA
+        # 不会让死源复活，重试只会把单源失败耗时从 30s 翻到 60s。
+        if not result.ok and not headers and result.status is not None:
+            retry = request_json("GET", url, timeout=30,
+                                 headers={"User-Agent": "clash-verge/1.0"},
+                                 text_limit=None)
+            if retry.ok:
+                return _raw_body(retry)
     if not result.ok:
         # 与 raise_for_status 等价：传输失败单独说明，非 2xx 带上状态码。
         if result.status is None:
@@ -413,6 +424,25 @@ def _clash_proxy_to_url(proxy: dict) -> str | None:
         else:
             return f"ss://{userinfo}@{server}:{port}#{urllib.parse.quote(name)}"
 
+    elif ptype == "anytls":
+        password = urllib.parse.quote(str(proxy.get("password", "")), safe="")
+        sni = proxy.get("sni") or proxy.get("servername") or server
+        insecure = bool(proxy.get("skip-cert-verify", False))
+        fp = proxy.get("client-fingerprint") or "chrome"
+        alpn = proxy.get("alpn")
+        params: list[tuple[str, str]] = [("insecure", "1" if insecure else "0")]
+        if sni:
+            params.append(("sni", str(sni)))
+        if fp:
+            params.append(("fp", str(fp)))
+        if alpn:
+            alpn_str = (",".join(str(a) for a in alpn if a)
+                        if isinstance(alpn, (list, tuple)) else str(alpn))
+            if alpn_str:
+                params.append(("alpn", alpn_str))
+        q = urllib.parse.urlencode(params)
+        return f"anytls://{password}@{server}:{port}?{q}#{urllib.parse.quote(name)}"
+
     return None
 
 # ============= 节点解析 =============
@@ -464,18 +494,22 @@ def parse_anytls(url: str) -> dict:
     u = urllib.parse.urlparse(url)
     p = urllib.parse.parse_qs(u.query)
     insecure = p.get("insecure", ["0"])[0] == "1"
+    tls = {
+        "enabled": True,
+        "server_name": p.get("sni", [u.hostname])[0] or u.hostname,
+        "insecure": insecure,
+        "utls": {"enabled": True, "fingerprint": p.get("fp", ["chrome"])[0] or "chrome"},
+    }
+    alpn = _tls_alpn(p)
+    if alpn:
+        tls["alpn"] = alpn
     return {
         "type": "anytls",
         "tag": _tag_for(u, "any"),
         "server": u.hostname,
         "server_port": u.port,
         "password": urllib.parse.unquote(u.username) if u.username else "",
-        "tls": {
-            "enabled": True,
-            "server_name": p.get("sni", [u.hostname])[0] or u.hostname,
-            "insecure": insecure,
-            "utls": {"enabled": True, "fingerprint": "chrome"},
-        },
+        "tls": tls,
     }
 
 # sing-box 接受这些 transport；显式 "tcp" 是非法值（会导致启动 FATAL），
@@ -1037,9 +1071,13 @@ def make_config(nodes: list[dict], listen_port: int = 0,
     # 后者是系统 DNS，`cn.bing.com` 会被解到真 Bing（202.89.233.x），握手时
     # 证书是 Microsoft 的而不是 `*.okzdns.com`，报 `not tw-mik-55.okzdns.com`。
     # 2026-11-01 实测：补上后 119 个节点从全不通变成可连（对照实验见 TEST_PLAN v1.57）。
+    _front_outbound_hosts = ("cn.bing.com", "us.bing.com", "bilibili-image-cdn.juhazf.cn")
     for o in outbounds:
         srv = str(o.get("server") or "")
-        if any(srv.endswith(s) for s in AIRPORT_DNS_SUFFIXES):
+        srv_lower = srv.lower()
+        if srv_lower in _front_outbound_hosts:
+            o["domain_resolver"] = config.AIRPORT_DNS_HOSTS_TAG
+        elif any(srv_lower.endswith(s) for s in AIRPORT_DNS_SUFFIXES):
             o.setdefault("domain_resolver", AIRPORT_DNS_TAG)
 
     # 沉睡池：出站全留着（参数、tag、订阅里的原样都在），但**池子成员按实测进出**。
@@ -1146,11 +1184,16 @@ def make_config(nodes: list[dict], listen_port: int = 0,
         "dns": {
             "servers": [
                 {"type": "https", "tag": "dns-opencode", "server": "223.5.5.5"},
+                {
+                    "type": "hosts",
+                    "tag": config.AIRPORT_DNS_HOSTS_TAG,
+                    "predefined": config.resolve_airport_predefined_hosts(),
+                },
                 # 机场 DoH：只用来解析节点自己的域名（见 AIRPORT_DNS_SUFFIXES）。
-                # domain_resolver 必须指向 dns-default —— 它自己的 host 名
-                # 只能靠系统 DNS 解，指回自己会 circular（实测 FATAL）。
-                {"type": "https", "tag": AIRPORT_DNS_TAG, "server": "custom.juhazf.cn",
-                 "path": "/inst", "domain_resolver": "dns-default"},
+                # domain_resolver 指向 dns-airport-hosts —— hao.juhazf.cn 由 doh.pub/兜底 IP
+                # 预解析，指回自己会 circular（实测 FATAL）。
+                {"type": "https", "tag": AIRPORT_DNS_TAG, "server": config.AIRPORT_DNS_HOST,
+                 "path": config.AIRPORT_DNS_PATH, "domain_resolver": config.AIRPORT_DNS_HOSTS_TAG},
                 {"type": "local", "tag": "dns-default"},
             ],
             "rules": [

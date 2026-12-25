@@ -4,10 +4,15 @@ Shared configuration for auto-switch-ip.
 daemon.py imports from this module.
 """
 
+import ipaddress
+import json
 import os
 import pwd
+import socket
 import sys
 import time
+import urllib.parse
+import urllib.request
 
 # ============= 路径解析 =============
 # 项目内文件一律相对本文件定位（clone 到任何目录都能跑）；项目外的（9router、
@@ -1227,10 +1232,81 @@ SUBSCRIPTION_KEYS = ("okz", "hd23n", "dasho", "dasho_alt")
 # 都是这个死法（`us.bing.com`、`hk-aws-*.acczzz.com`、`unamecf*`）。
 AIRPORT_DNS_SUFFIXES = ("okzdns.com", "juhazf.cn", "hi2026.net", "acczzz.com",
                         "bing.com")
-AIRPORT_DNS_URL = "https://custom.juhazf.cn/inst"
+AIRPORT_DNS_URL = "https://hao.juhazf.cn/inst"
 AIRPORT_DNS_TAG = "dns-airport"
-AIRPORT_DNS_HOST = "custom.juhazf.cn"
+AIRPORT_DNS_HOST = "hao.juhazf.cn"
 AIRPORT_DNS_PATH = "/inst"
+AIRPORT_DNS_HOSTS_TAG = "dns-airport-hosts"
+AIRPORT_DNS_FALLBACK_IP = "103.26.8.231"
+AIRPORT_FRONT_DOMAIN = "aws-1.okzdns.com"
+AIRPORT_FRONT_FALLBACK_IP = "16.76.161.57"
+AIRPORT_FRONT_HOSTS = (
+    "cn.bing.com",
+    "us.bing.com",
+    "asia.juhazf.cn",
+    "us.juhazf.cn",
+    "bilibili-image-cdn.juhazf.cn",
+    "Bilibili-image-cdn.juhazf.cn",
+)
+
+
+def _valid_ipv4(addr: str) -> str | None:
+    try:
+        return str(ipaddress.IPv4Address(str(addr).strip()))
+    except ValueError:
+        return None
+
+
+def _resolve_doh_pub_ipv4(domain: str, timeout: float = 4.0) -> list[str]:
+    ips: list[str] = []
+    try:
+        url = (
+            "https://doh.pub/resolve?name="
+            f"{urllib.parse.quote(domain)}&type=1"
+        )
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        for ans in payload.get("Answer") or []:
+            if not isinstance(ans, dict) or ans.get("type") != 1:
+                continue
+            ip = _valid_ipv4(ans.get("data", ""))
+            if ip and ip not in ips:
+                ips.append(ip)
+    except Exception:
+        return []
+    return ips
+
+
+def _resolve_system_ipv4(domain: str) -> list[str]:
+    ips: list[str] = []
+    try:
+        infos = socket.getaddrinfo(domain, 443, socket.AF_INET)
+        for info in infos:
+            ip = _valid_ipv4(info[4][0])
+            if ip and ip not in ips:
+                ips.append(ip)
+    except Exception:
+        return []
+    return ips
+
+
+def resolve_airport_predefined_hosts() -> dict[str, list[str]]:
+    """Resolve OKZ DoH host and front domain for sing-box hosts DNS server."""
+    dns_ips = (
+        _resolve_doh_pub_ipv4(AIRPORT_DNS_HOST, timeout=4.0)
+        or _resolve_system_ipv4(AIRPORT_DNS_HOST)
+        or [AIRPORT_DNS_FALLBACK_IP]
+    )
+    front_ips = (
+        _resolve_system_ipv4(AIRPORT_FRONT_DOMAIN)
+        or _resolve_doh_pub_ipv4(AIRPORT_FRONT_DOMAIN, timeout=4.0)
+        or [AIRPORT_FRONT_FALLBACK_IP]
+    )
+    predefined: dict[str, list[str]] = {AIRPORT_DNS_HOST: list(dns_ips)}
+    for host in AIRPORT_FRONT_HOSTS:
+        predefined[host] = list(front_ips)
+    return predefined
 
 
 def needs_airport_dns(server: str | None) -> bool:
