@@ -358,16 +358,36 @@ def test_dirty_ip_is_never_probed(monkeypatch):
     assert daemon._PROBE_LAST_VERDICT["W2"] == "blocked"
 
 
-def test_restart_to_another_banned_ip_parks_until_unban(monkeypatch):
-    """重启换到的地址若也在惩罚期，照样停探到解禁——判据是台账，不是「同址」。"""
+def test_restart_to_another_ip_does_not_inherit_old_ip_ban(monkeypatch):
+    """旧 IP 在惩罚期、重启换到的新 IP 未被封时，新 IP 不得继承旧 IP 惩罚期。"""
     _stub_restart(monkeypatch, "2.2.2.2")
     now = time.time()
     with daemon._WARP_LINE_CV:
         daemon._warp_line_state_locked("W2").update(
             ip="1.1.1.1", next_probe_ts=now + 5, last_verdict="err")
     monkeypatch.setattr(daemon, "_invalidate_warp_line_ip", lambda tag: None)
-    monkeypatch.setattr(daemon, "_line_block_remaining",
-                        lambda ip, ts: 3600.0)
+    monkeypatch.setattr(
+        daemon, "_line_block_remaining",
+        lambda ip, ts: 3600.0 if ip == "1.1.1.1" else 0.0,
+    )
+    assert daemon._warp_line_restart(_member(), "test") is True
+    st = daemon._warp_line_state("W2")
+    assert st["ip"] == "2.2.2.2"
+    assert st["next_probe_ts"] < now + 10
+
+
+def test_restart_to_another_banned_ip_parks_until_unban(monkeypatch):
+    """旧 IP 未被封、重启换到的新 IP 在惩罚期时，按新 IP 惩罚期停探到解禁。"""
+    _stub_restart(monkeypatch, "2.2.2.2")
+    now = time.time()
+    with daemon._WARP_LINE_CV:
+        daemon._warp_line_state_locked("W2").update(
+            ip="1.1.1.1", next_probe_ts=now + 5, last_verdict="err")
+    monkeypatch.setattr(daemon, "_invalidate_warp_line_ip", lambda tag: None)
+    monkeypatch.setattr(
+        daemon, "_line_block_remaining",
+        lambda ip, ts: 3600.0 if ip == "2.2.2.2" else 0.0,
+    )
     assert daemon._warp_line_restart(_member(), "test") is True
     st = daemon._warp_line_state("W2")
     assert st["ip"] == "2.2.2.2"

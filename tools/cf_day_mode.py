@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,13 +93,15 @@ def active_units(pattern: str) -> set[str]:
     return {l.split()[0] for l in r.stdout.splitlines() if l.strip()}
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
     fd, tmp = tempfile.mkstemp(prefix=".singbox-config.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp, stat.S_IMODE(mode))
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -108,23 +111,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def set_default(name: str) -> None:
-    """把 opencode-out 的默认值写进配置（落盘 + 运行态），失败必须抛。"""
-    try:
-        orig_text = CONFIG.read_text(encoding="utf-8")
-        c = json.loads(orig_text)
-    except (OSError, ValueError) as exc:
-        raise RuntimeError(f"读不到 singbox 配置 {CONFIG}：{exc}") from exc
-    changed = False
-    for o in c.get("outbounds") or []:
-        if o.get("tag") == CF_SELECTOR and o.get("default") != name:
-            o["default"] = name
-            changed = True
-    if changed:
-        try:
-            _atomic_write_text(CONFIG, json.dumps(c, ensure_ascii=False, indent=1))
-        except OSError as exc:
-            raise RuntimeError(f"写入 singbox 配置 {CONFIG} 失败：{exc}") from exc
+def _put_selector(name: str) -> None:
     headers = {"Content-Type": "application/json"}
     if CLASH_API_TOKEN:
         headers["Authorization"] = f"Bearer {CLASH_API_TOKEN}"
@@ -133,16 +120,64 @@ def set_default(name: str) -> None:
         data=json.dumps({"name": name}).encode(),
         method="PUT", headers=headers,
     )
+    urllib.request.urlopen(req, timeout=5).read()
+
+
+def set_default(name: str) -> None:
+    """把 opencode-out 的默认值写进配置（落盘 + 运行态），失败必须双面回滚并显式报错。"""
     try:
-        urllib.request.urlopen(req, timeout=5).read()
+        orig_mode = stat.S_IMODE(CONFIG.stat().st_mode)
+        orig_text = CONFIG.read_text(encoding="utf-8")
+        c = json.loads(orig_text)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"读不到 singbox 配置 {CONFIG}：{exc}") from exc
+
+    matches = [
+        o for o in (c.get("outbounds") or [])
+        if isinstance(o, dict) and o.get("tag") == CF_SELECTOR
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"singbox 配置 {CONFIG} 中 selector {CF_SELECTOR} 匹配数为 {len(matches)}（必须恰好为 1）"
+        )
+    target_outbound = matches[0]
+    orig_default = target_outbound.get("default")
+    changed = orig_default != name
+    if changed:
+        target_outbound["default"] = name
+        try:
+            _atomic_write_text(CONFIG, json.dumps(c, ensure_ascii=False, indent=1), mode=orig_mode)
+        except OSError as exc:
+            raise RuntimeError(f"写入 singbox 配置 {CONFIG} 失败：{exc}") from exc
+
+    try:
+        _put_selector(name)
     except OSError as exc:
         if changed:
+            runtime_rollback_ok = False
+            runtime_rb_err = None
+            if isinstance(orig_default, str) and orig_default:
+                try:
+                    _put_selector(orig_default)
+                    runtime_rollback_ok = True
+                except OSError as rb_api_exc:
+                    runtime_rb_err = rb_api_exc
+            disk_rollback_ok = False
+            disk_rb_err = None
             try:
-                _atomic_write_text(CONFIG, orig_text)
-            except OSError as rb_exc:
-                raise RuntimeError(
-                    f"selector {CF_SELECTOR} -> {name} 设置失败：{exc}（且回滚 {CONFIG} 失败：{rb_exc}）"
-                ) from exc
+                _atomic_write_text(CONFIG, orig_text, mode=orig_mode)
+                disk_rollback_ok = True
+            except OSError as rb_disk_exc:
+                disk_rb_err = rb_disk_exc
+            detail = (
+                f"runtime_rollback_ok={runtime_rollback_ok}"
+                + (f" ({runtime_rb_err})" if runtime_rb_err else "")
+                + f", disk_rollback_ok={disk_rollback_ok}"
+                + (f" ({disk_rb_err})" if disk_rb_err else "")
+            )
+            raise RuntimeError(
+                f"selector {CF_SELECTOR} -> {name} 设置失败：{exc}（回滚结果：{detail}）"
+            ) from exc
         raise RuntimeError(f"selector {CF_SELECTOR} -> {name} 设置失败：{exc}") from exc
 
 

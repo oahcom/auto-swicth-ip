@@ -1,6 +1,7 @@
 """daemon._reregister_noaddr_devices 根因门禁、6h 冷却持久化与 .bak 还原单测。"""
 import json
 import subprocess
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -117,7 +118,7 @@ def test_reregister_restores_backup_on_timeout_or_oserror(
 
     assert cfg.exists(), "异常分支必须还原 config.json"
     assert cfg.read_text(encoding="utf-8") == orig_body
-    assert not (dev_dir / f"config.json.bak-{int(now)}").exists()
+    assert list(dev_dir.glob("config.json.bak-*")) == []
 
 
 @pytest.mark.parametrize(
@@ -199,3 +200,168 @@ def test_reregister_triggers_on_real_credential_error(
 
     assert len(registered) == 1
     assert json.loads(cfg.read_text(encoding="utf-8")) == {"new": 2}
+
+
+@pytest.mark.parametrize(
+    "restart_result",
+    [
+        SimpleNamespace(returncode=1, stdout="", stderr="unit failed"),
+        subprocess.TimeoutExpired(cmd="systemctl", timeout=30),
+    ],
+)
+def test_reregister_keeps_noaddr_state_when_systemctl_restart_fails(
+    isolated_line_state, monkeypatch, tmp_path, restart_result
+):
+    """systemctl restart 返回非零或超时时，不得清除 ban_noaddr_since 与 stop_probe。"""
+    dev_dir = tmp_path / "usque-h2-18"
+    dev_dir.mkdir()
+    cfg = dev_dir / "config.json"
+    cfg.write_text('{"old": 1}', encoding="utf-8")
+
+    now = 1_700_040_000.0
+    monkeypatch.setattr(daemon.time, "time", lambda: now)
+    with daemon._WARP_LINE_CV:
+        st = daemon._warp_line_state_locked("WARP-H2-LAX-18")
+        st["ban_noaddr_since"] = now - 3600.0
+        st["stop_probe"] = True
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "journalctl":
+            return SimpleNamespace(returncode=0, stdout="HTTP/2 401 Unauthorized\n", stderr="")
+        if cmd[0] == "systemctl" and cmd[1] == "show":
+            return SimpleNamespace(returncode=0, stdout=f"WorkingDirectory={dev_dir}\n", stderr="")
+        if "./usque" in cmd:
+            cfg.write_text('{"new": 2}', encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        if "restart" in cmd:
+            if isinstance(restart_result, Exception):
+                raise restart_result
+            return restart_result
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(daemon.subprocess, "run", fake_run)
+    daemon._reregister_noaddr_devices()
+
+    st_after = daemon._warp_line_state("WARP-H2-LAX-18")
+    assert st_after["ban_noaddr_since"] == now - 3600.0
+    assert st_after["stop_probe"] is True
+    assert len(list(dev_dir.glob("config.json.bak-*"))) == 1
+
+
+@pytest.mark.parametrize("bad_content", [None, "{broken-json", "{}"])
+def test_reregister_restores_backup_when_new_config_missing_or_invalid_json(
+    isolated_line_state, monkeypatch, tmp_path, bad_content
+):
+    """usque register 返回 0 但 config.json 缺失/损坏/空 dict 时必须还原备份。"""
+    dev_dir = tmp_path / "usque-h2-19"
+    dev_dir.mkdir()
+    cfg = dev_dir / "config.json"
+    orig_body = '{"private_key": "valid-old"}'
+    cfg.write_text(orig_body, encoding="utf-8")
+
+    now = 1_700_050_000.0
+    monkeypatch.setattr(daemon.time, "time", lambda: now)
+    with daemon._WARP_LINE_CV:
+        st = daemon._warp_line_state_locked("WARP-H2-SLC-19")
+        st["ban_noaddr_since"] = now - 3600.0
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "journalctl":
+            return SimpleNamespace(returncode=0, stdout="status code 403\n", stderr="")
+        if cmd[0] == "systemctl" and cmd[1] == "show":
+            return SimpleNamespace(returncode=0, stdout=f"WorkingDirectory={dev_dir}\n", stderr="")
+        if "./usque" in cmd:
+            if bad_content is not None:
+                cfg.write_text(bad_content, encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        pytest.fail(f"新配置无效时不应继续执行: {cmd}")
+
+    monkeypatch.setattr(daemon.subprocess, "run", fake_run)
+    daemon._reregister_noaddr_devices()
+
+    assert cfg.read_text(encoding="utf-8") == orig_body
+    assert list(dev_dir.glob("config.json.bak-*")) == []
+
+
+def test_reregister_concurrent_calls_do_not_duplicate_registration(
+    isolated_line_state, monkeypatch, tmp_path
+):
+    """两个线程并发调用 _reregister_noaddr_devices，不会重复注册同一设备。"""
+    dev_dir = tmp_path / "usque-h2-20"
+    dev_dir.mkdir()
+    cfg = dev_dir / "config.json"
+    cfg.write_text('{"old": 1}', encoding="utf-8")
+
+    now = 1_700_060_000.0
+    monkeypatch.setattr(daemon.time, "time", lambda: now)
+    with daemon._WARP_LINE_CV:
+        daemon._warp_line_state_locked("WARP-H2-HKG-20")["ban_noaddr_since"] = now - 3600.0
+
+    entered_register = threading.Event()
+    release_register = threading.Event()
+    reg_calls = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "journalctl":
+            return SimpleNamespace(returncode=0, stdout="HTTP 401 Unauthorized\n", stderr="")
+        if cmd[0] == "systemctl" and cmd[1] == "show":
+            return SimpleNamespace(returncode=0, stdout=f"WorkingDirectory={dev_dir}\n", stderr="")
+        if "./usque" in cmd:
+            reg_calls.append(cmd)
+            entered_register.set()
+            assert release_register.wait(timeout=5)
+            cfg.write_text('{"new": 1}', encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(daemon.subprocess, "run", fake_run)
+
+    t1 = threading.Thread(target=daemon._reregister_noaddr_devices)
+    t1.start()
+    assert entered_register.wait(timeout=5)
+    # 第二个并发调用应立即被 _REREGISTER_LOCK 跳过
+    daemon._reregister_noaddr_devices()
+    release_register.set()
+    t1.join(timeout=5)
+
+    assert len(reg_calls) == 1
+
+
+def test_reregister_same_second_backups_use_unique_paths(
+    isolated_line_state, monkeypatch, tmp_path
+):
+    """固定同一秒时间连续触发两次重注册，备份路径唯一不覆盖前一次备份。"""
+    dev_dir = tmp_path / "usque-h2-21"
+    dev_dir.mkdir()
+    cfg = dev_dir / "config.json"
+    cfg.write_text('{"gen": 1}', encoding="utf-8")
+
+    now = 1_700_070_000.0
+    monkeypatch.setattr(daemon.time, "time", lambda: now)
+
+    gen = [1]
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "journalctl":
+            return SimpleNamespace(returncode=0, stdout="HTTP 403 Forbidden\n", stderr="")
+        if cmd[0] == "systemctl" and cmd[1] == "show":
+            return SimpleNamespace(returncode=0, stdout=f"WorkingDirectory={dev_dir}\n", stderr="")
+        if "./usque" in cmd:
+            gen[0] += 1
+            cfg.write_text(json.dumps({"gen": gen[0]}), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(daemon.subprocess, "run", fake_run)
+
+    for _ in range(2):
+        with daemon._WARP_LINE_CV:
+            st = daemon._warp_line_state_locked("WARP-H2-SJC-21")
+            st["ban_noaddr_since"] = now - 3600.0
+            st["last_reregister_ts"] = 0.0
+        daemon._reregister_noaddr_devices()
+
+    backups = sorted(dev_dir.glob(f"config.json.bak-{int(now)}-*"))
+    assert len(backups) == 2
+    bodies = {json.loads(b.read_text(encoding="utf-8"))["gen"] for b in backups}
+    assert bodies == {1, 2}

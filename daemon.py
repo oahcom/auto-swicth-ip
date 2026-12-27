@@ -19,6 +19,7 @@ from collections import OrderedDict
 import os
 import sys
 import time
+import uuid
 import sqlite3
 import contextlib
 import threading
@@ -4379,58 +4380,61 @@ def _save_warp_line_state(force: bool = False) -> None:
     global _WARP_LINE_LAST_SAVE
 
     now = time.time()
+    # 锁序统一为 _WARP_LINE_SAVE_LOCK -> _WARP_LINE_CV：
+    # 整段「节流检查 → 内存快照 → 原子写盘与 mirror」串行执行，
+    # 杜绝并发强制落盘时旧快照后写覆盖新快照；且仅在落盘成功后推进 _WARP_LINE_LAST_SAVE。
     with _WARP_LINE_SAVE_LOCK:
         if not force and now - _WARP_LINE_LAST_SAVE < 5.0:
             return
-        _WARP_LINE_LAST_SAVE = now
 
-    # 锁内只复制：每条线自己的 dict 也是可变的，浅拷贝不够
-    with _WARP_LINE_CV:
-        lines_snapshot = {
-            str(t): dict(s) if isinstance(s, dict) else s
-            for t, s in _WARP_LINE_STATE.items()
-        }
+        # 锁内只复制：每条线自己的 dict 也是可变的，浅拷贝不够
+        with _WARP_LINE_CV:
+            lines_snapshot = {
+                str(t): dict(s) if isinstance(s, dict) else s
+                for t, s in _WARP_LINE_STATE.items()
+            }
 
-    payload = {"version": 1, "lines": lines_snapshot}
-    path = _warp_line_state_path()
+        payload = {"version": 1, "lines": lines_snapshot}
+        path = _warp_line_state_path()
 
-    if not lines_snapshot:
-        try:
-            if os.path.getsize(path) > 2:
-                log(f"  · 跳过空状态表覆盖 {path}（盘上已有记录）")
-                return
-        except OSError:
-            pass
-    else:
-        # 条数保护：盘上比内存多就拒绝覆盖（状态表未加载就落盘的兜底）
-        try:
-            if os.path.getsize(path) > 2:
-                with open(path, "r", encoding="utf-8") as f:
-                    old = json.load(f)
-                old_lines = old.get("lines", old) if isinstance(old, dict) else {}
-                if (isinstance(old_lines, dict)
-                        and len(old_lines) > len(lines_snapshot)):
-                    log(f"  ⚠ 拒绝覆盖状态表 {path}：盘上 {len(old_lines)} 条 > "
-                        f"内存 {len(lines_snapshot)} 条（疑似状态表未加载就落盘）")
-                    _alerting.emit(
-                        _alerting.CATEGORY_LEDGER_ANOMALY,
-                        f"拒绝覆盖状态表 {os.path.basename(path)}："
-                        f"盘上 {len(old_lines)} 条 > 内存 {len(lines_snapshot)} 条",
-                        severity=_alerting.SEVERITY_ERROR,
-                        key=f"ledger_shrink:{path}",
-                        source="daemon._save_warp_line_state",
-                        path=path, on_disk=len(old_lines),
-                        in_memory=len(lines_snapshot))
+        if not lines_snapshot:
+            try:
+                if os.path.getsize(path) > 2:
+                    log(f"  · 跳过空状态表覆盖 {path}（盘上已有记录）")
                     return
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            pass
+            except OSError:
+                pass
+        else:
+            # 条数保护：盘上比内存多就拒绝覆盖（状态表未加载就落盘的兜底）
+            try:
+                if os.path.getsize(path) > 2:
+                    with open(path, "r", encoding="utf-8") as f:
+                        old = json.load(f)
+                    old_lines = old.get("lines", old) if isinstance(old, dict) else {}
+                    if (isinstance(old_lines, dict)
+                            and len(old_lines) > len(lines_snapshot)):
+                        log(f"  ⚠ 拒绝覆盖状态表 {path}：盘上 {len(old_lines)} 条 > "
+                            f"内存 {len(lines_snapshot)} 条（疑似状态表未加载就落盘）")
+                        _alerting.emit(
+                            _alerting.CATEGORY_LEDGER_ANOMALY,
+                            f"拒绝覆盖状态表 {os.path.basename(path)}："
+                            f"盘上 {len(old_lines)} 条 > 内存 {len(lines_snapshot)} 条",
+                            severity=_alerting.SEVERITY_ERROR,
+                            key=f"ledger_shrink:{path}",
+                            source="daemon._save_warp_line_state",
+                            path=path, on_disk=len(old_lines),
+                            in_memory=len(lines_snapshot))
+                        return
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                pass
 
-    _write_json_atomic(path, payload)
-    _state_bridge.mirror_rows(
-        _STATE_STORE, _state_schema.KIND_LINE_STATE, lines_snapshot,
-        alert=_alerting)
+        _write_json_atomic(path, payload)
+        _WARP_LINE_LAST_SAVE = now
+        _state_bridge.mirror_rows(
+            _STATE_STORE, _state_schema.KIND_LINE_STATE, lines_snapshot,
+            alert=_alerting)
 
 
 # 同 IP 历史存储上限：与 restart_ip_stuck_fuse 共用阈值，但存储上限独立封顶，
@@ -4763,6 +4767,8 @@ def _channel_ban_note(tag: str, verdict: str, now: float) -> None:
             st["stop_probe"] = False
             st["ban_noaddr_since"] = 0.0
         return
+    cf_direct_cleared = False
+    should_hold = False
     with _WARP_LINE_CV:
         st = _warp_line_state_locked(tag)
         samples = st.get("ban_probes")
@@ -4778,18 +4784,21 @@ def _channel_ban_note(tag: str, verdict: str, now: float) -> None:
             if _channel_ban_held(tag, now):
                 st["ban_hold_until"] = 0.0
                 st["stop_probe"] = False
-                _save_warp_line_state()
-            return
-        # 只看「当前仍在锁定中」：过期的 ban_hold_until 必须能重新锁上，
-        # 否则渠道在前一天锁过之后永远不再锁（字段留着非零值，条件恒真）。
-        if _channel_ban_held(tag, now) or not _channel_ban_hold_hit(samples, now):
-            return
-        until = now + _channel_ban_hold_secs(now)
-        st["ban_hold_until"] = until
-        st["stop_probe"] = True
-        # 探测排期本身不看 next_probe_ts，但 prober 的空闲等待看它：留一个
-        # 过期值会让它在锁定期内每 0.1s 醒一次空转一整天。
-        st["next_probe_ts"] = until
+                cf_direct_cleared = True
+        elif not _channel_ban_held(tag, now) and _channel_ban_hold_hit(samples, now):
+            until = now + _channel_ban_hold_secs(now)
+            st["ban_hold_until"] = until
+            st["stop_probe"] = True
+            # 探测排期本身不看 next_probe_ts，但 prober 的空闲等待看它：留一个
+            # 过期值会让它在锁定期内每 0.1s 醒一次空转一整天。
+            st["next_probe_ts"] = until
+            should_hold = True
+    if cf_direct:
+        if cf_direct_cleared:
+            _save_warp_line_state()
+        return
+    if not should_hold:
+        return
     _save_warp_line_state(force=True)
     total = sum(int(e[2]) for e in samples if len(e) >= 4)
     log(f"  · {tag} 当天 {total} 次实测全部 quota，渠道锁定到 "
@@ -13464,6 +13473,7 @@ def _run_h2_probe(limit: int = 12) -> None:
 _H2SYNC_LOCK = threading.Lock()
 _H2SYNC_LAST = 0.0
 _H2SYNC_MIN_GAP = 1800
+_REREGISTER_LOCK = threading.Lock()
 
 
 def _reregister_noaddr_devices() -> None:
@@ -13476,146 +13486,189 @@ def _reregister_noaddr_devices() -> None:
     """
     if _warp_registration_paused():
         return
-    now = time.time()
-    threshold = 30 * 60  # 30 分钟
-    # 找出无地址超 30 分钟的线（附 6h 单线冷却 + 每轮最多 2 台上限，避免把上游/DNS 故障当账号问题狂注册）
-    rereg_cooldown = 6 * 3600
-    victims = []
-    with _WARP_LINE_CV:
-        for tag, st in _WARP_LINE_STATE.items():
-            if not isinstance(st, dict):
-                continue
-            since = float(st.get("ban_noaddr_since") or 0)
-            last_rereg = float(st.get("last_reregister_ts") or 0)
-            if since and (now - since) > threshold and (now - last_rereg) > rereg_cooldown:
-                victims.append((tag, (now - since) / 60.0))
-
-    if not victims:
+    if not _REREGISTER_LOCK.acquire(blocking=False):
         return
-
-    _TRANSPORT_ERR_MARKERS = (
-        "connection reset by peer",
-        "connection refused",
-        "i/o timeout",
-        "nxdomain",
-        "no such host",
-        "broken pipe",
-        "context deadline exceeded",
-        "network is unreachable",
-    )
-    _CRED_ERR_RE = _re.compile(
-        r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s+code)?|code|error|err)\s*[:=]?\s*(?:401|403)\b"
-        r"|\b(?:401\s+unauthorized|403\s+forbidden)\b"
-        r"|\b(?:unauthorized|forbidden|revoked|invalid\s+token)\b"
-        r"|socks\s+closed\s+during\s+negotiation)"
-    )
-
-    attempted = 0
-    skipped_non_cred = 0
-    state_dirty = False
-    for tag, age_min in victims:
-        if attempted >= 2:
-            break
-        # 从 tag 提取序号（如 WARP-H2-SLC-14 → usque-h2-14）
-        m = _re.search(r'(\d+)$', tag)
-        if not m:
-            continue
-        idx = m.group(1)
-        unit_name = f"usque-h2-{idx}.service"
-
-        # 根因门禁：查 usque 近期日志，明确排除上游代理/DNS/网络故障；
-        # 只有出现凭据/认证失效特征且无传输层断连时才允许重注册账号。
-        try:
-            jr = subprocess.run(
-                ["journalctl", "-u", unit_name, "-n", "30", "--no-pager"],
-                capture_output=True, text=True, timeout=5)
-            jlog = (jr.stdout or "").lower()
-        except (OSError, subprocess.TimeoutExpired):
-            skipped_non_cred += 1
-            continue
-        if any(mk in jlog for mk in _TRANSPORT_ERR_MARKERS) or not _CRED_ERR_RE.search(jlog):
-            skipped_non_cred += 1
-            continue
-
-        # 找设备目录（从单元 WorkingDirectory 或已知设备映射）
-        # 用 systemctl show 拿 WorkingDirectory
-        try:
-            r = subprocess.run(
-                ["systemctl", "show", unit_name, "-p", "WorkingDirectory"],
-                capture_output=True, text=True, timeout=5)
-            wd = r.stdout.strip().split("=", 1)[-1]
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if not wd or not os.path.isdir(wd):
-            continue
-
-        config = os.path.join(wd, "config.json")
-        if not os.path.exists(config):
-            continue
-
-        attempted += 1
+    try:
+        now = time.time()
+        threshold = 30 * 60  # 30 分钟
+        # 找出无地址超 30 分钟的线（附 6h 单线冷却 + 每轮最多 2 台上限，避免把上游/DNS 故障当账号问题狂注册）
+        rereg_cooldown = 6 * 3600
+        victims = []
         with _WARP_LINE_CV:
-            _warp_line_state_locked(tag)["last_reregister_ts"] = now
-        state_dirty = True
-        _save_warp_line_state(force=True)
-        log(f"  ↻ 重注册 {tag}（无地址 {age_min:.0f}min，已核实凭据错误）→ {wd}")
+            for tag, st in _WARP_LINE_STATE.items():
+                if not isinstance(st, dict):
+                    continue
+                since = float(st.get("ban_noaddr_since") or 0)
+                last_rereg = float(st.get("last_reregister_ts") or 0)
+                if since and (now - since) > threshold and (now - last_rereg) > rereg_cooldown:
+                    victims.append((tag, (now - since) / 60.0))
 
-        # 1. 备份旧配置
-        backup_path = config + ".bak-" + str(int(now))
-        try:
-            os.rename(config, backup_path)
-        except OSError as e:
-            log(f"    ✗ 备份配置失败，跳过重注册: {e}")
-            continue
+        if not victims:
+            return
 
-        # 2. 重新注册
-        try:
-            env = {k: v for k, v in os.environ.items()
-                   if k.lower() not in ("http_proxy", "https_proxy")}
-            r = subprocess.run(
-                ["env", "-u", "http_proxy", "-u", "https_proxy",
-                 "-u", "HTTP_PROXY", "-u", "HTTPS_PROXY",
-                 "./usque", "register", "--accept-tos", f"-n", f"asip-{tag.lower()}"],
-                cwd=wd, capture_output=True, text=True, timeout=60, env=env)
-            if r.returncode != 0:
-                log(f"    ✗ 注册失败: {(r.stderr or '')[:80]}")
-                # 还原旧配置
-                if os.path.exists(backup_path):
-                    try:
-                        os.replace(backup_path, config)
-                    except OSError as restore_err:
-                        log(f"    ✗ 还原旧配置失败: {restore_err}")
-                continue
-            os.chmod(config, 0o600)
-            log(f"    ✓ 注册成功")
-        except (OSError, subprocess.TimeoutExpired) as e:
-            log(f"    ✗ 注册异常: {e}")
+        _TRANSPORT_ERR_MARKERS = (
+            "connection reset by peer",
+            "connection refused",
+            "i/o timeout",
+            "nxdomain",
+            "no such host",
+            "broken pipe",
+            "context deadline exceeded",
+            "network is unreachable",
+        )
+        _CRED_ERR_RE = _re.compile(
+            r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s+code)?|code|error|err)\s*[:=]?\s*(?:401|403)\b"
+            r"|\b(?:401\s+unauthorized|403\s+forbidden)\b"
+            r"|\b(?:unauthorized|forbidden|revoked|invalid\s+token)\b"
+            r"|socks\s+closed\s+during\s+negotiation)"
+        )
+
+        def _restore_backup(backup_path: str, config: str) -> None:
             if os.path.exists(backup_path):
                 try:
                     os.replace(backup_path, config)
                 except OSError as restore_err:
-                    log(f"    ✗ 还原旧配置失败: {restore_err}")
-            continue
+                    log(f"    ✗ ERROR 还原旧配置失败: {restore_err}")
 
-        # 3. 重启 usque 单元
-        try:
-            subprocess.run(["sudo", "-n", "systemctl", "restart", unit_name],
-                           capture_output=True, text=True, timeout=30)
-            log(f"    ✓ {unit_name} 已重启")
-        except (OSError, subprocess.TimeoutExpired):
-            log(f"    ✗ 重启失败")
+        attempted = 0
+        skipped_non_cred = 0
+        state_dirty = False
+        for tag, age_min in victims:
+            if attempted >= 2:
+                break
+            # 从 tag 提取序号（如 WARP-H2-SLC-14 → usque-h2-14）
+            m = _re.search(r'(\d+)$', tag)
+            if not m:
+                continue
+            idx = m.group(1)
+            unit_name = f"usque-h2-{idx}.service"
 
-        # 4. 清除 noaddr 状态
-        with _WARP_LINE_CV:
-            _st = _warp_line_state_locked(tag)
-            _st["ban_noaddr_since"] = 0.0
-            _st["stop_probe"] = False
-        state_dirty = True
+            # 根因门禁：查 usque 近期日志，明确排除上游代理/DNS/网络故障；
+            # 只有出现凭据/认证失效特征且无传输层断连时才允许重注册账号。
+            try:
+                jr = subprocess.run(
+                    ["journalctl", "-u", unit_name, "-n", "30", "--no-pager"],
+                    capture_output=True, text=True, timeout=5)
+                jlog = (jr.stdout or "").lower()
+            except (OSError, subprocess.TimeoutExpired):
+                skipped_non_cred += 1
+                continue
+            if any(mk in jlog for mk in _TRANSPORT_ERR_MARKERS) or not _CRED_ERR_RE.search(jlog):
+                skipped_non_cred += 1
+                continue
 
-    if skipped_non_cred:
-        log(f"  · 无地址设备重注册跳过 {skipped_non_cred} 条（skipped_non_cred={skipped_non_cred}，非凭据错误或存在传输层故障）")
-    if state_dirty:
-        _save_warp_line_state(force=True)
+            # 找设备目录（从单元 WorkingDirectory 或已知设备映射）
+            try:
+                r = subprocess.run(
+                    ["systemctl", "show", unit_name, "-p", "WorkingDirectory"],
+                    capture_output=True, text=True, timeout=5)
+                wd = r.stdout.strip().split("=", 1)[-1]
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if not wd or not os.path.isdir(wd):
+                continue
+
+            config = os.path.join(wd, "config.json")
+            if not os.path.exists(config):
+                continue
+
+            # 1. 先做唯一备份（禁止同秒重试覆盖旧备份），成功后再认领冷却并落盘
+            backup_path = f"{config}.bak-{int(now)}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            try:
+                os.rename(config, backup_path)
+            except OSError as e:
+                log(f"    ✗ 备份配置失败，跳过重注册: {e}")
+                continue
+
+            # 2. 锁内二次复核冷却条件后原子认领
+            with _WARP_LINE_CV:
+                _st = _warp_line_state_locked(tag)
+                cur_since = float(_st.get("ban_noaddr_since") or 0)
+                prev_last_rereg = float(_st.get("last_reregister_ts") or 0)
+                if not (cur_since and (now - cur_since) > threshold and (now - prev_last_rereg) > rereg_cooldown):
+                    eligible = False
+                else:
+                    _st["last_reregister_ts"] = now
+                    eligible = True
+            if not eligible:
+                _restore_backup(backup_path, config)
+                continue
+
+            try:
+                _save_warp_line_state(force=True)
+            except Exception as save_err:
+                with _WARP_LINE_CV:
+                    _warp_line_state_locked(tag)["last_reregister_ts"] = prev_last_rereg
+                _restore_backup(backup_path, config)
+                log(f"    ✗ ERROR 落盘冷却时间戳失败，跳过重注册: {save_err}")
+                continue
+
+            attempted += 1
+            state_dirty = True
+            log(f"  ↻ 重注册 {tag}（无地址 {age_min:.0f}min，已核实凭据错误）→ {wd}")
+
+            # 3. 重新注册并校验新 config.json 为非空 JSON dict
+            try:
+                env = {k: v for k, v in os.environ.items()
+                       if k.lower() not in ("http_proxy", "https_proxy")}
+                r = subprocess.run(
+                    ["env", "-u", "http_proxy", "-u", "https_proxy",
+                     "-u", "HTTP_PROXY", "-u", "HTTPS_PROXY",
+                     "./usque", "register", "--accept-tos", "-n", f"asip-{tag.lower()}"],
+                    cwd=wd, capture_output=True, text=True, timeout=60, env=env)
+                if r.returncode != 0:
+                    log(f"    ✗ 注册失败: {(r.stderr or '')[:80]}")
+                    _restore_backup(backup_path, config)
+                    continue
+                if not os.path.exists(config):
+                    log("    ✗ ERROR 注册返回 0 但未生成 config.json，还原旧配置")
+                    _restore_backup(backup_path, config)
+                    continue
+                try:
+                    with open(config, "r", encoding="utf-8") as cf:
+                        parsed_cfg = json.load(cf)
+                except (OSError, ValueError) as parse_err:
+                    log(f"    ✗ ERROR 新 config.json 不可解析，还原旧配置: {parse_err}")
+                    _restore_backup(backup_path, config)
+                    continue
+                if not isinstance(parsed_cfg, dict) or not parsed_cfg:
+                    log("    ✗ ERROR 新 config.json 为空或非 dict，还原旧配置")
+                    _restore_backup(backup_path, config)
+                    continue
+                os.chmod(config, 0o600)
+                log("    ✓ 注册成功")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log(f"    ✗ 注册异常: {e}")
+                _restore_backup(backup_path, config)
+                continue
+
+            # 4. 重启 usque 单元：仅 returncode == 0 才清 noaddr 状态
+            restart_ok = False
+            try:
+                rr = subprocess.run(
+                    ["sudo", "-n", "systemctl", "restart", unit_name],
+                    capture_output=True, text=True, timeout=30)
+                if rr.returncode == 0:
+                    restart_ok = True
+                    log(f"    ✓ {unit_name} 已重启")
+                else:
+                    log(f"    ✗ ERROR {unit_name} 重启失败 (rc={rr.returncode}): {(rr.stderr or '')[:80]}")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log(f"    ✗ ERROR {unit_name} 重启异常: {e}")
+
+            if restart_ok:
+                with _WARP_LINE_CV:
+                    _st = _warp_line_state_locked(tag)
+                    _st["ban_noaddr_since"] = 0.0
+                    _st["stop_probe"] = False
+                state_dirty = True
+
+        if skipped_non_cred:
+            log(f"  · 无地址设备重注册跳过 {skipped_non_cred} 条（skipped_non_cred={skipped_non_cred}，非凭据错误或存在传输层故障）")
+        if state_dirty:
+            _save_warp_line_state(force=True)
+    finally:
+        _REREGISTER_LOCK.release()
 
 
 def _run_h2_sync() -> None:

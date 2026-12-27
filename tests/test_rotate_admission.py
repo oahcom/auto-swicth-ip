@@ -210,7 +210,12 @@ def test_rotate_server_rejects_thirty_third_connection_and_releases_slots(
         extra = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         extra.settimeout(5)
         extra.connect(socket_path)
-        _post_request(extra, token)
+        try:
+            _post_request(extra, token)
+        except (BrokenPipeError, ConnectionResetError):
+            # 服务端在 accept 后立即回写 503 并关闭连接，Unix socket sendall 可能竞态遇 EPIPE，
+            # 503 响应体已在内核接收缓冲中，仍须完整校验响应头与 JSON。
+            pass
 
         head, body = _read_http_response(extra)
         assert b"503 Service Unavailable" in head

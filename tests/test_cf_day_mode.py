@@ -5,6 +5,7 @@
 """
 import importlib.util
 import json
+import stat
 from pathlib import Path
 
 import pytest
@@ -36,14 +37,53 @@ def test_selector_failure_is_not_swallowed(monkeypatch, tmp_path):
     cfg = tmp_path / "singbox-config.json"
     orig = json.dumps({"outbounds": [{"tag": mod.CF_SELECTOR, "default": "old"}]}, indent=2) + "\n"
     cfg.write_text(orig, encoding="utf-8")
+    cfg.chmod(0o640)
     monkeypatch.setattr(mod, "CONFIG", cfg)
 
-    def boom(*a, **kw):
-        raise OSError("connection refused")
-    monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
+    put_payloads = []
+
+    class _OkResp:
+        def read(self):
+            return b""
+
+    def fake_urlopen(req, timeout=5):
+        payload = json.loads(req.data.decode("utf-8"))
+        put_payloads.append(payload)
+        if len(put_payloads) == 1:
+            raise OSError("timed out")
+        return _OkResp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.set_default("proxy")
+    assert "runtime_rollback_ok=True" in str(exc_info.value)
+    assert "disk_rollback_ok=True" in str(exc_info.value)
+    assert put_payloads == [{"name": "proxy"}, {"name": "old"}]
+    assert cfg.read_bytes() == orig.encode("utf-8")
+    assert stat.S_IMODE(cfg.stat().st_mode) == 0o640
+
+
+@pytest.mark.parametrize(
+    "outbounds",
+    [
+        [{"tag": "other", "default": "old"}],
+        [
+            {"tag": mod.CF_SELECTOR, "default": "old1"},
+            {"tag": mod.CF_SELECTOR, "default": "old2"},
+        ],
+    ],
+)
+def test_selector_missing_or_duplicate_rejects_without_api_call(monkeypatch, tmp_path, outbounds):
+    cfg = tmp_path / "singbox-config.json"
+    orig = json.dumps({"outbounds": outbounds}, indent=2)
+    cfg.write_text(orig, encoding="utf-8")
+    monkeypatch.setattr(mod, "CONFIG", cfg)
+    monkeypatch.setattr(
+        mod.urllib.request, "urlopen",
+        lambda *a, **kw: pytest.fail("selector 数量不为 1 时不得调用 Clash API"),
+    )
     with pytest.raises(RuntimeError):
         mod.set_default("proxy")
-    # Clash API 失败时，singbox-config.json 必须无损回滚回原内容。
     assert cfg.read_text(encoding="utf-8") == orig
 
 
