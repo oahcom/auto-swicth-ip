@@ -33,6 +33,11 @@ AIRPORT_DNS_SUFFIXES = config.AIRPORT_DNS_SUFFIXES
 AIRPORT_DNS_URL = config.AIRPORT_DNS_URL
 AIRPORT_DNS_TAG = config.AIRPORT_DNS_TAG
 
+# GitHub 相关域名直连（不走机场/池）：上游机场 AnyTLS 每 16–24 分钟出现
+# 连接 reset/refused 突发，gh/git 经 7897 访问 GitHub 时被连带打断。
+# 写裸域即可同时匹配裸域与子域（sing-box domain_suffix 语义）。
+DIRECT_GITHUB_SUFFIXES = ("github.com", "githubusercontent.com", "githubassets.com")
+
 def _account_ports_from_env() -> int:
     try:
         value = int(os.environ.get("SLOT7_ACCT_PORTS", "16"))
@@ -1211,6 +1216,11 @@ def make_config(nodes: list[dict], listen_port: int = 0,
                 # 必须最先：来源判据要看到原始地址，不能被 sniff/resolve 影响
                 *_build_lan_guard(inbounds),
                 {"action": "sniff"},
+                # GitHub 域名直连：必须排在账户 selector 与池兜底之前，
+                # 7897 mixed-in 与各 mixed-in-acct* 上的 GitHub 流量都命中。
+                # DNS 仍走系统解析 dns-default，不送机场 DoH。
+                {"domain_suffix": list(DIRECT_GITHUB_SUFFIXES),
+                 "outbound": "direct"},
                 *acct_rules,
                 # 必须先于 resolve：resolve 后 destination 变为 IP，domain 规则不再命中
                 *([{"domain_suffix": ["opencode.ai"], "outbound": warp_selector}] if warps else []),
