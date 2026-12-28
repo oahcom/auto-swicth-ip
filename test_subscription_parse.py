@@ -304,7 +304,10 @@ def test_loopback_nodes_filtered(monkeypatch):
     good = ps.parse_trojan("trojan://pw@a.example.com:443#t")
     loop = ps.parse_shadowsocks("ss://YWVzLTEyOC1nY206cHc@127.0.0.1:6666#expired")
     cfg = ps.make_config([good, loop], listen_port=7890, clash_port=9090)
-    assert not any("127.0.0.1" in o.get("server", "") for o in cfg["outbounds"])
+    # 本地辅助出口（WARP、GitHub runner 代理）本身指向 127.0.0.1，不属于占位节点
+    assert not any("127.0.0.1" in o.get("server", "")
+                   for o in cfg["outbounds"]
+                   if o.get("tag") != ps.GITHUB_RUNNER_PROXY_TAG)
 
 
 def test_count_outbounds():

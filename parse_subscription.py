@@ -38,17 +38,10 @@ AIRPORT_DNS_TAG = config.AIRPORT_DNS_TAG
 # 写裸域即可同时匹配裸域与子域（sing-box domain_suffix 语义）。
 DIRECT_GITHUB_SUFFIXES = ("github.com", "githubusercontent.com", "githubassets.com")
 
-# 裸域 github.com 直连 IP 钉死：系统 DNS 返回的 20.6.7.17 / 20.247.166.64 等
-# 地址在 vm43 上超时（sing-box 日志 dial tcp 20.6.7.17:443: i/o timeout）。
-# 以下边缘 IP 用 curl --resolve github.com:443:<ip> 实测 3/3 返回 200；只用于
-# 精确域名 github.com 的 github-direct 出口，子域（api.github.com 等）仍走
-# 系统 DNS 的 direct 规则。
-GITHUB_PINNED_IPS = (
-    "20.205.243.166",
-    "140.82.113.3",
-)
-GITHUB_HOSTS_TAG = "github-hosts"
-GITHUB_DIRECT_TAG = "github-direct"
+# GitHub 相关域名走本机 GitHub Actions runner 的 HTTP 代理：vm43 直连
+# github.com 不可靠（系统 DNS 返回的 IP 超时），17891 实测稳定。
+GITHUB_RUNNER_PROXY_TAG = "github-runner-proxy"
+GITHUB_RUNNER_PROXY = ("127.0.0.1", 17891)
 
 def _account_ports_from_env() -> int:
     try:
@@ -1083,12 +1076,12 @@ def make_config(nodes: list[dict], listen_port: int = 0,
               file=sys.stderr)
     outbounds = nodes[:] + dormant + warps
     outbounds.append({"type": "direct", "tag": "direct"})
-    # 裸域 github.com 走钉死 IP 的 direct 出口：显式挂 domain_resolver 指向
-    # hosts 服务，避免回落到返回坏 IP 的系统 DNS。
+    # GitHub 流量走本机 runner 的 HTTP 代理，目标域名由代理侧解析/连接。
     outbounds.append({
-        "type": "direct",
-        "tag": GITHUB_DIRECT_TAG,
-        "domain_resolver": GITHUB_HOSTS_TAG,
+        "type": "http",
+        "tag": GITHUB_RUNNER_PROXY_TAG,
+        "server": GITHUB_RUNNER_PROXY[0],
+        "server_port": GITHUB_RUNNER_PROXY[1],
     })
     # 机场自有机型（bing 前置 / okzdns / acczzz / hi2026）必须用机场 DoH 解析，
     # 不能在节点上省略 domain_resolver 让它退回 route.default_domain_resolver:
@@ -1213,13 +1206,6 @@ def make_config(nodes: list[dict], listen_port: int = 0,
                     "tag": config.AIRPORT_DNS_HOSTS_TAG,
                     "predefined": config.resolve_airport_predefined_hosts(),
                 },
-                # GitHub 裸域钉死 IP 的 hosts 解析器：只被 github-direct 的
-                # domain_resolver 引用，不进 dns.rules，不影响其他域名解析。
-                {
-                    "type": "hosts",
-                    "tag": GITHUB_HOSTS_TAG,
-                    "predefined": {"github.com": list(GITHUB_PINNED_IPS)},
-                },
                 # 机场 DoH：只用来解析节点自己的域名（见 AIRPORT_DNS_SUFFIXES）。
                 # domain_resolver 指向 dns-airport-hosts —— hao.juhazf.cn 由 doh.pub/兜底 IP
                 # 预解析，指回自己会 circular（实测 FATAL）。
@@ -1242,14 +1228,11 @@ def make_config(nodes: list[dict], listen_port: int = 0,
                 # 必须最先：来源判据要看到原始地址，不能被 sniff/resolve 影响
                 *_build_lan_guard(inbounds),
                 {"action": "sniff"},
-                # 裸域 github.com 精确命中钉死 IP 的 github-direct（先于下面的
-                # domain_suffix 规则与账户/池兜底）；子域仍走 suffix 的 direct。
-                {"domain": ["github.com"], "outbound": GITHUB_DIRECT_TAG},
-                # GitHub 域名直连：必须排在账户 selector 与池兜底之前，
-                # 7897 mixed-in 与各 mixed-in-acct* 上的 GitHub 流量都命中。
-                # DNS 仍走系统解析 dns-default，不送机场 DoH。
+                # GitHub 域名走本机 runner 代理：必须排在账户 selector 与
+                # 池兜底之前，7897 mixed-in 与各 mixed-in-acct* 都命中。
+                # DNS 仍走 dns-default，目标域名由 17891 代理侧解析/连接。
                 {"domain_suffix": list(DIRECT_GITHUB_SUFFIXES),
-                 "outbound": "direct"},
+                 "outbound": GITHUB_RUNNER_PROXY_TAG},
                 *acct_rules,
                 # 必须先于 resolve：resolve 后 destination 变为 IP，domain 规则不再命中
                 *([{"domain_suffix": ["opencode.ai"], "outbound": warp_selector}] if warps else []),

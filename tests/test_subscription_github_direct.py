@@ -1,9 +1,11 @@
-"""GitHub 域名直连路由回归：gh/git 不再经机场上游。
+"""GitHub 域名走本机 runner 代理的路由回归。
 
-背景：vm43 上 slot-7（127.0.0.1:7897）经机场 AnyTLS 上游，每 16–24 分钟
-出现 reset/refused 突发，release-train turbo 的 GitHub 请求被连带打断；
-vm43 直连 GitHub 实测可用，故 GitHub 域名在路由层直连。
+历史：vm43 直连 github.com 不可靠（系统 DNS 返回 IP 超时），本机
+127.0.0.1:17891（GitHub Actions runner 的 HTTP 代理）实测稳定，
+故 GitHub 域名在路由层指向 github-runner-proxy。
 """
+import json
+
 import parse_subscription
 
 
@@ -26,14 +28,14 @@ def _make(monkeypatch, **kwargs):
 
 def _github_rule(rules):
     hits = [r for r in rules
-            if r.get("outbound") == "direct"
+            if r.get("outbound") == parse_subscription.GITHUB_RUNNER_PROXY_TAG
             and set(parse_subscription.DIRECT_GITHUB_SUFFIXES)
             <= set(r.get("domain_suffix") or [])]
-    assert len(hits) == 1, f"应有且仅有一条 GitHub 直连规则: {rules}"
+    assert len(hits) == 1, f"应有且仅有一条 GitHub 代理规则: {rules}"
     return hits[0]
 
 
-def test_github_direct_rule_present_and_ordered(monkeypatch):
+def test_github_rule_uses_runner_proxy_and_ordered(monkeypatch):
     cfg = _make(monkeypatch, acct_ports=3)
     rules = cfg["route"]["rules"]
     rule = _github_rule(rules)
@@ -42,57 +44,30 @@ def test_github_direct_rule_present_and_ordered(monkeypatch):
     acct = next(i for i, r in enumerate(rules)
                 if "mixed-in-acct1" in (r.get("inbound") or []))
     assert sniff < idx < acct, f"GitHub 规则必须 sniff 之后、account 兜底之前: {rules}"
+    assert rule.get("domain") is None, "恢复为 domain_suffix 规则，不再有 exact domain"
     assert cfg["route"]["final"] == "proxy"
 
+    out = next(o for o in cfg["outbounds"]
+               if o.get("tag") == parse_subscription.GITHUB_RUNNER_PROXY_TAG)
+    assert out["type"] in ("http", "socks"), f"outbound 类型必须是 http/socks: {out}"
+    assert out["server"] == "127.0.0.1"
+    assert out["server_port"] == 17891
 
-def test_github_direct_rule_covers_required_domains(monkeypatch):
-    """domain_suffix 裸域写法同时覆盖裸域与子域（sing-box 语义）。"""
+
+def test_github_rule_covers_required_domains_and_drops_ip_pin(monkeypatch):
+    """domain_suffix 裸域写法同时覆盖裸域与子域；旧的 IP 钉死方案已移除。"""
     cfg = _make(monkeypatch)
     rule = _github_rule(cfg["route"]["rules"])
     suffixes = rule["domain_suffix"]
     for host in ("github.com", "api.github.com", "raw.githubusercontent.com"):
         assert any(host == s or host.endswith("." + s) for s in suffixes), host
-    # DNS 不被送进机场 DoH，仍走 dns-default 系统解析
+
+    dumped = json.dumps(cfg)
+    for dead in ("github-hosts", "github-direct", "GITHUB_PINNED_IPS"):
+        assert dead not in dumped, f"旧 IP 固定方案残留: {dead}"
+    assert not any(s.get("tag") == "github-hosts"
+                   for s in cfg["dns"]["servers"]), "不应再创建 github-hosts DNS server"
+    assert not hasattr(parse_subscription, "GITHUB_PINNED_IPS")
+    # DNS 不改动：GitHub 不进入 dns.rules，仍走 dns-default
     assert not [r for r in cfg["dns"]["rules"]
                 if any("github" in s for s in (r.get("domain_suffix") or []))]
-
-
-def _exact_github_rule(rules):
-    hits = [r for r in rules
-            if r.get("domain") == ["github.com"]
-            and r.get("outbound") == parse_subscription.GITHUB_DIRECT_TAG]
-    assert len(hits) == 1, f"应有且仅有一条 github.com 精确直连规则: {rules}"
-    return hits[0]
-
-
-def test_github_exact_domain_pinned_ip_rule_and_order(monkeypatch):
-    """裸域 github.com 走钉死 IP 的 github-direct，且位于 suffix/acct 之前。"""
-    cfg = _make(monkeypatch, acct_ports=3)
-    rules = cfg["route"]["rules"]
-    exact = _exact_github_rule(rules)
-    suffix = _github_rule(rules)
-    idx, sidx = rules.index(exact), rules.index(suffix)
-    sniff = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
-    acct = next(i for i, r in enumerate(rules)
-                if "mixed-in-acct1" in (r.get("inbound") or []))
-    assert sniff < idx < sidx < acct, f"精确规则必须 sniff 之后、suffix 与 acct 之前: {rules}"
-    assert exact.get("domain_suffix") is None, "必须是精确 domain，不是 domain_suffix"
-
-    # direct outbound 带 domain_resolver 指向 hosts server
-    out = next(o for o in cfg["outbounds"]
-               if o.get("tag") == parse_subscription.GITHUB_DIRECT_TAG)
-    assert out["type"] == "direct"
-    assert out["domain_resolver"] == parse_subscription.GITHUB_HOSTS_TAG
-    assert out.get("server") is None and out.get("server_port") is None
-
-    # hosts DNS server 映射与钉死 IP 列表
-    hosts = next(s for s in cfg["dns"]["servers"]
-                 if s.get("tag") == parse_subscription.GITHUB_HOSTS_TAG)
-    assert hosts["type"] == "hosts"
-    assert hosts["predefined"]["github.com"] == list(parse_subscription.GITHUB_PINNED_IPS)
-    assert list(parse_subscription.GITHUB_PINNED_IPS) == [
-        "20.205.243.166", "140.82.113.3",
-    ]
-    # hosts server 不进入 dns.rules，不改变其他域名解析
-    assert not [r for r in cfg["dns"]["rules"]
-                if r.get("server") == parse_subscription.GITHUB_HOSTS_TAG]
