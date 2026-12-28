@@ -55,3 +55,44 @@ def test_github_direct_rule_covers_required_domains(monkeypatch):
     # DNS 不被送进机场 DoH，仍走 dns-default 系统解析
     assert not [r for r in cfg["dns"]["rules"]
                 if any("github" in s for s in (r.get("domain_suffix") or []))]
+
+
+def _exact_github_rule(rules):
+    hits = [r for r in rules
+            if r.get("domain") == ["github.com"]
+            and r.get("outbound") == parse_subscription.GITHUB_DIRECT_TAG]
+    assert len(hits) == 1, f"应有且仅有一条 github.com 精确直连规则: {rules}"
+    return hits[0]
+
+
+def test_github_exact_domain_pinned_ip_rule_and_order(monkeypatch):
+    """裸域 github.com 走钉死 IP 的 github-direct，且位于 suffix/acct 之前。"""
+    cfg = _make(monkeypatch, acct_ports=3)
+    rules = cfg["route"]["rules"]
+    exact = _exact_github_rule(rules)
+    suffix = _github_rule(rules)
+    idx, sidx = rules.index(exact), rules.index(suffix)
+    sniff = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
+    acct = next(i for i, r in enumerate(rules)
+                if "mixed-in-acct1" in (r.get("inbound") or []))
+    assert sniff < idx < sidx < acct, f"精确规则必须 sniff 之后、suffix 与 acct 之前: {rules}"
+    assert exact.get("domain_suffix") is None, "必须是精确 domain，不是 domain_suffix"
+
+    # direct outbound 带 domain_resolver 指向 hosts server
+    out = next(o for o in cfg["outbounds"]
+               if o.get("tag") == parse_subscription.GITHUB_DIRECT_TAG)
+    assert out["type"] == "direct"
+    assert out["domain_resolver"] == parse_subscription.GITHUB_HOSTS_TAG
+    assert out.get("server") is None and out.get("server_port") is None
+
+    # hosts DNS server 映射与钉死 IP 列表
+    hosts = next(s for s in cfg["dns"]["servers"]
+                 if s.get("tag") == parse_subscription.GITHUB_HOSTS_TAG)
+    assert hosts["type"] == "hosts"
+    assert hosts["predefined"]["github.com"] == list(parse_subscription.GITHUB_PINNED_IPS)
+    assert list(parse_subscription.GITHUB_PINNED_IPS) == [
+        "20.207.73.82", "20.205.243.166", "20.27.177.113", "20.26.156.215",
+    ]
+    # hosts server 不进入 dns.rules，不改变其他域名解析
+    assert not [r for r in cfg["dns"]["rules"]
+                if r.get("server") == parse_subscription.GITHUB_HOSTS_TAG]
