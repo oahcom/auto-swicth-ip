@@ -91,7 +91,7 @@ def test_github_exact_domain_pinned_ip_rule_and_order(monkeypatch):
     assert hosts["type"] == "hosts"
     assert hosts["predefined"]["github.com"] == list(parse_subscription.GITHUB_PINNED_IPS)
     assert list(parse_subscription.GITHUB_PINNED_IPS) == [
-        "20.207.73.82", "20.205.243.166", "20.27.177.113", "20.26.156.215",
+        "20.205.243.166", "140.82.113.3",
     ]
     # hosts server 不进入 dns.rules，不改变其他域名解析
     assert not [r for r in cfg["dns"]["rules"]
