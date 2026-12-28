@@ -44,10 +44,8 @@ DIRECT_GITHUB_SUFFIXES = ("github.com", "githubusercontent.com", "githubassets.c
 # 精确域名 github.com 的 github-direct 出口，子域（api.github.com 等）仍走
 # 系统 DNS 的 direct 规则。
 GITHUB_PINNED_IPS = (
-    "20.207.73.82",
     "20.205.243.166",
-    "20.27.177.113",
-    "20.26.156.215",
+    "140.82.113.3",
 )
 GITHUB_HOSTS_TAG = "github-hosts"
 GITHUB_DIRECT_TAG = "github-direct"
