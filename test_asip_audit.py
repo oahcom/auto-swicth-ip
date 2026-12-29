@@ -77,12 +77,10 @@ def _isolate_config_state():
             pass
 
 
-def _run(project: Path, *args, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    import os as _os
-    env = {**_os.environ, **(env_extra or {})}
+def _run(project: Path, *args) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(TOOL), "--project", str(project), *args],
-        capture_output=True, text=True, timeout=180, env=env)
+        capture_output=True, text=True, timeout=180)
 
 
 def _inject_wg_members(monkeypatch, mod, count=22):
@@ -258,7 +256,7 @@ def test_probe_reason_labels_each_cause(mod):
     assert "探测未入账" in r
 
 
-def test_exit_code_signals_problems(mod, tmp_path):
+def test_exit_code_signals_problems(mod, tmp_path, monkeypatch, capsys):
     """退出码必须能区分「无问题 / 有问题 / 工具自身出错」。
 
     WHY：这个工具的用途之一是挂 systemd timer 做告警。退出码是 timer
@@ -276,9 +274,10 @@ def test_exit_code_signals_problems(mod, tmp_path):
         "version": 1, "lines": {
             "WARP-WG-1": {"last_verdict": "blocked", "last_probe_ts": 1000.0},
         }}), encoding="utf-8")
-    r = _run(proj, "--json", env_extra={"WARP_WG_COUNT": "1", "WARP_WG_FAMILIES": "", "WARP_WG_NODES": ""})
-    assert r.returncode == 1, f"有问题时应返回 1，实际 {r.returncode}"
-    assert "WARP-WG-1" in r.stdout
+    _inject_wg_members(monkeypatch, mod, count=1)
+    code, stdout, _ = _run_main(mod, monkeypatch, capsys, proj, "--json")
+    assert code == 1, f"有问题时应返回 1，实际 {code}"
+    assert "WARP-WG-1" in stdout
 
 
 def test_json_output_has_full_lists(mod, tmp_path, monkeypatch, capsys):
