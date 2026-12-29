@@ -344,8 +344,8 @@ CFG = {
         # 经人工审查后将精确 tag 加入此列表，才允许原自动补线链路执行。
         "h2_auto_add_approved_channels": [],
         "h2_colo_global_selector_pool_enabled": True,
-        # Actual production channel allocation remains disabled until the
-        # shared sing-box preload has passed controlled installation/acceptance.
+        # Enabled in production (7df9228) to rebalance H2 colos from relative
+        # model yield while keeping global selector pools preloaded.
         "h2_colo_rebalance_enabled": True,
         "h2_colo_probe_interval_sec": 900,
         "h2_colo_probe_channel_workers": 8,
