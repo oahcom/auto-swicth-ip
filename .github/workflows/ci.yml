@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  pytest-groups:
+    name: pytest-groups
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python3 -m pip install --no-cache-dir -r requirements.txt "pytest-asyncio>=0.23,<2"
+      - name: Byte-compile core modules
+        run: python3 -m py_compile daemon.py config.py warp_wg.py warp_blocks.py
+      - name: Run isolated pytest groups (write guard enabled)
+        run: python3 tests/run_groups.py
+      - name: Validate Schema v3 owner roster and LF encoding
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          for rel in (".ai/owners/release-owners.json", ".github/workflows/ci.yml"):
+              raw = Path(rel).read_bytes()
+              assert b"\r\n" not in raw, f"CRLF found in {rel}"
+
+          cfg = json.loads(Path(".ai/owners/release-owners.json").read_text(encoding="utf-8"))
+          assert cfg.get("schema_version") == 3
+          assert cfg.get("repo") == "oahcom/auto-swicth-ip"
+          chief = cfg.get("chief_owner")
+          owners = cfg.get("owners")
+          assert isinstance(owners, dict) and chief in owners
+          for oid, spec in owners.items():
+              assert isinstance(spec.get("role"), str) and spec["role"].strip(), f"{oid}: missing role"
+              assert spec.get("is_chief_owner") is (oid == chief), f"{oid}: invalid is_chief_owner"
+              pp = spec.get("prompt_path")
+              assert isinstance(pp, str) and pp.strip() and not pp.startswith("/") and ".." not in pp.split("/"), f"{oid}: invalid prompt_path"
+              pf = Path(pp)
+              assert pf.is_file() and b"\r\n" not in pf.read_bytes(), f"{oid}: missing or CRLF prompt_path {pp}"
+          assert owners["K"].get("cross_cutting") is True
+          print(f"owner roster validated: owners={list(owners.keys())} chief={chief}")
+          PY
