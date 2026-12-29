@@ -552,11 +552,13 @@ def test_global_selector_pool_is_preloaded_but_rebalance_stays_off(tmp_path, mon
     monkeypatch.setenv("ASIP_SYSTEM_UNIT_DIR", str(units))
 
     assert mod.CFG["warp"].get("h2_colo_global_selector_pool_enabled", False)
-    assert mod.CFG["warp"].get("h2_colo_rebalance_enabled", False) is False
-    assert mod.render() == 0
-    cfg = json.loads((warp / "h2" / "singbox.json").read_text())
-    selectors = {o["tag"]: o for o in cfg["outbounds"] if o.get("type") == "selector"}
-    assert selectors["h2-sel-0"]["outbounds"] == ["h2-nrt-a", "h2-nrt-b", "h2-ist-a"]
+    assert mod.CFG["warp"].get("h2_colo_rebalance_enabled", False) is True
+    for rebalance_flag in (False, True):
+        monkeypatch.setitem(mod.CFG["warp"], "h2_colo_rebalance_enabled", rebalance_flag)
+        assert mod.render() == 0
+        cfg = json.loads((warp / "h2" / "singbox.json").read_text())
+        selectors = {o["tag"]: o for o in cfg["outbounds"] if o.get("type") == "selector"}
+        assert selectors["h2-sel-0"]["outbounds"] == ["h2-nrt-a", "h2-nrt-b", "h2-ist-a"]
 
 
 def test_renderer_blocks_unapproved_additions_before_any_write_or_registration(

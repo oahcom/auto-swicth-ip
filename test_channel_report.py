@@ -139,12 +139,18 @@ def test_rates_count_only_ban_verdicts_and_ok(mod, tmp_path):
 def test_window_is_clamped_to_quota_day_and_24h_cap(mod, tmp_path):
     """窗口至少覆盖完整配额日，但绝不向前超过 24h。"""
     (tmp_path / "hist.jsonl").write_text("")
-    now = 1_800_000_000.0
+    # 相对 _day_start 构造时区无关时刻：无论 UTC 还是 Asia/Shanghai，均处于配额日第 10 小时（> 6h）
+    day_start = mod._day_start(1_800_000_000.0)
+    now = day_start + 10 * 3600
     r = mod.summarize({}, _chans(), {}, 24, now)[0]
     assert r["window_from"] == pytest.approx(now - 24 * 3600)
     # 短窗口必须扩展到当前配额日 08:00 起点，不能漏掉当天早些时候的样本。
     short = mod.summarize({}, _chans(), {}, 6, now)[0]
     assert short["window_from"] == pytest.approx(max(now - 24 * 3600, mod._day_start(now)))
+    # 配额日刚开始不足 6h 时，6h 短窗口应向前回溯到 now - 6h。
+    early = day_start + 2 * 3600
+    early_short = mod.summarize({}, _chans(), {}, 6, early)[0]
+    assert early_short["window_from"] == pytest.approx(early - 6 * 3600)
 
 
 def test_only_registered_channels_are_listed(mod, monkeypatch):

@@ -213,7 +213,8 @@ def test_install_refuses_to_retarget_live_units(tmp_path):
     out = subprocess.run(["bash", str(here / "deploy/install.sh"), "--units-only"],
                          capture_output=True, text=True, timeout=60,
                          env={**os.environ, "HOME": str(fake_home),
-                              "ASIP_HOME_DIR": str(fake_home)})
+                              "ASIP_HOME_DIR": str(fake_home),
+                              "ASIP_DEFAULT_UNIT_DIR": str(unit_dir)})
     assert "拒绝覆盖生产单元" in out.stderr, \
         f"未触发防护（rc={out.returncode}）：{out.stderr[:300]}"
     # 关键：现网单元内容原封不动
