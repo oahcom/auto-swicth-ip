@@ -850,6 +850,7 @@ def _warp_env(monkeypatch, members, max_attempts=3):
     monkeypatch.setattr(daemon, "_WARP_LINE_STATE", {})
     monkeypatch.setattr(daemon, "_WARP_REFRESHING", set())
     monkeypatch.setattr(daemon, "_WARP_PROBING", set())
+    monkeypatch.setattr(daemon, "_ACTIVE_WARP_IP", None)
     monkeypatch.setattr(daemon, "_last_warp_switch_ok_ts", 0.0)
     monkeypatch.setattr(daemon.time, "sleep", lambda s: None)
     # 换线成功会起一个延迟补刷线程（20s 后真调 systemctl 重启生产隧道）。
@@ -5268,7 +5269,22 @@ def test_lane_probe_uses_mixed_port(monkeypatch):
 
 def _pool_rotate_env(monkeypatch, pick="node-b"):
     """隔离 _rotate_pool_proactive 的全部副作用，只留可观测的切换调用。"""
-    calls = {"switch": [], "info": [], "cooldown": []}
+    import sqlite3 as _sqlite3
+    import weakref as _weakref
+
+    class _Calls(dict):
+        pass
+
+    calls = _Calls(switch=[], info=[], cooldown=[])
+    mem = _sqlite3.connect(":memory:", check_same_thread=False)
+    mem.execute(
+        "CREATE TABLE IF NOT EXISTS node_info ("
+        "node TEXT PRIMARY KEY, ip TEXT, country TEXT, city TEXT, "
+        "isp TEXT, update_ts REAL, call_count INTEGER DEFAULT 0)"
+    )
+    mem.commit()
+    _weakref.finalize(calls, mem.close)
+    monkeypatch.setattr(daemon, "_get_db", lambda: mem)
     monkeypatch.setattr(daemon, "pick_next_node", lambda cur, nodes, fail: pick)
     monkeypatch.setattr(daemon, "switch_proxy", lambda n: calls["switch"].append(n) or True)
     monkeypatch.setattr(daemon, "update_node_info_async", lambda n: calls["info"].append(n))

@@ -22,7 +22,8 @@ HOME_DIR=${ASIP_HOME_DIR:-$(getent passwd $(id -u) 2>/dev/null | cut -d: -f6 || 
 [ -n $HOME_DIR ] || HOME_DIR=$HOME
 mkdir -p $HOME_DIR
 # 本机是系统级部署：默认写 /etc/systemd/system，而不是用户级目录。
-UNIT_DIR=${SYSTEMD_DIR:-/etc/systemd/system}
+# ASIP_DEFAULT_UNIT_DIR 仅用于测试隔离，默认仍严格指向 /etc/systemd/system。
+UNIT_DIR=${SYSTEMD_DIR:-${ASIP_DEFAULT_UNIT_DIR:-/etc/systemd/system}}
 # 写进 $UNIT_DIR 的单元会把 ExecStart 钉成**本次运行的这个 DIR**。所以拿一份副本
 # 试跑（如 /tmp 下的 clone）时若忘了设 SYSTEMD_DIR，就会把现网单元悄悄改指到副本，
 # 而副本随时可被清理 —— 服务下次重启即崩。真实事故：`--units-only` 在 /tmp 副本

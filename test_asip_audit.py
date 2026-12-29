@@ -77,10 +77,12 @@ def _isolate_config_state():
             pass
 
 
-def _run(project: Path, *args) -> subprocess.CompletedProcess:
+def _run(project: Path, *args, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    import os as _os
+    env = {**_os.environ, **(env_extra or {})}
     return subprocess.run(
         [sys.executable, str(TOOL), "--project", str(project), *args],
-        capture_output=True, text=True, timeout=180)
+        capture_output=True, text=True, timeout=180, env=env)
 
 
 def _inject_wg_members(monkeypatch, mod, count=22):
@@ -274,7 +276,7 @@ def test_exit_code_signals_problems(mod, tmp_path):
         "version": 1, "lines": {
             "WARP-WG-1": {"last_verdict": "blocked", "last_probe_ts": 1000.0},
         }}), encoding="utf-8")
-    r = _run(proj, "--json")
+    r = _run(proj, "--json", env_extra={"WARP_WG_COUNT": "1", "WARP_WG_FAMILIES": "", "WARP_WG_NODES": ""})
     assert r.returncode == 1, f"有问题时应返回 1，实际 {r.returncode}"
     assert "WARP-WG-1" in r.stdout
 
